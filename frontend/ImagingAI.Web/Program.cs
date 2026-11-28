@@ -36,8 +36,8 @@ builder.Services.AddScoped<IAuthService, MockAuthService>();
 // Mock 資料服務：保留其他頁面既有功能
 builder.Services.AddSingleton<MockDataStore>();
 
-builder.Services.AddSingleton<
-    INavBadgeService, MockNavBadgeService>();
+builder.Services.AddScoped<
+    INavBadgeService, ApiNavBadgeService>();
 
 // 保留 MockCaseService 實體供總覽頁 fallback 使用
 builder.Services.AddSingleton<MockCaseService>();

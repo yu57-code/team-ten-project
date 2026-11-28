@@ -1,6 +1,7 @@
 @* 醫療／資料審核人員版面：深藍側欄＋內容區。
    Components/Pages/Reviewer 底下的頁面透過該資料夾的 _Imports.razor 自動套用。 *@
 @inherits LayoutComponentBase
+@implements IDisposable
 @inject IAuthService Auth
 @inject INavBadgeService Badges
 
@@ -19,11 +20,25 @@
 @code {
     private IReadOnlyList<NavItem> _items = [];
 
-    // 未登入就直接開啟網址時（例如重新整理頁面），先以示範使用者顯示，方便展示與測試。
     private UserAccount CurrentUser =>
         Auth.CurrentUser is { Role: UserRole.Reviewer } user ? user : Auth.GetDemoUser(UserRole.Reviewer);
 
     protected override async Task OnInitializedAsync()
+    {
+        Badges.OnChange += HandleBadgesChanged;
+        await RefreshNavItemsAsync();
+    }
+
+    private async void HandleBadgesChanged()
+    {
+        await InvokeAsync(async () =>
+        {
+            await RefreshNavItemsAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task RefreshNavItemsAsync()
     {
         var counts = await Badges.GetReviewerCountsAsync();
 
@@ -39,5 +54,10 @@
             new("個人處理紀錄", "/reviewer/history", Icons.Material.Outlined.History),
             new("稽核軌跡", "/reviewer/audit", Icons.Material.Outlined.VerifiedUser),
         ];
+    }
+
+    public void Dispose()
+    {
+        Badges.OnChange -= HandleBadgesChanged;
     }
 }
