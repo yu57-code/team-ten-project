@@ -116,3 +116,9 @@ public sealed record SaveReviewRequest(CaseReviewDetailDto Detail, string Review
 public sealed record ReturnReviewRequest(string Reason, string ReviewerName);
 
 public sealed record ReviewOperationResponse(bool Succeeded, string Message);
+
+public sealed record StructuredFieldItemDto(string Label, string Value, bool IsManuallyEdited);
+
+public sealed record ArchivedStructuredCaseDto(string CaseId,string MedicalRecordNumber,string ReportType,
+    DateTime ArchivedAt,string ReviewedBy,bool IsFhirSynced,
+    List<StructuredFieldItemDto> Fields,string FhirJson);

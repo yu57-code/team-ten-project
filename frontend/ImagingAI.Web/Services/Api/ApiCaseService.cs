@@ -27,6 +27,12 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
         return ids ?? [];
     }
 
+    public async Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
+    {
+        var items = await http.GetFromJsonAsync<List<ArchivedCaseViewModel>>("api/reviews/completed", JsonOptions);
+        return items ?? [];
+    }
+
     public async Task<CaseReviewDetail?> GetReviewAsync(string? caseId)
     {
         var url = string.IsNullOrWhiteSpace(caseId)

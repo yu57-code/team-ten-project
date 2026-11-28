@@ -17,19 +17,22 @@ public sealed class ReviewService(
         WriteIndented = true
     };
 
+    private sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence);
+
     private sealed record DeidDiskPayload(
         List<ReviewDocPageDto> Pages,
         int? MaskedCount,
         double? OcrQuality,
+        string? ReportHeaderTitle,
         string? StudyNumber,
         double? StudyNumberConf,
         string? StudyDate,
         double? StudyDateConf,
         string? Specialty,
         double? SpecialtyConf,
-        string? ExamItem,
-        double? ExamItemConf,
-        string? ExamItemLineKey,
+        string? ClinicalSummary,
+        double? ClinicalSummaryConf,
+        List<ExtractedDiagnosisItem> DiagnosisItems,
         string? FallbackMrn);
 
     /// <summary>取得所有待覆核病例 ID 清單（依上傳時間新到舊）。</summary>
@@ -44,6 +47,89 @@ public sealed class ReviewService(
             .ToListAsync(token);
 
         return ids.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToList();
+    }
+
+    /// <summary>取得所有已完成覆核並轉換結構化資料的病例清單。</summary>
+    public async Task<IReadOnlyList<ArchivedStructuredCaseDto>> GetCompletedStructuredCasesAsync(CancellationToken token)
+    {
+        var reports = await db.ClinicalReports
+            .AsNoTracking()
+            .Include(r => r.Patient)
+            .Include(r => r.CaseResults)
+            .Include(r => r.ObservationResults)
+            .Include(r => r.StructuredOutputs)
+            .Include(r => r.ReviewRecords)
+                .ThenInclude(rr => rr.Reviewer)
+            .Where(r => !r.IsDeleted && r.ProcessingStatus == "COMPLETED")
+            .OrderByDescending(r => r.UploadedAt)
+            .ThenByDescending(r => r.ReportId)
+            .ToListAsync(token);
+
+        var result = new List<ArchivedStructuredCaseDto>();
+        foreach (var r in reports)
+        {
+            var latestOutput = r.StructuredOutputs
+                .OrderByDescending(o => o.VersionNo)
+                .ThenByDescending(o => o.OutputId)
+                .FirstOrDefault();
+
+            var latestApproved = r.ReviewRecords
+                .Where(v => v.ReviewStatus == "APPROVED")
+                .OrderByDescending(v => v.DataVersion)
+                .ThenByDescending(v => v.ReviewId)
+                .FirstOrDefault();
+
+            var fields = new List<StructuredFieldItemDto>
+            {
+                new("檢查單號", string.IsNullOrWhiteSpace(r.StudyNumber) ? "—" : r.StudyNumber, false),
+                new("檢查日期", r.StudyDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "—", false),
+                new("報告類型", string.IsNullOrWhiteSpace(r.ReportType) ? "—" : r.ReportType, false),
+                new("科別", string.IsNullOrWhiteSpace(r.PhysicianSpecialty) ? "—" : r.PhysicianSpecialty, false),
+                new("檢查摘要 / 結論", string.IsNullOrWhiteSpace(r.CaseSummary) ? "—" : r.CaseSummary, false)
+            };
+
+            foreach (var cr in r.CaseResults.OrderBy(x => x.ResultOrder ?? int.MaxValue).ThenBy(x => x.ResultId))
+            {
+                var title = !string.IsNullOrWhiteSpace(cr.ResultText) ? cr.ResultText : cr.ResultName ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(title))
+                {
+                    fields.Add(new StructuredFieldItemDto("確認重要結果", title, cr.ReviewedBy.HasValue));
+                }
+            }
+
+            foreach (var obs in r.ObservationResults.OrderBy(o => o.ObservationId))
+            {
+                var name = obs.TestName ?? obs.TestCode ?? $"項目 #{obs.ObservationId}";
+                var val = !string.IsNullOrWhiteSpace(obs.ValueText)
+                    ? obs.ValueText
+                    : obs.ValueNumber?.ToString("G29", CultureInfo.InvariantCulture) ?? string.Empty;
+                var displayVal = string.IsNullOrWhiteSpace(obs.UnitCode) ? val : $"{val} {obs.UnitCode}";
+                fields.Add(new StructuredFieldItemDto($"檢查數值・{name}", displayVal, false));
+            }
+
+            if (!string.IsNullOrWhiteSpace(r.Comment))
+            {
+                fields.Add(new StructuredFieldItemDto("審核意見", r.Comment, true));
+            }
+
+            var diskPayload = await TryLoadDeidPayloadFromDiskAsync(r.ReportId, token);
+            var rawMrn = !string.IsNullOrWhiteSpace(r.Patient?.Mrn)
+                ? r.Patient.Mrn
+                : diskPayload?.FallbackMrn;
+
+            result.Add(new ArchivedStructuredCaseDto(
+                CaseId: r.ReportId.ToString(CultureInfo.InvariantCulture),
+                MedicalRecordNumber: MaskMrn(rawMrn),
+                ReportType: string.IsNullOrWhiteSpace(r.ReportType) ? "心導管檢查報告" : r.ReportType,
+                ArchivedAt: latestOutput?.CreatedAt ?? latestApproved?.ReviewedAt ?? r.UploadedAt,
+                ReviewedBy: latestApproved?.Reviewer?.Username ?? "醫療/資料審核人員",
+                IsFhirSynced: !string.IsNullOrWhiteSpace(latestOutput?.FhirJson),
+                Fields: fields,
+                FhirJson: latestOutput?.FhirJson ?? "{}"
+            ));
+        }
+
+        return result;
     }
 
     /// <summary>取得單筆待覆核病例明細；caseId 為 null 時回傳第一筆待覆核病例。</summary>
@@ -91,7 +177,6 @@ public sealed class ReviewService(
             .ThenByDescending(o => o.OutputId)
             .FirstOrDefault();
 
-        // 只讀取人工覆核產生的意見，排除系統內部 MRN 修正紀錄的 JSON
         var latestHumanReview = report.ReviewRecords
             .Where(v => v.ReviewStatus is "DRAFT_SAVED" or "APPROVED" or "RETURNED_TO_EXCEPTION")
             .OrderByDescending(v => v.DataVersion)
@@ -101,7 +186,6 @@ public sealed class ReviewService(
         var version = Math.Max(latestOutput?.VersionNo ?? 1, latestHumanReview?.DataVersion ?? 1);
         var status = MapStatus(report.ProcessingStatus);
 
-        // 組裝原文頁面：優先從資料庫 report_section 讀取，若尚未寫入則從地端去識別化結果檔讀取
         var pages = report.ReportSections
             .OrderBy(s => s.SourcePage ?? 1)
             .ThenBy(s => s.SectionOrder ?? 0)
@@ -131,7 +215,6 @@ public sealed class ReviewService(
             pages = diskPayload.Pages;
         }
 
-        // 優先使用資料庫已儲存的值；若資料庫為空，則自動帶入地端 OCR 擷取到的結果
         var studyNumber = !string.IsNullOrWhiteSpace(report.StudyNumber)
             ? report.StudyNumber
             : diskPayload?.StudyNumber ?? string.Empty;
@@ -144,18 +227,20 @@ public sealed class ReviewService(
             ? report.PhysicianSpecialty
             : diskPayload?.Specialty ?? string.Empty;
 
-        var resolvedReportType = ResolveReportType(report.ReportType, diskPayload?.ExamItem);
+        var resolvedReportType = ResolveReportType(report.ReportType, diskPayload?.ReportHeaderTitle);
 
-        var caseSummary = !string.IsNullOrWhiteSpace(report.CaseSummary)
+        // 優先帶入資料庫已儲存的摘要；若尚未存檔，則使用從報告 Diagnosis / 臨床重點擷取的醫師結論
+        var caseSummary = !string.IsNullOrWhiteSpace(report.CaseSummary) &&
+                          !report.CaseSummary.StartsWith("檢查項目：", StringComparison.Ordinal)
             ? report.CaseSummary
-            : (!string.IsNullOrWhiteSpace(diskPayload?.ExamItem) ? $"檢查項目：{diskPayload.ExamItem}" : string.Empty);
+            : diskPayload?.ClinicalSummary ?? string.Empty;
 
         var reportTypeOptions = new List<string>
         {
+            "上消化道內視鏡檢查報告",
             "心導管檢查報告",
             "攜帶式心電圖記錄檢查",
             "心臟超音波報告",
-            "上消化道內視鏡檢查報告",
             "胸部電腦斷層報告"
         };
         if (!string.IsNullOrWhiteSpace(resolvedReportType) &&
@@ -213,11 +298,13 @@ public sealed class ReviewService(
                 Key = "case_summary",
                 Label = "檢查摘要 / 結論",
                 Value = caseSummary,
-                Confidence = diskPayload?.ExamItemConf ?? 0.92,
-                Hint = !string.IsNullOrWhiteSpace(caseSummary) ? $"{(diskPayload?.ExamItemConf ?? 0.92):0.00}・擷取自報告內容" : "臨床結論摘要",
+                Confidence = diskPayload?.ClinicalSummaryConf ?? 0.95,
+                Hint = !string.IsNullOrWhiteSpace(caseSummary)
+                    ? $"{(diskPayload?.ClinicalSummaryConf ?? 0.95):0.00}・擷取自報告診斷結論（Diagnosis）"
+                    : "臨床重點結論摘要",
                 HintPositive = !string.IsNullOrWhiteSpace(caseSummary),
                 Kind = ReviewFieldKind.TextArea,
-                Rows = 3
+                Rows = 4
             }
         };
 
@@ -238,6 +325,7 @@ public sealed class ReviewService(
                     Significance = MapSignificance(r.ClinicalSignificance),
                     Confidence = (double)(r.ConfidenceScore ?? 0.90m),
                     Confirmed = string.Equals(r.ResultStatus, "CONFIRMED", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(r.ResultStatus, "APPROVED", StringComparison.OrdinalIgnoreCase)
                                 || status == ReviewCaseStatus.Completed,
                     SourceLineKey = lineKey,
                     SourcePage = page
@@ -245,20 +333,24 @@ public sealed class ReviewService(
             })
             .ToList();
 
-        // 若資料庫尚無 case_result，則將地端 OCR 擷取到的檢查項目帶入為待確認的重要結果
-        if (importantResults.Count == 0 && !string.IsNullOrWhiteSpace(diskPayload?.ExamItem))
+        // 若資料庫尚無 case_result，則將從 Diagnosis 擷取到的各條診斷結果帶入右側供醫師勾選確認
+        if (importantResults.Count == 0 && diskPayload?.DiagnosisItems is { Count: > 0 } diagItems)
         {
-            importantResults.Add(new ReviewImportantResultDto
+            for (var i = 0; i < diagItems.Count; i++)
             {
-                Key = "ocr-exam-item-1",
-                Title = $"檢查項目：{diskPayload.ExamItem}",
-                Source = "第 1 頁・去識別化原文",
-                Significance = ReviewSignificance.Procedure,
-                Confidence = diskPayload.ExamItemConf ?? 0.99,
-                Confirmed = status == ReviewCaseStatus.Completed,
-                SourceLineKey = diskPayload.ExamItemLineKey,
-                SourcePage = 1
-            });
+                var d = diagItems[i];
+                importantResults.Add(new ReviewImportantResultDto
+                {
+                    Key = $"ocr-diag-{i + 1}",
+                    Title = d.Text,
+                    Source = "第 1 頁・Diagnosis 診斷結論",
+                    Significance = ReviewSignificance.Significant,
+                    Confidence = d.Confidence,
+                    Confirmed = status == ReviewCaseStatus.Completed,
+                    SourceLineKey = d.LineKey,
+                    SourcePage = 1
+                });
+            }
         }
 
         // 組裝檢查數值（observation_result）
@@ -615,15 +707,15 @@ public sealed class ReviewService(
 
             var pages = new List<ReviewDocPageDto>();
             double? avgConfidence = null;
+            string? reportHeaderTitle = null;
             string? studyNumber = null;
             double? studyNumberConf = null;
             string? studyDate = null;
             double? studyDateConf = null;
             string? specialty = null;
             double? specialtyConf = null;
-            string? examItem = null;
-            double? examItemConf = null;
-            string? examItemLineKey = null;
+            var diagnosisItems = new List<ExtractedDiagnosisItem>();
+            var symptomItems = new List<string>();
 
             if (root.TryGetProperty("blocks", out var blocksArray) && blocksArray.ValueKind == JsonValueKind.Array)
             {
@@ -679,18 +771,32 @@ public sealed class ReviewService(
                         }
                     }
 
+                    var inDiagnosisSection = false;
+                    var inSymptomSection = false;
+
                     for (var i = 0; i < rowGroups.Count; i++)
                     {
                         var orderedRow = rowGroups[i].OrderBy(b => b.X).ToList();
                         var lineKey = $"deid-p{pageGroup.Key}-r{i}";
                         var rowText = string.Join("  ", orderedRow.Select(b => b.DisplayText));
+                        var rawRowText = string.Join(" ", orderedRow.Select(b => b.RawText)).Trim();
+                        var rowAvgConf = Math.Round(orderedRow.Average(b => b.Conf), 2);
+
                         lines.Add(new ReviewDocLineDto(rowText, lineKey, IsHeading: i == 0));
 
+                        if (i == 0 && !rawRowText.Contains('：') && !rawRowText.Contains(':'))
+                        {
+                            reportHeaderTitle = rawRowText;
+                        }
+
+                        // 擷取表頭欄位（科別、檢查日期、檢查單號）
                         for (var k = 0; k < orderedRow.Count; k++)
                         {
                             var label = orderedRow[k].RawText.TrimEnd('：', ':');
                             var nextBlock = k + 1 < orderedRow.Count ? orderedRow[k + 1] : default;
-                            var hasValue = !string.IsNullOrWhiteSpace(nextBlock.RawText) && !nextBlock.RawText.EndsWith('：') && !nextBlock.RawText.EndsWith(':');
+                            var hasValue = !string.IsNullOrWhiteSpace(nextBlock.RawText) &&
+                                           !nextBlock.RawText.EndsWith('：') &&
+                                           !nextBlock.RawText.EndsWith(':');
 
                             if (!hasValue) continue;
 
@@ -704,16 +810,52 @@ public sealed class ReviewService(
                                     studyDate = NormalizeDateString(nextBlock.RawText);
                                     studyDateConf = Math.Round(nextBlock.Conf, 2);
                                     break;
-                                case "檢查單號" when studyNumber is null:
+                                case "檢查單號" when studyNumber is null && !nextBlock.DisplayText.Contains("[ID]"):
                                     studyNumber = nextBlock.RawText;
                                     studyNumberConf = Math.Round(nextBlock.Conf, 2);
                                     break;
-                                case "檢查項目" when examItem is null:
-                                    examItem = nextBlock.RawText;
-                                    examItemConf = Math.Round(nextBlock.Conf, 2);
-                                    examItemLineKey = lineKey;
-                                    break;
                             }
+                        }
+
+                        // 偵測是否進入 Symptom / Diagnosis 區塊，萃取出給醫生的重點結論
+                        var normalizedHeader = rawRowText.TrimEnd('：', ':', ' ');
+                        if (normalizedHeader.Equals("Diagnosis", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.Equals("Impression", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.Equals("Conclusion", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.Equals("診斷結論", StringComparison.Ordinal) ||
+                            normalizedHeader.Equals("診斷", StringComparison.Ordinal))
+                        {
+                            inDiagnosisSection = true;
+                            inSymptomSection = false;
+                            continue;
+                        }
+
+                        if (normalizedHeader.Equals("Symptom", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.Equals("Chief Complaint", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.Equals("主訴", StringComparison.Ordinal))
+                        {
+                            inSymptomSection = true;
+                            inDiagnosisSection = false;
+                            continue;
+                        }
+
+                        if (normalizedHeader.StartsWith("Endoscopic Findings", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.StartsWith("Findings", StringComparison.OrdinalIgnoreCase) ||
+                            normalizedHeader.StartsWith("Checker", StringComparison.OrdinalIgnoreCase) ||
+                            rawRowText.Contains("醫師"))
+                        {
+                            inDiagnosisSection = false;
+                            inSymptomSection = false;
+                            continue;
+                        }
+
+                        if (inDiagnosisSection && !string.IsNullOrWhiteSpace(rawRowText))
+                        {
+                            diagnosisItems.Add(new ExtractedDiagnosisItem(rawRowText, lineKey, rowAvgConf));
+                        }
+                        else if (inSymptomSection && !string.IsNullOrWhiteSpace(rawRowText))
+                        {
+                            symptomItems.Add(rawRowText);
                         }
                     }
 
@@ -721,19 +863,32 @@ public sealed class ReviewService(
                 }
             }
 
+            // 組裝給醫生閱讀的病例重點結論（優先列出 Diagnosis 診斷條目；若有主訴則一併附上）
+            string? clinicalSummary = null;
+            double? clinicalSummaryConf = null;
+            if (diagnosisItems.Count > 0)
+            {
+                var diagSummary = string.Join("；", diagnosisItems.Select(d => d.Text));
+                clinicalSummary = symptomItems.Count > 0
+                    ? $"【診斷結論】{diagSummary}\n【臨床主訴】{string.Join("、", symptomItems)}"
+                    : diagSummary;
+                clinicalSummaryConf = Math.Round(diagnosisItems.Average(d => d.Confidence), 2);
+            }
+
             return new DeidDiskPayload(
                 pages,
                 maskedCount,
                 avgConfidence,
+                reportHeaderTitle,
                 studyNumber,
                 studyNumberConf,
                 studyDate,
                 studyDateConf,
                 specialty,
                 specialtyConf,
-                examItem,
-                examItemConf,
-                examItemLineKey,
+                clinicalSummary,
+                clinicalSummaryConf,
+                diagnosisItems,
                 fallbackMrn);
         }
         catch
@@ -742,26 +897,30 @@ public sealed class ReviewService(
         }
     }
 
-    private static string ResolveReportType(string? dbReportType, string? extractedExamItem)
+    private static string ResolveReportType(string? dbReportType, string? reportHeaderTitle)
     {
         if (!string.IsNullOrWhiteSpace(dbReportType) &&
-            !string.Equals(dbReportType.Trim(), "自動辨識", StringComparison.Ordinal))
+            !string.Equals(dbReportType.Trim(), "自動辨識", StringComparison.Ordinal) &&
+            !dbReportType.Trim().All(char.IsDigit))
         {
             return dbReportType.Trim();
         }
 
-        if (!string.IsNullOrWhiteSpace(extractedExamItem))
+        if (!string.IsNullOrWhiteSpace(reportHeaderTitle))
         {
-            if (extractedExamItem.Contains("心電圖", StringComparison.Ordinal))
+            if (reportHeaderTitle.Contains("內視鏡", StringComparison.Ordinal))
+                return "上消化道內視鏡檢查報告";
+            if (reportHeaderTitle.Contains("心電圖", StringComparison.Ordinal))
                 return "攜帶式心電圖記錄檢查";
-            if (extractedExamItem.Contains("心導管", StringComparison.Ordinal))
+            if (reportHeaderTitle.Contains("心導管", StringComparison.Ordinal))
                 return "心導管檢查報告";
-            if (extractedExamItem.Contains("超音波", StringComparison.Ordinal))
+            if (reportHeaderTitle.Contains("超音波", StringComparison.Ordinal))
                 return "心臟超音波報告";
-            return extractedExamItem.Trim();
+            if (reportHeaderTitle.Contains("電腦斷層", StringComparison.Ordinal))
+                return "胸部電腦斷層報告";
         }
 
-        return "心導管檢查報告";
+        return "上消化道內視鏡檢查報告";
     }
 
     private static string NormalizeDateString(string raw)
@@ -816,6 +975,25 @@ public sealed class ReviewService(
                         : "PENDING";
                     entity.ReviewedBy = reviewerId;
                     entity.ReviewedAt = DateTime.Now;
+                }
+            }
+            else if (item.Confirmed && !string.IsNullOrWhiteSpace(item.Title))
+            {
+                var title = item.Title.Trim();
+                var exists = report.CaseResults.Any(r => string.Equals(r.ResultText, title, StringComparison.Ordinal));
+                if (!exists)
+                {
+                    report.CaseResults.Add(new CaseResult
+                    {
+                        ReportId = report.ReportId,
+                        ResultText = title,
+                        SourceLocation = item.Source,
+                        ClinicalSignificance = "SIGNIFICANT",
+                        ConfidenceScore = (decimal)item.Confidence,
+                        ResultStatus = markConfirmedAsApproved ? "APPROVED" : "CONFIRMED",
+                        ReviewedBy = reviewerId,
+                        ReviewedAt = DateTime.Now
+                    });
                 }
             }
         }

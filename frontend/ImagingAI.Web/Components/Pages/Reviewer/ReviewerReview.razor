@@ -100,7 +100,7 @@ else
     }
 
     <div class="layout">
-        @* ---------- 左：原始文件 ---------- *@
+        @* ---------- 左：原始文件（Sticky 固定 + 原圖與掃描文字分區獨立捲動） ---------- *@
         <section class="ia-card doc">
             <div class="doc-head">
                 <h2 class="card-title">原始文件（已去識別化）</h2>
@@ -121,40 +121,44 @@ else
             </div>
             <div class="sheet-wrap">
                 <div class="sheet">
-                    <div style="margin-bottom: 14px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden; background: #f8fafc;">
+                    @* 上半部：去識別化原圖（固定不隨文字捲走） *@
+                    <div class="deid-image-pane">
                         <img src="@GetDeidentifiedPageImageUrl()"
                              alt="@($"第 {_page} 頁去識別化原始文件")"
-                             style="width: 100%; height: auto; display: block;"
+                             class="deid-image"
                              onerror="this.parentElement.style.display='none'" />
                     </div>
 
-                    @if (CurrentPage is null)
-                    {
-                        <p class="sheet-empty">尚無原始文件內容。串接後會顯示地端 OCR 與 Presidio 去識別化後的文字。</p>
-                    }
-                    @foreach (var line in CurrentPage?.Lines ?? [])
-                    {
-                        if (line.IsPlaceholder)
+                    @* 下半部：掃描文字檔獨立捲動區 *@
+                    <div class="ocr-text-scroll">
+                        @if (CurrentPage is null)
                         {
-                            <span class="ln"></span>
+                            <p class="sheet-empty">尚無原始文件內容。串接後會顯示地端 OCR 與 Presidio 去識別化後的文字。</p>
                         }
-                        else
+                        @foreach (var line in CurrentPage?.Lines ?? [])
                         {
-                            <div class="@LineClass(line)">
-                                @foreach (var token in Tokenize(line.Text))
-                                {
-                                    if (token.IsMask)
+                            if (line.IsPlaceholder)
+                            {
+                                <span class="ln"></span>
+                            }
+                            else
+                            {
+                                <div class="@LineClass(line)">
+                                    @foreach (var token in Tokenize(line.Text))
                                     {
-                                        <span class="mask">@token.Text</span>
+                                        if (token.IsMask)
+                                        {
+                                            <span class="mask">@token.Text</span>
+                                        }
+                                        else
+                                        {
+                                            @token.Text
+                                        }
                                     }
-                                    else
-                                    {
-                                        @token.Text
-                                    }
-                                }
-                            </div>
+                                </div>
+                            }
                         }
-                    }
+                    </div>
                 </div>
                 <p class="sheet-note">@SheetNote</p>
             </div>
@@ -455,6 +459,7 @@ else
 
     protected override async Task OnParametersSetAsync()
     {
+        Snackbar.Configuration.PositionClass = Defaults.Classes.Position.BottomRight;
         _loading = true;
         _pendingIds = await CaseService.GetPendingReviewIdsAsync();
         _detail = await CaseService.GetReviewAsync(CaseId);
@@ -579,8 +584,20 @@ else
         var result = await CaseService.SubmitReviewAsync(_detail!, UserName);
         _busy = false;
 
-        Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
-        Nav.NavigateTo(result.Succeeded ? "/reviewer" : $"/reviewer/exceptions?case={_detail!.CaseId}");
+        if (result.Succeeded)
+        {
+            _detail = await CaseService.GetReviewAsync(_detail!.CaseId);
+            _pendingIds = await CaseService.GetPendingReviewIdsAsync();
+
+            Snackbar.Add(
+                $"{result.Message} 可前往左側「結構化資料」頁面查看最終結果。",
+                Severity.Success,
+                config => config.VisibleStateDuration = 6000);
+        }
+        else
+        {
+            Snackbar.Add(result.Message, Severity.Warning);
+        }
     }
 
     private async Task ReturnAsync()

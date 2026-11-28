@@ -1,77 +1,129 @@
+using System.Globalization;
+using System.Text;
 using ImagingAI.Api.Models;
 using ImagingAI.Api.Services;
 using Microsoft.AspNetCore.Mvc;
-using Npgsql;
 
 namespace ImagingAI.Api.Controllers;
 
 [ApiController]
 [Route("api/reviews")]
-public sealed class ReviewsController(ReviewService service, ILogger<ReviewsController> logger)
-    : ControllerBase
+public sealed class ReviewsController(
+    ReviewService reviewService,
+    IWebHostEnvironment environment) : ControllerBase
 {
+    /// <summary>取得所有待覆核病例 ID 清單。</summary>
     [HttpGet("pending-ids")]
-    public Task<IActionResult> GetPendingIds(CancellationToken token) => ExecuteAsync(async () =>
-        Ok(await service.GetPendingReviewIdsAsync(token)), token);
+    public async Task<ActionResult<IReadOnlyList<string>>> GetPendingIds(CancellationToken token)
+    {
+        var ids = await reviewService.GetPendingReviewIdsAsync(token);
+        return Ok(ids);
+    }
 
+    /// <summary>取得所有已完成覆核並轉換結構化資料的病例清單。</summary>
+    [HttpGet("completed")]
+    public async Task<ActionResult<IReadOnlyList<ArchivedStructuredCaseDto>>> GetCompletedStructuredCases(CancellationToken token)
+    {
+        var items = await reviewService.GetCompletedStructuredCasesAsync(token);
+        return Ok(items);
+    }
+
+    /// <summary>取得第一筆待覆核病例明細。</summary>
     [HttpGet("next")]
-    public Task<IActionResult> GetNextPending(CancellationToken token) => ExecuteAsync(async () =>
+    public async Task<ActionResult<CaseReviewDetailDto>> GetNextReview(CancellationToken token)
     {
-        var detail = await service.GetReviewAsync(null, token);
-        return detail is null ? NotFound(new { message = "目前沒有待覆核的病例" }) : Ok(detail);
-    }, token);
+        var detail = await reviewService.GetReviewAsync(null, token);
+        return detail is null ? NotFound() : Ok(detail);
+    }
 
+    /// <summary>依病例編號取得覆核明細。</summary>
     [HttpGet("{caseId}")]
-    public Task<IActionResult> GetByCaseId(string caseId, CancellationToken token) => ExecuteAsync(async () =>
+    public async Task<ActionResult<CaseReviewDetailDto>> GetReview(string caseId, CancellationToken token)
     {
-        var detail = await service.GetReviewAsync(caseId, token);
-        return detail is null ? NotFound(new { message = $"找不到病例 {caseId}" }) : Ok(detail);
-    }, token);
+        var detail = await reviewService.GetReviewAsync(caseId, token);
+        return detail is null ? NotFound() : Ok(detail);
+    }
 
+    /// <summary>儲存待覆核草稿。</summary>
     [HttpPut("{caseId}/draft")]
-    public Task<IActionResult> SaveDraft(string caseId, [FromBody] SaveReviewRequest request, CancellationToken token) =>
-        ExecuteAsync(async () =>
-        {
-            var result = await service.SaveDraftAsync(caseId, request, token);
-            return result.Succeeded ? Ok(result) : BadRequest(result);
-        }, token);
+    public async Task<ActionResult<ReviewOperationResponse>> SaveDraft(
+        string caseId,
+        [FromBody] SaveReviewRequest request,
+        CancellationToken token)
+    {
+        var result = await reviewService.SaveDraftAsync(caseId, request, token);
+        return result.Succeeded ? Ok(result) : BadRequest(result);
+    }
 
+    /// <summary>送出審核並轉換 TW Core FHIR Bundle。</summary>
     [HttpPost("{caseId}/submit")]
-    public Task<IActionResult> Submit(string caseId, [FromBody] SaveReviewRequest request, CancellationToken token) =>
-        ExecuteAsync(async () =>
-        {
-            var result = await service.SubmitReviewAsync(caseId, request, token);
-            return result.Succeeded ? Ok(result) : BadRequest(result);
-        }, token);
+    public async Task<ActionResult<ReviewOperationResponse>> SubmitReview(
+        string caseId,
+        [FromBody] SaveReviewRequest request,
+        CancellationToken token)
+    {
+        var result = await reviewService.SubmitReviewAsync(caseId, request, token);
+        return result.Succeeded ? Ok(result) : BadRequest(result);
+    }
 
+    /// <summary>退回異常佇列。</summary>
     [HttpPost("{caseId}/return")]
-    public Task<IActionResult> ReturnToException(string caseId, [FromBody] ReturnReviewRequest request, CancellationToken token) =>
-        ExecuteAsync(async () =>
-        {
-            var result = await service.ReturnToExceptionAsync(caseId, request, token);
-            return result.Succeeded ? Ok(result) : BadRequest(result);
-        }, token);
+    public async Task<ActionResult<ReviewOperationResponse>> ReturnToException(
+        string caseId,
+        [FromBody] ReturnReviewRequest request,
+        CancellationToken token)
+    {
+        var result = await reviewService.ReturnToExceptionAsync(caseId, request, token);
+        return result.Succeeded ? Ok(result) : BadRequest(result);
+    }
 
+    /// <summary>匯出已核准病例的 TW Core FHIR Bundle JSON。</summary>
     [HttpGet("{caseId}/fhir")]
-    public Task<IActionResult> ExportFhir(string caseId, CancellationToken token) => ExecuteAsync(async () =>
+    public async Task<IActionResult> ExportFhirBundle(string caseId, CancellationToken token)
     {
-        var json = await service.ExportFhirBundleAsync(caseId, token);
-        return json is null
-            ? NotFound(new { message = "尚未產生該病例的 FHIR Bundle" })
-            : Content(json, "application/json; charset=utf-8");
-    }, token);
+        var json = await reviewService.ExportFhirBundleAsync(caseId, token);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return NotFound();
+        }
 
-    private async Task<IActionResult> ExecuteAsync(Func<Task<IActionResult>> action, CancellationToken token)
+        return Content(json, "application/json", Encoding.UTF8);
+    }
+
+    /// <summary>讀取指定病例與頁碼的去識別化報告圖片。</summary>
+    [HttpGet("{caseId}/pages/{pageNumber:int}/image")]
+    public IActionResult GetDeidentifiedPageImage(string caseId, int pageNumber)
     {
-        try
+        if (!long.TryParse(caseId, NumberStyles.None, CultureInfo.InvariantCulture, out var reportId) ||
+            reportId <= 0 ||
+            pageNumber <= 0)
         {
-            return await action();
+            return BadRequest();
         }
-        catch (Exception error) when (!token.IsCancellationRequested &&
-            (error is NpgsqlException or TimeoutException or InvalidOperationException))
+
+        var reportOcrDir = Path.Combine(
+            environment.ContentRootPath,
+            "PrivateUploads",
+            "ocr",
+            reportId.ToString(CultureInfo.InvariantCulture));
+
+        if (!Directory.Exists(reportOcrDir))
         {
-            logger.LogWarning("Review API operation failed ({ErrorType})", error.GetType().Name);
-            return StatusCode(503, new ReviewOperationResponse(false, "資料庫暫時無法存取，請稍後再試。"));
+            return NotFound();
         }
+
+        var fileName = $"page_{pageNumber:D3}.png";
+        var latestImage = Directory
+            .GetFiles(reportOcrDir, fileName, SearchOption.AllDirectories)
+            .Select(path => new FileInfo(path))
+            .OrderByDescending(fi => fi.LastWriteTimeUtc)
+            .FirstOrDefault();
+
+        if (latestImage is null || !latestImage.Exists)
+        {
+            return NotFound();
+        }
+
+        return PhysicalFile(latestImage.FullName, "image/png");
     }
 }
