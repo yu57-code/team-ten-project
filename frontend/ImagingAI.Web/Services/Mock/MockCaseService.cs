@@ -50,6 +50,36 @@ public sealed class MockCaseService(MockDataStore store) : ICaseService
         }
     }
 
+    public Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
+    {
+        lock (store.Sync)
+        {
+            var completed = store.Cases
+                .Where(c => c.Status == CaseStatus.Completed)
+                .OrderByDescending(c => c.UploadedAt)
+                .Select(c =>
+                {
+                    store.Reviews.TryGetValue(c.CaseId, out var detail);
+                    var fields = detail?.RequiredFields
+                        .Select(f => new StructuredFieldItem(f.Label, f.Value, false))
+                        .ToList() ?? [];
+
+                    return new ArchivedCaseViewModel(
+                        CaseId: c.CaseId,
+                        MedicalRecordNumber: c.MaskedMrn,
+                        ReportType: c.ReportType,
+                        ArchivedAt: c.UploadedAt,
+                        ReviewedBy: "醫療/資料審核人員",
+                        IsFhirSynced: true,
+                        Fields: fields,
+                        FhirJson: "{}");
+                })
+                .ToList();
+
+            return Task.FromResult<IReadOnlyList<ArchivedCaseViewModel>>(completed);
+        }
+    }
+
     public Task<CaseReviewDetail?> GetReviewAsync(string? caseId)
     {
         lock (store.Sync)

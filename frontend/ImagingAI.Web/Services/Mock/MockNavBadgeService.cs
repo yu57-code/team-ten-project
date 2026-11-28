@@ -6,6 +6,10 @@ namespace ImagingAI.Web.Services.Mock;
 /// <summary>側邊選單徽章：依模擬資料庫目前的內容計算（數字為 0 時不顯示徽章）。</summary>
 public sealed class MockNavBadgeService(MockDataStore store) : INavBadgeService
 {
+    public event Action? OnChange;
+
+    public void NotifyStateChanged() => OnChange?.Invoke();
+
     public Task<ReviewerNavCounts> GetReviewerCountsAsync()
     {
         lock (store.Sync)

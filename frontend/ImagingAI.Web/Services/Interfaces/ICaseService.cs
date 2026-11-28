@@ -20,6 +20,9 @@ public interface ICaseService
     /// <summary>待覆核病例 ID 清單（依上傳時間新到舊）。</summary>
     Task<IReadOnlyList<string>> GetPendingReviewIdsAsync();
 
+    /// <summary>已完成覆核並轉換結構化資料的病例清單。</summary>
+    Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync();
+
     Task<OperationResult> SaveReviewDraftAsync(CaseReviewDetail detail, string reviewer);
 
     /// <summary>送出審核並轉換 FHIR。所有重要結果都必須已勾選。</summary>
