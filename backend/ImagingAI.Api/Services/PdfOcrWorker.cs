@@ -493,7 +493,7 @@ public sealed class PdfOcrWorker(
                 Directory.CreateDirectory(attempt);
                 PrivateJsonFieldsStore.RestrictAttemptDirectory(attempt);
                 exitCode = await RunDeidPipelineAsync(powerShell, script, pdf, ocr,
-                    Path.Combine(source, "pages"), attempt, extraction, [], ocrPython, deidPython,
+                    Path.Combine(source, "pages"), attempt, extraction, null, null, ocrPython, deidPython,
                     timeout, resumeProcessTree: false, cancellationToken);
 
                 if (exitCode == 0)
@@ -650,10 +650,8 @@ public sealed class PdfOcrWorker(
             work.ReportId.ToString(CultureInfo.InvariantCulture) + ".mrn.protected");
         var uploadedMrn = dataProtection.CreateProtector("ImagingAI.Upload.Mrn.v1")
             .Unprotect(await File.ReadAllTextAsync(protectedMrnPath, cancellationToken)).Trim();
-        var extraMrns = new[] { uploadedMrn, correction.Request.ConfirmedMrn };
-
         var exit = await RunDeidPipelineAsync(powerShell, script, pdf, ocr, Path.Combine(source, "pages"),
-            resultDirectory, extraction, extraMrns, ocrPython, deidPython, timeout,
+            resultDirectory, extraction, uploadedMrn, correction, ocrPython, deidPython, timeout,
             resumeProcessTree: true, cancellationToken);
         if (exit != 0) throw new InvalidDataException("De-identification process did not complete successfully");
     }
@@ -690,14 +688,12 @@ public sealed class PdfOcrWorker(
 
     private async Task<int> RunDeidPipelineAsync(string powerShell, string script, string pdf, string ocr,
         string pageImageDirectory, string resultDirectory, JsonElement extraction,
-        IReadOnlyCollection<string> additionalMrns, string ocrPython, string deidPython,
+        string? uploadedMrn, ProtectedMrnCorrection? correction, string ocrPython, string deidPython,
         TimeSpan timeout, bool resumeProcessTree, CancellationToken cancellationToken)
     {
-        var expected = Path.Combine(resultDirectory, "expected_pii.json");
-        var known = BuildKnownPii(extraction, additionalMrns);
-        try
+        var known = BuildExpectedPii(extraction, uploadedMrn, correction);
+        return await WithExpectedPiiAsync(resultDirectory, known, async expected =>
         {
-            await File.WriteAllTextAsync(expected, JsonSerializer.Serialize(new { known_values = known }), cancellationToken);
             var arguments = new[]
             {
                 "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
@@ -709,41 +705,90 @@ public sealed class PdfOcrWorker(
                 ? await LocalDeidProcessRunner.RunAsync(powerShell, Path.GetDirectoryName(script)!, arguments,
                     timeout, cancellationToken)
                 : await RunProcessAsync(powerShell, Path.GetDirectoryName(script)!, arguments, timeout, cancellationToken);
+        }, () => logger.LogWarning("De-identification temporary cleanup failed for case {CaseId}",
+            extraction.TryGetProperty("case_id", out var caseId) ? caseId.GetString() : "unknown"), cancellationToken);
+    }
+
+    internal static async Task<int> WithExpectedPiiAsync(string resultDirectory, object known,
+        Func<string, Task<int>> execute, Action cleanupFailed, CancellationToken cancellationToken)
+    {
+        var expected = Path.Combine(resultDirectory, "expected_pii.json");
+        try
+        {
+            await File.WriteAllTextAsync(expected, JsonSerializer.Serialize(known), cancellationToken);
+            return await execute(expected);
         }
         finally
         {
             try { File.Delete(expected); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            { logger.LogWarning("De-identification temporary cleanup failed for case {CaseId}", extraction.TryGetProperty("case_id", out var caseId) ? caseId.GetString() : "unknown"); }
+            { cleanupFailed(); }
         }
     }
 
-    private static List<object> BuildKnownPii(JsonElement extraction, IEnumerable<string> additionalMrns)
+    internal static object BuildExpectedPii(JsonElement extraction, string? uploadedMrn,
+        ProtectedMrnCorrection? correction)
     {
+        var attempt = Guid.ParseExact(extraction.GetProperty("ocr_attempt_id").GetString()!, "N");
         var known = new List<object>();
-        var unique = new HashSet<(string Value, string Entity)>(StringTupleComparer.Ordinal);
-        foreach (var (field, entity) in new[] { ("mrn", "MRN"), ("patient_name", "PATIENT_NAME") })
+        var evidence = new List<object>();
+        var unique = new HashSet<(string Value, string Entity)>();
+        var mrnValues = new HashSet<string>(StringComparer.Ordinal);
+
+        void AddKnown(string value, string entity)
+        {
+            if (unique.Add((value, entity)))
+                known.Add(new { value, kind = "full", entity_type = entity });
+        }
+
+        foreach (var (field, entity, source) in new[]
+        {
+            ("mrn", "MRN", "OCR_MRN_CANDIDATE"),
+            ("patient_name", "PATIENT_NAME", "OCR_PATIENT_NAME_CANDIDATE")
+        })
         {
             foreach (var candidate in extraction.GetProperty("fields").GetProperty(field)
                          .GetProperty("candidates").EnumerateArray())
             {
                 var value = candidate.GetProperty("value").GetString();
-                if (!string.IsNullOrWhiteSpace(value) && unique.Add((value, entity)))
-                    known.Add(new { value, kind = "full", entity_type = entity });
+                if (string.IsNullOrWhiteSpace(value)) continue;
+                AddKnown(value, entity);
+                if (entity == "MRN") mrnValues.Add(value.Trim());
+                evidence.Add(new
+                {
+                    value, entity_type = entity, source,
+                    page = candidate.GetProperty("page"),
+                    block_id = candidate.GetProperty("block_id"),
+                    bbox = candidate.GetProperty("bbox"),
+                    confidence = candidate.GetProperty("confidence"),
+                    review_status = candidate.GetProperty("review_status")
+                });
             }
         }
-        foreach (var value in additionalMrns.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal))
-            if (unique.Add((value, "MRN"))) known.Add(new { value, kind = "full", entity_type = "MRN" });
-        return known;
-    }
-
-    private sealed class StringTupleComparer : IEqualityComparer<(string Value, string Entity)>
-    {
-        public static readonly StringTupleComparer Ordinal = new();
-        public bool Equals((string Value, string Entity) x, (string Value, string Entity) y) =>
-            StringComparer.Ordinal.Equals(x.Value, y.Value) && StringComparer.Ordinal.Equals(x.Entity, y.Entity);
-        public int GetHashCode((string Value, string Entity) value) =>
-            HashCode.Combine(StringComparer.Ordinal.GetHashCode(value.Value), StringComparer.Ordinal.GetHashCode(value.Entity));
+        var matched = correction is null && extraction.GetProperty("mrn_validation").GetString() == "MATCH";
+        // MATCH was persisted after an ordinal comparison to the protected upload value.
+        if (matched && mrnValues.Count == 1) uploadedMrn = mrnValues.Single();
+        if (!string.IsNullOrWhiteSpace(uploadedMrn))
+        {
+            AddKnown(uploadedMrn, "MRN");
+            evidence.Add(new { value = uploadedMrn, entity_type = "MRN", source = "UPLOAD_MRN",
+                review_status = "UNVERIFIED", exact_ocr_match = matched });
+        }
+        if (correction is not null)
+        {
+            var request = correction.Request;
+            if (request.OcrAttemptId != attempt) throw new InvalidDataException("Expected PII source mismatch");
+            AddKnown(request.ConfirmedMrn, "MRN");
+            evidence.Add(new
+            {
+                value = request.ConfirmedMrn, entity_type = "MRN", source = "MANUAL_CONFIRMED_MRN",
+                review_status = "REVALIDATED", correction_version = correction.Version,
+                correction_request_id = request.RequestId, correction_reason = request.Reason.ToString(),
+                references = request.EvidenceReferences.Select(reference => new { page = reference.Page, block_id = reference.BlockId })
+            });
+        }
+        return new { schema_version = "expected_pii/v1", ocr_attempt_id = attempt.ToString("N"),
+            known_values = known, evidence };
     }
 
     private async Task<int> RunOcrAsync(long caseId, string storageUri, string python,

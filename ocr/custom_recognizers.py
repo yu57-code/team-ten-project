@@ -9,6 +9,10 @@ from deid_rules import (
     NAME_STOP_WORDS,
     PII_FIELD_LABELS,
     STAFF_ROLE_WORDS,
+    is_mrn_placeholder,
+    is_mrn_value,
+    match_field_label,
+    paired_label,
 )
 
 
@@ -113,13 +117,14 @@ class MRNRecognizer(PatternRecognizer):
 
     def __init__(self):
 
+        label = label_regex_of("MRN")
         patterns = [
             Pattern(
                 name="medical_record_number",
                 regex=(
-                    r"(?i)(?:MRN|Medical Record Number|病歷號碼|病歷號)"
-                    r"\s*[:：]?\s*"
-                    r"([A-Z0-9][A-Z0-9-]{3,19})"
+                    rf"(?<![A-Za-z])(?:{paired_label(label)}|(?:{label})(?![A-Za-z]))"
+                    r"(?:[ \t]*[:：][ \t]*|[ \t]+)"
+                    r"([^\s]+)"
                 ),
                 score=0.85,
             )
@@ -151,8 +156,14 @@ class MRNRecognizer(PatternRecognizer):
 
                 start, end = match.span(1)
 
-                # 病歷號碼必定含數字（避免 MRN 後方的 Height 等欄位名稱被誤判）
-                if not re.search(r"\d", text[start:end]):
+                value = text[start:end]
+                suffix = text[end:].strip()
+                if not is_mrn_value(value) or (suffix and not match_field_label(suffix)):
+                    continue
+                label_text = text[match.start():start]
+                if not any(colon in label_text for colon in ":：") and (
+                    is_mrn_placeholder(value) or match_field_label(text[start:])
+                ):
                     continue
 
                 results.append(
@@ -181,6 +192,17 @@ EN_WORD = rf"(?!(?:{NAME_STOP_WORDS})\b)[A-Z][a-zA-Z'’]+"
 EN_NAME = (
     rf"{EN_WORD}(?:[ -]{EN_WORD})*\s*,\s*{EN_WORD}(?:[- ]{EN_WORD})*"
     rf"|{EN_WORD}(?:[ -]{EN_WORD}){{1,3}}"
+)
+
+# Initials are accepted only by a labeled patient-name recognizer.
+PATIENT_EN_WORD = rf"(?:{EN_WORD}|[A-Z]\.)"
+PATIENT_EN_NAME = (
+    rf"{PATIENT_EN_WORD}(?:[ -]{PATIENT_EN_WORD})*\s*,\s*{PATIENT_EN_WORD}(?:[- ]{PATIENT_EN_WORD})*"
+    rf"|{PATIENT_EN_WORD}(?:[ -]{PATIENT_EN_WORD}){{1,3}}"
+)
+PATIENT_NAME_VALUE = (
+    rf"(?:{CJK_NAME}(?:\s*[(（]?\s*(?:{PATIENT_EN_NAME})\s*[)）]?)?"
+    rf"|(?:{PATIENT_EN_NAME})(?:\s*[(（]?\s*{CJK_NAME}\s*[)）]?)?)"
 )
 
 # 姓名欄位值：中文、英文或中英混合（王小明 Wang, Xiao-Ming）
@@ -296,7 +318,7 @@ class ChinesePatientNameRecognizer(RegexFieldRecognizer):
                 name="patient_name_with_label",
                 regex=labeled(
                     label_regex_of("PATIENT_NAME"),
-                    NAME_VALUE,
+                    PATIENT_NAME_VALUE,
                 ),
                 score=0.85,
             ),

@@ -233,6 +233,76 @@ Test("Missing_reason_is_not_silently_defaulted", () =>
     return Task.CompletedTask;
 });
 
+Test("Expected_pii_preserves_distinct_sources_and_original_references", () =>
+{
+    var attempt = Guid.NewGuid();
+    var build = typeof(PdfOcrWorker).GetMethod("BuildExpectedPii",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+    foreach (var (status, uploaded, confirmed, reason) in new[]
+    {
+        ("MATCH", (string?)null, (string?)null, MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR),
+        ("MRN_MISMATCH", "OLD007", "0007", MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR),
+        ("MRN_MISMATCH", "FIX007", "FIX007", MrnCorrectionReason.OCR_RECOGNITION_ERROR),
+    })
+    {
+        object Field(string value, string block) => new { candidates = new[] {
+            new { value, page = 1, block_id = block, bbox = new[] { 1, 2, 30, 40 },
+                  confidence = 0.9, review_status = "UNVERIFIED" }
+        }};
+        var extraction = JsonSerializer.SerializeToElement(new
+        {
+            ocr_attempt_id = attempt.ToString("N"), mrn_validation = status,
+            fields = new { mrn = Field("0007", "block_0001"), patient_name = Field("Synthetic Person", "block_0002") }
+        });
+        var request = confirmed is null ? null : new MrnCorrectionRequest(Guid.NewGuid(), 1, attempt, "", "",
+            reason, confirmed, [new(1, "block_0001")], "synthetic note excluded");
+        var correction = request is null ? null : new ProtectedMrnCorrection(1, 2, 3, 4, DateTimeOffset.UtcNow, request);
+        var result = JsonSerializer.SerializeToElement(build.Invoke(null, [extraction, uploaded, correction]));
+        Check(result.GetProperty("schema_version").GetString() == "expected_pii/v1");
+        Check(result.GetProperty("ocr_attempt_id").GetString() == attempt.ToString("N"));
+        var evidence = result.GetProperty("evidence").EnumerateArray().ToDictionary(e => e.GetProperty("source").GetString()!);
+        Check(evidence["UPLOAD_MRN"].GetProperty("value").GetString() == (uploaded ?? "0007"));
+        Check(evidence["OCR_MRN_CANDIDATE"].GetProperty("review_status").GetString() == "UNVERIFIED");
+        Check(evidence["OCR_PATIENT_NAME_CANDIDATE"].GetProperty("bbox").GetArrayLength() == 4);
+        Check(result.GetProperty("known_values").EnumerateArray().Count(e => e.GetProperty("value").GetString() == "0007") == 1);
+        if (request is not null)
+        {
+            var human = evidence["MANUAL_CONFIRMED_MRN"];
+            Check(human.GetProperty("references")[0].GetProperty("block_id").GetString() == "block_0001");
+            Check(human.GetProperty("correction_request_id").GetGuid() == request.RequestId);
+            Check(!human.TryGetProperty("bbox", out _) && !human.TryGetProperty("note", out _));
+        }
+    }
+    return Task.CompletedTask;
+});
+
+Test("Expected_pii_temporary_file_is_removed_on_success_failure_and_cancellation", async () =>
+{
+    var run = typeof(PdfOcrWorker).GetMethod("WithExpectedPiiAsync",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+    var directory = Directory.CreateTempSubdirectory("expected-pii-fixture-");
+    try
+    {
+        foreach (var outcome in new[] { 0, 2, -1 })
+        {
+            Task<int> Execute(string path)
+            {
+                Check(File.Exists(path));
+                return outcome < 0 ? Task.FromCanceled<int>(new CancellationToken(true)) : Task.FromResult(outcome);
+            }
+            var task = (Task<int>)run.Invoke(null, [directory.FullName, new { known_values = Array.Empty<object>() },
+                (Func<string, Task<int>>)Execute, (Action)(() => Check(false)), CancellationToken.None])!;
+            if (outcome < 0)
+            {
+                try { await task; Check(false); } catch (OperationCanceledException) { }
+            }
+            else Check(await task == outcome);
+            Check(!File.Exists(Path.Combine(directory.FullName, "expected_pii.json")));
+        }
+    }
+    finally { directory.Delete(); }
+});
+
 if (args.Contains("--isolated-postgres", StringComparer.Ordinal))
 {
     const string fixture = "Host=127.0.0.1;Port=55484;Database=postgres;Username=isolated_mrn;Pooling=false;Timeout=5";

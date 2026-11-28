@@ -17,7 +17,7 @@ from custom_recognizers import (
     MedicalStaffNameRecognizer,
     InstitutionRecognizer,
 )
-from deid_rules import MEDICAL_TERM_SET
+from deid_rules import MEDICAL_MEASUREMENT, MEDICAL_TERM_SET, is_report_heading
 
 
 # =====================================================
@@ -31,7 +31,6 @@ TARGET_ENTITIES = [
     "PERSON",
     "EMAIL_ADDRESS",
     "PHONE_NUMBER",
-    "STUDY_ID",
     "ADDRESS",
     # 辨識醫師姓名的範圍，避免通用 PERSON 辨識器誤遮
     "MEDICAL_STAFF_NAME",
@@ -188,7 +187,8 @@ class PresidioService:
             # 過濾欄位標籤誤判
             if (
                 result.entity_type == "PERSON"
-                and (value.lower() in FIELD_LABELS or is_lab_results_heading(text, result.start, result.end))
+                and (value.lower() in FIELD_LABELS or is_lab_results_heading(text, result.start, result.end)
+                     or is_report_heading(text) or MEDICAL_MEASUREMENT.fullmatch(text))
             ):
                 continue
 

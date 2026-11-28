@@ -6,6 +6,49 @@ NATIONAL_ID_LABEL = (
     r"|national\s+id(?:\s+(?:number|no\.?))?"
 )
 
+CHINESE_STUDY_ID_LABEL = r"檢查單號|檢查編號|檢查號碼|檢查號"
+ENGLISH_STUDY_ID_LABEL = r"(?:study|accession|exam)\s+(?:number|no\.?|id)(?!\w)"
+STUDY_ID_LABEL = rf"{CHINESE_STUDY_ID_LABEL}|{ENGLISH_STUDY_ID_LABEL}"
+CHINESE_NUMBER_LABEL = r"報告編號|編號"
+ENGLISH_ORDER_LABEL = r"order\s+(?:number|no\.?|id)(?!\w)"
+
+
+def paired_label(aliases):
+    alias = rf"(?:{aliases})(?![A-Za-z])"
+    return rf"{alias}\s*/\s*{alias}"
+
+
+def is_mrn_value(value):
+    """Mirror MrnFormat.IsValid without changing the identifier text."""
+    return (
+        1 <= len(value) <= 50
+        and (value[0].isalpha() or value[0].isdecimal())
+        and all(char.isalpha() or char.isdecimal() or char in "._/-" for char in value)
+    )
+
+
+def is_mrn_placeholder(value):
+    return value.casefold() in {"unknown", "none", "missing", "n/a"}
+
+
+MEDICAL_MEASUREMENT = re.compile(
+    r"\s*(?:(?:BP|血壓)\s*[:：]?\s*[0-9]{2,3}\s*/\s*[0-9]{2,3}(?:\s*mmHg)?"
+    r"|(?:HR|心率|脈搏)\s*[:：]?\s*[0-9]{1,3}\s*bpm"
+    r"|SpO2\s*[:：]?\s*[0-9]{1,3}\s*%)\s*",
+    re.I | re.ASCII,
+)
+
+
+def is_report_heading(text):
+    return re.fullmatch(
+        r"\s*(?:vital signs|lab results|laboratory results|radiology report|clinical findings|"
+        r"影像報告|檢驗結果|生命徵象)\s*[:：]?\s*", text, re.I
+    ) is not None
+
+
+def is_name_initial(value):
+    return re.fullmatch(r"[A-Z]\.", value) is not None
+
 
 # =====================================================
 # 1. 個資欄位標籤
@@ -25,7 +68,7 @@ PII_FIELD_LABELS = [
         "PERSON",
     ),
     (
-        r"mrn|medical\s+record\s+(?:number|no\.?)|chart\s+(?:number|no\.?)"
+        r"(?<!\w)mrn|medical\s+record\s+(?:number|no\.?)|chart\s+(?:number|no\.?)"
         r"|病歷號碼|病歷號",
         "MRN",
         "MRN",
@@ -47,8 +90,7 @@ PII_FIELD_LABELS = [
         "VISIT_DATE",
     ),
     (
-        r"(?:study|accession|exam)\s+(?:number|no\.?|id)"
-        r"|檢查單號|檢查編號|檢查號碼|檢查號",
+        STUDY_ID_LABEL,
         "Study Number",
         "STUDY_ID",
     ),
@@ -69,12 +111,39 @@ PII_FIELD_LABELS = [
     ),
 ]
 
+# A bare Name keeps its original policy. A pair containing an explicit patient
+# alias inherits the explicit patient-name semantics in either order.
+PATIENT_ALIAS_PAIR = paired_label(PII_FIELD_LABELS[0][0] + "|" + PII_FIELD_LABELS[1][0])
+PAIRED_PII_LABELS = [
+    (PATIENT_ALIAS_PAIR, "Patient Name", "PATIENT_NAME"),
+    *((paired_label(pattern), canonical, entity)
+      for pattern, canonical, entity in PII_FIELD_LABELS if entity not in {"PATIENT_NAME", "PERSON", "STUDY_ID"}),
+]
+
 # 非個資欄位標籤：用來判斷「下一個欄位開始」
 NON_PII_FIELD_LABELS = (
     r"age|gender|sex|height|weight|bmi|bsa|blood\s+type"
-    r"|年齡|性[別别]|科[別别]|身高|體重|血型"
+    r"|年[齡龄]|性[別别]|科[別别]|身高|體重|血型"
+    r"|report\s+date|報告日期|report\s+type|報告類型|報告種類"
 )
+PAIRED_BOUNDARY_LABELS = "|".join(paired_label(aliases) for aliases in (
+    r"gender|sex|性[別别]", r"age|年[齡龄]",
+    r"report\s+date|報告日期", r"report\s+type|報告類型|報告種類",
+))
 
+# Keep identifier boundaries even when the label alone does not identify a study.
+NUMBER_FIELD_RE = re.compile(
+    rf"(?:{CHINESE_STUDY_ID_LABEL})"
+    rf"|(?<!\w)(?:{ENGLISH_STUDY_ID_LABEL}|{ENGLISH_ORDER_LABEL})"
+    rf"|(?<!\S)(?:{CHINESE_NUMBER_LABEL})",
+    re.IGNORECASE,
+)
+INLINE_PII_FIELD_RE = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(
+        pattern for pattern, _, entity in PII_FIELD_LABELS if entity != "STUDY_ID"
+    ) + r")(?=\s*[:：])|(?<!\w)mrn(?!\w)(?=\s|[:：]|$)",
+    re.IGNORECASE,
+)
 # 姓名後方不可能接續的欄位字詞（避免英文姓名吃到下一個欄位）
 NAME_STOP_WORDS = (
     r"Age|Gender|Sex|Male|Female|MRN|Height|Weight|Study|Date|Phone|Tel"
@@ -146,7 +215,6 @@ MASK_ENTITIES = {
     "TW_NATIONAL_ID",
     "EMAIL_ADDRESS",
     "PHONE_NUMBER",
-    "STUDY_ID",
     "ADDRESS",
 }
 
@@ -155,6 +223,7 @@ POLICY_PENDING_ENTITIES = set()
 
 # 專案規則：保留不遮蔽
 KEEP_ENTITIES = {
+    "STUDY_ID",
     "DATE_OF_BIRTH",
     "VISIT_DATE",
     "INSTITUTION_NAME",
@@ -181,19 +250,23 @@ def match_field_label(text):
     非個資標籤回傳 (None, None, 結束位置)；找不到回傳 None。
     """
 
-    for pattern, canonical, entity in PII_FIELD_LABELS:
+    for pattern, canonical, entity in PAIRED_PII_LABELS + PII_FIELD_LABELS:
 
+        boundary = "" if entity == "STUDY_ID" else r"(?![A-Za-z])"
         match = re.match(
-            rf"^\s*(?:{pattern})(?![A-Za-z])\s*[:：]?\s*",
+            rf"^\s*(?:{pattern}){boundary}\s*[:：]?\s*",
             text,
             re.IGNORECASE,
         )
 
         if match:
+            if pattern == PATIENT_ALIAS_PAIR and not re.search(PII_FIELD_LABELS[0][0], match[0], re.I):
+                return "Name", "PERSON", match.end()
             return canonical, entity, match.end()
 
     match = re.match(
-        rf"^\s*(?:{NON_PII_FIELD_LABELS})(?![A-Za-z])\s*[:：]?\s*",
+        rf"^\s*(?:{PAIRED_BOUNDARY_LABELS}|(?:{NON_PII_FIELD_LABELS})(?![A-Za-z])"
+        rf"|{CHINESE_NUMBER_LABEL}|{ENGLISH_ORDER_LABEL})\s*[:：]?\s*",
         text,
         re.IGNORECASE,
     )
