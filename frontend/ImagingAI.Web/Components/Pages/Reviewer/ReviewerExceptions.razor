@@ -5,6 +5,7 @@
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
+@inject IDialogService DialogService
 
 <PageTitle>異常佇列｜影像病例結構化平台</PageTitle>
 
@@ -46,7 +47,7 @@ else
                 <button type="button"
                         disabled="@_busy"
                         class="@(item.Id == _selected?.Id ? "item is-on" : "item")"
-                        @onclick="() => Select(item)">
+                        @onclick="() => SelectAsync(item)">
 
                     <span class="item-top">
                         <span class="ia-mono muted">
@@ -104,7 +105,7 @@ else
                         </p>
                     </div>
 
-                    <MudButton Href="@($"/reviewer/review/{_selected.CaseId}")"
+                    <MudButton OnClick="OpenOriginalDocumentDialogAsync"
                                Variant="Variant.Outlined"
                                Class="ia-btn">
                         檢視原始病歷與解析結果
@@ -128,26 +129,17 @@ else
                     {
                         <p role="alert">@_revalidationError</p>
                     }
-                    <div class="reason">
-                        <MudButton OnClick="LoadMrnEvidenceAsync" Disabled="@(_evidenceLoading || _busy || _pendingCorrection is not null)" Variant="Variant.Outlined">
-                            @(_evidenceLoading ? "載入中…" : "查看 MRN 比對內容")
-                        </MudButton>
-                        @if (_evidenceError is not null)
-                        {
+                    @if (_evidenceError is not null)
+                    {
+                        <div class="reason">
                             <p role="alert">@_evidenceError</p>
-                        }
-                        @if (_mrnEvidence is not null)
-                        {
-                            <p><b>上傳 MRN：</b><span class="ia-mono">@_mrnEvidence.UploadedMrn</span></p>
-                            @foreach (var candidate in _mrnEvidence.Candidates)
-                            {
-                                <p><b>OCR MRN：</b><span class="ia-mono">@candidate.Value</span>
-                                    ｜第 @candidate.Page 頁｜信心分數 @candidate.Confidence.ToString("P1")
-                                    ｜區塊 @candidate.BlockId｜位置 @string.Join(", ", candidate.Bbox)</p>
-                            }
-                            <p class="muted small">OCR 候選尚未經人工確認；目前修正版本：@(_mrnEvidence.CurrentCorrectionVersion?.ToString() ?? "未提供")。</p>
-                        }
-                    </div>
+                            <MudButton OnClick="LoadMrnEvidenceAsync"
+                                       Disabled="@(_evidenceLoading || _busy || _pendingCorrection is not null)"
+                                       Variant="Variant.Outlined">
+                                重新載入 MRN 比對內容
+                            </MudButton>
+                        </div>
+                    }
                 }
 
                 @* 驗證失敗位置 *@
@@ -211,7 +203,55 @@ else
                                     </td>
                                 </tr>
                             }
-                            @if (_selected.Comparisons.Count == 0)
+
+                            @if (_selected.Code == "MRN_MISMATCH" && _evidenceLoading)
+                            {
+                                <tr>
+                                    <td colspan="4" class="empty">正在載入 MRN 比對證據…</td>
+                                </tr>
+                            }
+                            else if (_selected.Code == "MRN_MISMATCH" && _mrnEvidence is not null)
+                            {
+                                @if (_mrnEvidence.Candidates.Count == 0)
+                                {
+                                    <tr>
+                                        <td class="strong">病歷號 (MRN)</td>
+                                        <td class="ia-mono muted">未擷取到候選值</td>
+                                        <td class="ia-mono">上傳輸入：@_mrnEvidence.UploadedMrn</td>
+                                        <td>
+                                            <StatusBadge Tone="BadgeTone.Err" Text="不一致" />
+                                        </td>
+                                    </tr>
+                                }
+                                else
+                                {
+                                    @foreach (var candidate in _mrnEvidence.Candidates)
+                                    {
+                                        <tr>
+                                            <td class="strong">病歷號 (MRN)</td>
+                                            <td class="ia-mono">
+                                                <div><b>@candidate.Value</b></div>
+                                                <div class="muted small">
+                                                    第 @candidate.Page 頁｜信心分數 @candidate.Confidence.ToString("P1")
+                                                </div>
+                                                @*<div class="muted small">
+                                                    位置 @string.Join(", ", candidate.Bbox)
+                                                </div>*@
+                                            </td>
+                                            <td class="ia-mono">
+                                                <div>上傳輸入：@_mrnEvidence.UploadedMrn</div>
+                                                <div class="muted small">
+                                                    修正版本：@(_mrnEvidence.CurrentCorrectionVersion?.ToString() ?? "未提供")
+                                                </div>
+                                            </td>
+                                            <td>
+                                                <StatusBadge Tone="BadgeTone.Err" Text="不一致 (MRN_MISMATCH)" />
+                                            </td>
+                                        </tr>
+                                    }
+                                }
+                            }
+                            else if (_selected.Comparisons.Count == 0)
                             {
                                 <tr>
                                     <td colspan="4" class="empty">尚無欄位比對明細</td>
@@ -262,9 +302,13 @@ else
                         </div>
                         <div class="fix-field">
                             <span class="ia-label">來源確認（請對照原始文件後勾選，不會自動填入 MRN）</span>
-                            @if (_mrnEvidence is null)
+                            @if (_evidenceLoading)
                             {
-                                <p class="muted small">請先查看 MRN 比對內容。</p>
+                                <p class="muted small">正在載入可核對的區塊來源…</p>
+                            }
+                            else if (_mrnEvidence is null)
+                            {
+                                <p class="muted small">尚未取得可核對的區塊來源。</p>
                             }
                             else
                             {
@@ -285,7 +329,7 @@ else
                         }
                         @if (_pendingCorrection is not null)
                         {
-                            <p role="alert">保存結果尚未確認；請按「儲存人工修正」重試原請求。切換病例會清除本頁草稿，切回後須先重新查看證據。</p>
+                            <p role="alert">保存結果尚未確認；請按「儲存人工修正」重試原請求。切換病例會清除本頁草稿。</p>
                         }
                     }
 
@@ -334,7 +378,7 @@ else
                                            Color="Color.Primary"
                                            DropShadow="false"
                                            Class="ia-btn"
-                                            Disabled="@(!CanRevalidateMrn)"
+                                           Disabled="@(!CanRevalidateMrn)"
                                            OnClick="RevalidateAsync">
                                     @(_busy ? "驗證中…" : _pendingRevalidation is null ? "重新驗證" : "重試重新驗證")
                                 </MudButton>
@@ -402,6 +446,32 @@ else
     {
         if (DraftLocked) return;
         if (confirmed) _confirmedSources.Add(reference); else _confirmedSources.Remove(reference);
+    }
+
+    private async Task OpenOriginalDocumentDialogAsync()
+    {
+        if (_selected is null) return;
+
+        var parameters = new DialogParameters<OriginalDocumentPreviewDialog>
+        {
+            { x => x.ExceptionId, _selected.Id },
+            { x => x.CaseId, _selected.CaseId },
+            { x => x.MrnEvidence, _mrnEvidence }
+        };
+
+        var options = new DialogOptions
+        {
+            Position = DialogPosition.CenterLeft,
+            MaxWidth = MaxWidth.Medium,
+            FullWidth = true,
+            CloseButton = true,
+            BackdropClick = false
+        };
+
+        await DialogService.ShowAsync<OriginalDocumentPreviewDialog>(
+            $"病例 #{_selected.CaseId} - 未去識別化原始上傳文件",
+            parameters,
+            options);
     }
 
     private async Task LoadMrnEvidenceAsync()
@@ -482,7 +552,7 @@ else
 
         if (next is not null)
         {
-            Select(next);
+            await SelectAsync(next);
             if (Guid.TryParse(RevalidationRequestFromQuery, out var retryId) &&
                 next.Status == ExceptionStatus.FixedPendingRevalidation &&
                 next.CaseProcessingStatus == "MRN_REVIEW_REQUIRED")
@@ -499,7 +569,7 @@ else
         }
     }
 
-    private void OnCategoryChanged(ExceptionCategory? category)
+    private async Task OnCategoryChanged(ExceptionCategory? category)
     {
         if (_busy) return;
         _category = category;
@@ -511,7 +581,7 @@ else
 
             if (first is not null)
             {
-                Select(first);
+                await SelectAsync(first);
             }
             else
             {
@@ -521,7 +591,7 @@ else
         }
     }
 
-    private void Select(ExceptionItem item)
+    private async Task SelectAsync(ExceptionItem item)
     {
         ClearMrnDraft();
         _selected = item;
@@ -529,6 +599,11 @@ else
         _fixValue = item.Code == "MRN_MISMATCH" ? string.Empty : item.FixValue;
         _merge = false;
         _note = item.Code == "MRN_MISMATCH" ? string.Empty : item.ResolutionNote ?? string.Empty;
+
+        if (item.Code == "MRN_MISMATCH")
+        {
+            await LoadMrnEvidenceAsync();
+        }
     }
 
     private void ClearMrnDraft()
@@ -587,11 +662,10 @@ else
                 {
                     var refreshed = await ExceptionService.GetOpenExceptionsAsync();
                     var current = refreshed.FirstOrDefault(item => item.Id == id);
-                    // Do not overwrite confirmed success with a stale/invalid list response.
                     if (current?.Status != ExceptionStatus.FixedPendingRevalidation)
                         throw new InvalidOperationException();
                     _items = refreshed;
-                    Select(current);
+                    await SelectAsync(current);
                 }
                 catch
                 {
@@ -612,7 +686,6 @@ else
         }
         catch
         {
-            // Keep the exact request: the server may have committed before the connection failed.
             Snackbar.Add("保存結果尚未確認，請按相同按鈕重試原請求。", Severity.Error);
         }
         finally

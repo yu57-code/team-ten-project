@@ -331,7 +331,7 @@ public class UploadController(
     }
 
     // 驗證 PDF、PNG、JPG、JPEG 的檔案標頭
-    private static bool IsValidFileSignature(
+    internal static bool IsValidFileSignature(
         ReadOnlySpan<byte> header,
         string extension)
     {

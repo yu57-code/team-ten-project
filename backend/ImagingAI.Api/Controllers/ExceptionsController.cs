@@ -1,7 +1,13 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using ImagingAI.Api.Data;
 using ImagingAI.Api.Models;
+using ImagingAI.Api.Models.Database;
 using ImagingAI.Api.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Npgsql;
 
 namespace ImagingAI.Api.Controllers;
@@ -136,6 +142,99 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
         {
             logger.LogWarning("MRN evidence query failed ({ErrorType})", error.GetType().Name);
             return StatusCode(503, new { message = "證據暫時無法讀取。" });
+        }
+    }
+
+    [HttpGet("{id}/original-file")]
+    public async Task<IActionResult> GetOriginalFile(string id, [FromServices] MrnEvidenceService access,
+        [FromServices] ImagingAiDbContext database, [FromServices] IConfiguration configuration,
+        [FromServices] IWebHostEnvironment environment, CancellationToken token)
+    {
+        Response.Headers.CacheControl = "no-store";
+        var credential = Request.Headers["X-Mrn-Review-Credential"].ToString();
+        if (string.IsNullOrEmpty(credential))
+            return Unauthorized();
+        if (!access.IsAuthorized(credential))
+            return StatusCode(403);
+        if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var exceptionId) || exceptionId <= 0)
+            return NotFound();
+
+        FileStream? stream = null;
+        try
+        {
+            var reviewerId = configuration.GetValue<long>("MrnReview:ReviewerId");
+            if (reviewerId <= 0 || !await database.UserAccounts.AnyAsync(user =>
+                user.UserId == reviewerId && user.IsActive && user.Role.RoleCode == "MEDICAL_REVIEWER", token))
+                return StatusCode(403);
+
+            var allowed = configuration.GetSection("MrnReview:AllowedSyntheticCaseIds").Get<long[]>() ?? [];
+            var allowAll = access.AllowAllInDevelopment;
+            var report = await database.ExceptionQueues
+                .Where(item => item.ExceptionId == exceptionId && !item.Report.IsDeleted &&
+                    (allowAll || allowed.Contains(item.ReportId)))
+                .Select(item => new { item.ReportId, item.Report.StorageUri, item.Report.Sha256Hash })
+                .SingleOrDefaultAsync(token);
+            if (report?.StorageUri is not string storage ||
+                !Regex.IsMatch(storage, @"\APrivateUploads/[a-f0-9]{32}\.(pdf|png|jpg|jpeg)\z"))
+                return NotFound();
+
+            var root = Path.Combine(environment.ContentRootPath, "PrivateUploads");
+            var path = Path.Combine(root, Path.GetFileName(storage));
+            if ((System.IO.File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0 ||
+                (System.IO.File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                return NotFound();
+
+            var extension = Path.GetExtension(path);
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                bufferSize: 65536, useAsync: true);
+            var header = new byte[8];
+            var headerSize = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, token);
+            if (!UploadController.IsValidFileSignature(header.AsSpan(0, headerSize), extension))
+                return StatusCode(415);
+
+            stream.Position = 0;
+            var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token));
+            if (!actualHash.Equals(report.Sha256Hash?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return Conflict();
+            stream.Position = 0;
+
+            database.AuditTrails.Add(new AuditTrail
+            {
+                ActorId = reviewerId,
+                ReportId = report.ReportId,
+                Action = "VIEW_UNREDACTED_ORIGINAL",
+                AfterJson = JsonSerializer.Serialize(new { exceptionId })
+            });
+            await database.SaveChangesAsync(token);
+
+            Response.Headers.XFrameOptions = "SAMEORIGIN";
+            Response.Headers.ContentSecurityPolicy = "frame-ancestors 'self'";
+            Response.Headers.XContentTypeOptions = "nosniff";
+            var contentType = extension switch
+            {
+                ".pdf" => "application/pdf",
+                ".png" => "image/png",
+                _ => "image/jpeg"
+            };
+            var result = File(stream, contentType);
+            stream = null; // MVC owns the stream once audit persistence has succeeded.
+            return result;
+        }
+        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return NotFound();
+        }
+        catch (Exception error) when (!token.IsCancellationRequested &&
+            (error is DbUpdateException or NpgsqlException or TimeoutException or IOException or
+                UnauthorizedAccessException or InvalidOperationException))
+        {
+            logger.LogWarning("Original preview failed ({ErrorType})", error.GetType().Name);
+            return StatusCode(503);
+        }
+        finally
+        {
+            if (stream is not null)
+                await stream.DisposeAsync();
         }
     }
 

@@ -12,6 +12,20 @@ public sealed class ApiExceptionService(HttpClient http, IConfiguration configur
     LocalDevelopmentAccess localAccess)
     : IExceptionService
 {
+    public async Task<HttpResponseMessage> GetOriginalFileAsync(string exceptionId, CancellationToken token)
+    {
+        var credential = configuration["MrnReview:TestCredential"];
+        if (!environment.IsDevelopment() || !localAccess.CanForward ||
+            !configuration.GetValue("MrnReview:Enabled", false) ||
+            string.IsNullOrWhiteSpace(credential) || credential.Length < 32)
+            return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"api/exceptions/{Uri.EscapeDataString(exceptionId)}/original-file");
+        request.Headers.Add("X-Mrn-Review-Credential", credential);
+        return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+    }
+
     public async Task<MrnEvidenceResult> GetMrnEvidenceAsync(string exceptionId)
     {
         var credential = configuration["MrnReview:TestCredential"];

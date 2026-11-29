@@ -867,6 +867,10 @@ class Detector:
                 ))
 
         # ---------- (3) 同一行合併文字（跨區塊） ----------
+        located_name_labels = set()
+        missing_name_labels = {item["label_block_id"] for item in halt_reasons
+                               if item["reason"] == "LABEL_WITHOUT_LOCATABLE_VALUE"
+                               and item["entity_type"] == "PATIENT_NAME"}
         ambiguous_name_anchors = {item["label_block_id"] for item in halt_reasons
                                   if item["reason"] == "PATIENT_NAME_CONTINUATION_UNVERIFIED"}
         for line in layout.lines:
@@ -900,12 +904,40 @@ class Detector:
                             for detection in detections
                         ):
                             continue
+                        label_block_id = None
+                        value_block = layout.by_id[block_id]
+                        if (result.entity_type == "PATIENT_NAME"
+                                and len(source_spans) == 1
+                                and start == 0 and end == len(value_block["text"])):
+                            for previous, current in zip(parts, parts[1:]):
+                                if current != (block_id, value_block["text"], 0):
+                                    continue
+                                anchor = layout.by_id[previous[0]]
+                                label = layout.labels[anchor["block_id"]]
+                                if (anchor["block_id"] in missing_name_labels
+                                        and previous == (anchor["block_id"], anchor["text"], 0)
+                                        and label and label[1] == "PATIENT_NAME"
+                                        and layout.is_pure_label(anchor)
+                                        and layout.right_chain(anchor, max_blocks=2, name_field=True)
+                                        == [value_block]
+                                        and vertical_overlap(anchor, value_block) >= 0.6
+                                        and 0 <= value_block["bbox"][0] - anchor["bbox"][2]
+                                        <= 6 * min(anchor["height"], value_block["height"])):
+                                    label_block_id = anchor["block_id"]
+                                    located_name_labels.add(label_block_id)
+                                break
                         detections.append(self._detection(
                             layout, block_id, result.entity_type, result.score,
                             "line_context", start, end, [],
-                            result=result, source_spans=source_spans,
+                            label_block_id=label_block_id, result=result, source_spans=source_spans,
                         ))
 
+        halt_reasons = [
+            item for item in halt_reasons
+            if not (item["reason"] == "LABEL_WITHOUT_LOCATABLE_VALUE"
+                    and item["entity_type"] == "PATIENT_NAME"
+                    and item["label_block_id"] in located_name_labels)
+        ]
         return layout, detections, review_items, halt_reasons
 
     def _detection(

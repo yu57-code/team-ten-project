@@ -57,7 +57,7 @@ builder.Services.AddHttpClient<IUploadService, ApiUploadService>(
 
 // 異常佇列 API（取代原本 MockExceptionService 註冊）
 builder.Services.AddHttpClient<
-    IExceptionService, ApiExceptionService>(
+    ApiExceptionService>(
     client =>
     {
         client.BaseAddress = new Uri(
@@ -68,6 +68,7 @@ builder.Services.AddHttpClient<
         var access = services.GetRequiredService<LocalDevelopmentAccess>();
         return builder.Environment.IsDevelopment() ? access.CreateHandler() : new SocketsHttpHandler();
     }).RedactLoggedHeaders(_ => true);
+builder.Services.AddTransient<IExceptionService>(services => services.GetRequiredService<ApiExceptionService>());
 
 // 待覆核 API（取代原本 MockCaseService 作為 ICaseService 實作）
 builder.Services.AddHttpClient<
