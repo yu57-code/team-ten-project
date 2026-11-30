@@ -12,16 +12,22 @@ using Microsoft.AspNetCore.Mvc.Controllers;
 using ImagingAI.Api.Auth;
 using ImagingAI.Api.Controllers;
 using ImagingAI.Api.Services;
+using ImagingAI.Api.Services.AdminUsers;
+using ImagingAI.Api.Contracts.AdminUsers;
 
 var root = Directory.GetCurrentDirectory();
 var mode = args.SingleOrDefault() ?? "smoke";
-if (mode is not ("quick" or "smoke" or "race" or "timed" or "outage" or "completion" or "api-child")) return 2;
+if (mode is not ("quick" or "smoke" or "race" or "timed" or "outage" or "completion" or "api-child" or "admin-users")) return 2;
 if (!File.Exists(Path.Combine(root, "frontend", "ImagingAI.Web", "ImagingAI.Web.csproj")) ||
     !File.Exists(Environment.GetEnvironmentVariable("PHASE77_CHROMIUM"))) return 2;
 if (mode != "api-child" && System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port is 7018 or 7090 or 17446 or 17447 or 17448 or 17449)) return 2;
 var sender = new Sender();
 string? controlPath = null;
+long Version(long id) => id == 413570438 && controlPath is not null && File.Exists(controlPath + ".auth-version") ? 2 : 1;
 bool IsActive(long id) => id != 413570438 || controlPath is null || !File.Exists(controlPath + ".disabled");
+DateTime? VerifiedAt(long id) =>
+    id == 413570438 && controlPath is not null && File.Exists(controlPath + ".email-unverified")
+        ? null : DateTime.UnixEpoch;
 string CurrentRole(long id) => id == 413570438 && controlPath is not null &&
     File.Exists(controlPath + ".changed-role") ? "MEDICAL_REVIEWER" : Primary(id);
 if (mode == "api-child")
@@ -47,15 +53,33 @@ WebApplication BuildApi()
     builder.Services.RemoveAll<AuthService>();
     builder.Services.RemoveAll<EmailOtpService>();
     builder.Services.AddSingleton<IEmailOtpSender>(sender);
-    builder.Services.AddScoped(sp => new AuthService((name,_) => Task.FromResult<AuthService.AccountCredentials?>(name is "413570452" or "413570438" or "413570359" ? Credentials(name) : null),
+    builder.Services.AddScoped(sp => new AuthService((name,_) => Task.FromResult<AuthService.AccountCredentials?>(name is "413570452" or "413570438" or "413570359" ? Credentials(name, IsActive(long.Parse(name))) with { AuthVersion = Version(long.Parse(name)) } : null),
     builder.Environment, sp.GetRequiredService<ILogger<AuthService>>(),
-    (id,_) => Task.FromResult<AuthService.AccountRoles?>(new(id,id.ToString(),IsActive(id),CurrentRole(id),id==413570452,id==413570452?"SYSTEM_ADMIN":null)),
+    (id,_) => Task.FromResult<AuthService.AccountRoles?>(new(id,id.ToString(),IsActive(id),CurrentRole(id),id==413570452,id==413570452?"SYSTEM_ADMIN":null,Version(id))),
     sp.GetRequiredService<AuthSessionStore>()));
     builder.Services.AddScoped(sp => new EmailOtpService((id,_) => Task.FromResult<EmailOtpAccount?>(new(id,id.ToString(),IsActive(id),
-    "synthetic@example.invalid",DateTime.UnixEpoch,CurrentRole(id),id==413570452?2:null,id==413570452?"SYSTEM_ADMIN":null)),
+    "synthetic@example.invalid",VerifiedAt(id),CurrentRole(id),id==413570452?2:null,id==413570452?"SYSTEM_ADMIN":null,Version(id))),
     sp.GetRequiredService<EmailOtpChallengeStore>(),sender,TimeProvider.System,sp.GetRequiredService<EmailOtpOptions>()));
+    if (mode == "admin-users")
+    {
+        builder.Services.AddSystemAdminAuthorization();
+        builder.Services.AddAdminReadAuthorizationResponses();
+        builder.Services.AddSingleton<AdminUserEntityTag>();
+        builder.Services.AddSingleton<IAdminUserReadStore, BrowserAdminStore>();
+    }
     var api=builder.Build();
+    if (mode == "admin-users")
+    {
+        api.UseRouting();
+        api.UseApiSecurityBoundary(true);
+        api.UseAuthentication();
+    }
     api.UseDevelopmentAuthBoundary(true);
+    if (mode == "admin-users")
+    {
+        api.UseAuthorization();
+        api.MapAdminUserReads();
+    }
     api.MapControllers();
     return api;
 }
@@ -69,7 +93,7 @@ webInfo.Environment["ASPNETCORE_ENVIRONMENT"]="Development";
 webInfo.Environment["Auth__EnableDevelopmentLogin"]="true";
 webInfo.Environment["ReverseProxy__Clusters__backend__Destinations__destination1__Address"]="https://localhost:7090/";
 var testAppData = Directory.CreateTempSubdirectory("phase77-web-");
-if (mode == "completion") controlPath = Path.Combine(testAppData.FullName, "control");
+if (mode is "completion" or "admin-users") controlPath = Path.Combine(testAppData.FullName, "control");
 webInfo.Environment["APPDATA"] = testAppData.FullName;
 webInfo.Environment["DOTNET_ENVIRONMENT"] = "Development";
 foreach (var key in webInfo.Environment.Keys.Where(k => k.StartsWith("EmailOtp__", StringComparison.OrdinalIgnoreCase)).ToArray())
@@ -97,9 +121,18 @@ try
     browser.Environment["PHASE77_CONTROL"] = Path.Combine(testAppData.FullName, "control");
     browser.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory,"acceptance.mjs"));
     browser.ArgumentList.Add(mode);
+    if (controlPath is not null)
+        File.WriteAllText(controlPath + ".otp-count", "0");
     using var process=Process.Start(browser)!;
-    sender.Deliver = code=>{process.StandardInput.WriteLine(code);process.StandardInput.Flush();};
-    using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(mode == "timed" ? 36 : mode == "completion" ? 6 : 3));
+    var delivered = 0;
+    sender.Deliver = code =>
+    {
+        if (controlPath is not null)
+            File.WriteAllText(controlPath + ".otp-count", Interlocked.Increment(ref delivered).ToString());
+        process.StandardInput.WriteLine(code);
+        process.StandardInput.Flush();
+    };
+    using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(mode == "timed" ? 36 : mode is "completion" or "admin-users" ? 6 : 3));
     try
     {
         if (mode != "outage") await process.WaitForExitAsync(deadline.Token);
@@ -178,11 +211,11 @@ static async Task VerifyApi(HttpClient http, Process child)
     throw new InvalidOperationException("Isolated API child did not accept HTTPS");
 }
 static string Primary(long id)=>id==413570438?"SYSTEM_ADMIN":"MEDICAL_REVIEWER";
-static AuthService.AccountCredentials Credentials(string name)
+static AuthService.AccountCredentials Credentials(string name, bool isActive)
 {
     var id=long.Parse(name);
     return new(id,name,new PasswordHasher<object>().HashPassword(new object(),"phase75-test-password"),
-        true,Primary(id),id==413570452,id==413570452?"SYSTEM_ADMIN":null);
+        isActive,Primary(id),id==413570452,id==413570452?"SYSTEM_ADMIN":null);
 }
 sealed class Sender : IEmailOtpSender
 {
@@ -193,6 +226,40 @@ sealed class Sender : IEmailOtpSender
         (Deliver ?? throw new InvalidOperationException())(code);
         return Task.CompletedTask;
     }
+}
+sealed class BrowserAdminStore : IAdminUserReadStore
+{
+    private static readonly AdminRole Admin = new("SYSTEM_ADMIN", "Fixture Admin");
+    private static readonly AdminRole Reviewer = new("MEDICAL_REVIEWER", "Fixture Reviewer");
+    private static readonly AdminUserSummary[] Users =
+    [
+        new(1, "fixture-alpha", "合成姓名", true, Admin, Reviewer, new(true, null), null),
+        new(2, "fixture-beta", null, false, Reviewer, null, new(false, null), null),
+        new(3, "fixture-gamma", null, true, Admin, null, new(true, DateTimeOffset.UnixEpoch), null)
+    ];
+
+    public async Task<AdminUserListResponse> ListAsync(AdminUserListQuery query, CancellationToken token)
+    {
+        if (query.Search == "alpha")
+            await Task.Delay(1200, token);
+        var rows = Users.Where(row =>
+            (query.IsActive is null || row.IsActive == query.IsActive) &&
+            (string.IsNullOrEmpty(query.RoleCode) || row.PrimaryRole.Code == query.RoleCode || row.SecondaryRole?.Code == query.RoleCode) &&
+            (string.IsNullOrEmpty(query.Search) || row.Username.Contains(query.Search) || row.DisplayName?.Contains(query.Search) == true))
+            .ToArray();
+        return new(rows.Skip((query.Page - 1) * query.PageSize).Take(query.PageSize).ToArray(), query.Page, query.PageSize, rows.Length);
+    }
+
+    public Task<AdminUserDetailResult?> GetAsync(long userId, CancellationToken token)
+    {
+        var row = Users.SingleOrDefault(user => user.UserId == userId);
+        return Task.FromResult<AdminUserDetailResult?>(row is null ? null : new(
+            new(row.UserId, row.Username, row.DisplayName, row.IsActive, row.PrimaryRole,
+                row.SecondaryRole, row.Email, row.LastLoginAt, true, false, false), 1));
+    }
+
+    public Task<AdminRoleListResponse> ListRolesAsync(CancellationToken token) =>
+        Task.FromResult(new AdminRoleListResponse([Reviewer, Admin]));
 }
 sealed class AuthOnly : IApplicationFeatureProvider<ControllerFeature>
 {

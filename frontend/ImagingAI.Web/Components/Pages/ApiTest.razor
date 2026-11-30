@@ -1,10 +1,8 @@
 @page "/api-test"
 @rendermode InteractiveServer
 
-@using ImagingAI.Web.Services
 @using MudBlazor
 
-@inject ApiHealthService ApiHealthService
 
 <PageTitle>後端 API 連線測試</PageTitle>
 
@@ -22,62 +20,15 @@
 
         <MudButton Variant="Variant.Filled"
                    Color="Color.Primary"
-                   Disabled="@_loading"
                    OnClick="TestConnectionAsync">
 
-            @if (_loading)
-            {
-                <MudText>連線測試中...</MudText>
-            }
-            else
-            {
-                <MudText>測試後端連線</MudText>
-            }
-
+            <MudText>測試後端連線</MudText>
         </MudButton>
 
-        @if (_loading)
+        @if (_checked)
         {
-            <MudProgressLinear Indeterminate="true"
-                               Color="Color.Primary"
-                               Class="mt-4" />
-        }
-
-        @if (_result != null)
-        {
-            <MudAlert Severity="Severity.Success" Class="mt-5">
-
-                後端 API 連線成功！
-
-            </MudAlert>
-
-            <MudPaper Class="pa-4 mt-4" Outlined="true">
-
-                <MudText>
-                    <b>Status：</b> @_result.Status
-                </MudText>
-
-                <MudText>
-                    <b>Service：</b> @_result.Service
-                </MudText>
-
-                <MudText>
-                    <b>Message：</b> @_result.Message
-                </MudText>
-
-                <MudText>
-                    <b>Timestamp：</b> @_result.Timestamp
-                </MudText>
-
-            </MudPaper>
-        }
-
-        @if (!string.IsNullOrEmpty(_error))
-        {
-            <MudAlert Severity="Severity.Error" Class="mt-5">
-
-                後端 API 連線失敗：@_error
-
+            <MudAlert Severity="Severity.Info" Class="mt-5">
+                Mock 模式未執行後端連線測試。
             </MudAlert>
         }
 
@@ -86,37 +37,7 @@
 </MudContainer>
 
 @code {
+    private bool _checked;
 
-    private bool _loading = false;
-
-    private ApiHealthResponse? _result;
-
-    private string? _error;
-
-    private async Task TestConnectionAsync()
-    {
-        _loading = true;
-
-        _result = null;
-
-        _error = null;
-
-        try
-        {
-            _result = await ApiHealthService.CheckHealthAsync();
-
-            if (_result == null)
-            {
-                _error = "後端沒有回傳有效資料。";
-            }
-        }
-        catch (Exception ex)
-        {
-            _error = ex.Message;
-        }
-        finally
-        {
-            _loading = false;
-        }
-    }
+    private void TestConnectionAsync() => _checked = true;
 }

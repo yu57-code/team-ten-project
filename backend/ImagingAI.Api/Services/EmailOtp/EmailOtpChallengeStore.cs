@@ -85,13 +85,13 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal long? FindAccount(string? id, IPAddress source)
+    internal EmailOtpAccount? FindAccount(string? id, IPAddress source)
     {
         lock (gate)
         {
             if (!disposed && ValidId(id) && challenges.TryGetValue(id!, out var item) &&
                 item.Source.Equals(source))
-                return item.Account.Id;
+                return item.Account;
             return null;
         }
     }
@@ -173,6 +173,16 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         {
             if (ValidId(id) && challenges.TryGetValue(id, out var item) && item.Source.Equals(source))
                 End(item, State.Revoked);
+        }
+    }
+
+    internal void RevokeOlderVersions(long userId, long currentVersion)
+    {
+        lock (gate)
+        {
+            foreach (var item in challenges.Values.Where(item =>
+                item.Account.Id == userId && item.Account.AuthVersion < currentVersion).ToArray())
+                Remove(item.Id);
         }
     }
 

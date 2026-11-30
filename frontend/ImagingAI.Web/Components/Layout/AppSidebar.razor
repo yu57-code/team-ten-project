@@ -115,7 +115,8 @@ else if (visibleUser is { } user)
             principal.Identity?.Name is not { Length: > 0 } name)
             return null;
 
-        return new(name, name, role, StringInfo.GetNextTextElement(name), MfaEnabled: false);
+        return new(name, name, role, StringInfo.GetNextTextElement(name),
+            MfaEnabled: principal.HasClaim(DevAuthIdentityHandler.SessionMfaClaim, "true"));
     }
 
     private bool IsLinkEnabled(NavItem item)

@@ -23,6 +23,8 @@ public sealed record VerifiedAccount(
     string Username,
     IReadOnlyList<string> RoleCodes)
 {
+    internal long AuthVersion { get; init; } = 1;
+
     public bool RequiresRoleSelection => RoleCodes.Count > 1;
 }
 
@@ -58,6 +60,7 @@ public sealed class RoleConfirmationResult
             ? account!.RoleCodes : Array.Empty<string>();
         RoleNotAllowed = roleNotAllowed;
         Authorization = authorization;
+        AuthVersion = account?.AuthVersion;
     }
 
     public RoleConfirmationStatus Status { get; }
@@ -72,6 +75,7 @@ public sealed class RoleConfirmationResult
 
     internal IReadOnlyList<string> ConfirmedRoleCodes { get; }
     internal bool RoleNotAllowed { get; }
+    internal long? AuthVersion { get; }
     internal object? Authorization { get; }
 }
 

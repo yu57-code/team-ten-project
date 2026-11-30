@@ -15,5 +15,5 @@ internal sealed class TestOtpSender : IEmailOtpSender
 
     internal static EmailOtpAccount Binding(AuthService.AccountCredentials row) =>
         new(row.UserId, row.Username, row.IsActive, $"synthetic-{row.UserId}@example.invalid", DateTime.UnixEpoch,
-            row.PrimaryRoleCode, row.HasSecondaryRole ? 2 : null, row.SecondaryRoleCode);
+            row.PrimaryRoleCode, row.HasSecondaryRole ? 2 : null, row.SecondaryRoleCode, row.AuthVersion);
 }

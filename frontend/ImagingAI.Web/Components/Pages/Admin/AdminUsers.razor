@@ -1,6 +1,10 @@
 @page "/admin/users"
-@inject IUserService UserService
-@inject IAuthService Auth
+@using ImagingAI.Web.Services.Api
+@using ImagingAI.Web.Services.Auth
+@using Microsoft.AspNetCore.Components.Authorization
+@implements IDisposable
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
 @inject ISnackbar Snackbar
 
 <PageTitle>使用者與角色權限｜影像病例結構化平台</PageTitle>
@@ -9,7 +13,7 @@
             Subtitle="管理 UserAccount 與 Role；所有帳號皆須啟用 MFA，權限變更會寫入稽核軌跡。">
     <Actions>
         <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                   StartIcon="@Icons.Material.Filled.Add" OnClick="OpenCreate">
+                   StartIcon="@Icons.Material.Filled.Add" Disabled="IsReal" OnClick="OpenCreate">
             新增使用者
         </MudButton>
     </Actions>
@@ -44,7 +48,7 @@
             <div class="buttons">
                 <MudButton Variant="Variant.Outlined" Class="ia-btn" OnClick="() => _formOpen = false">取消</MudButton>
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                           Disabled="_busy" OnClick="SaveAsync">儲存</MudButton>
+                           Disabled="@(IsReal || _busy)" OnClick="SaveAsync">儲存</MudButton>
             </div>
         </div>
     </section>
@@ -55,17 +59,46 @@
     <div class="toolbar">
         <div class="search">
             <label for="user-search" class="ia-sr-only">搜尋使用者</label>
-            <input id="user-search" class="ia-field" type="search" placeholder="搜尋帳號或姓名"
-                   @bind="_keyword" @bind:event="oninput" />
+            @if (IsReal)
+            {
+                <input id="user-search" class="ia-field" type="search" placeholder="搜尋帳號或姓名"
+                       maxlength="100" @bind="_keyword" @bind:after="RefreshAsync" />
+            }
+            else
+            {
+                <input id="user-search" class="ia-field" type="search" placeholder="搜尋帳號或姓名"
+                       @bind="_keyword" @bind:event="oninput" />
+            }
         </div>
         <div class="role-filter">
             <label for="role-filter" class="ia-sr-only">角色</label>
+            @if (IsReal)
+            {
+                <select id="role-filter" class="ia-field" @bind="_realRole" @bind:after="RefreshAsync">
+                    <option value="">全部角色</option>
+                    @foreach (var role in _roles)
+                    {
+                        <option value="@role.Code">@role.DisplayName</option>
+                    }
+                </select>
+            }
+            else
+            {
             <select id="role-filter" class="ia-field" @bind="_roleFilter">
                 <option value="">全部角色</option>
                 <option value="@UserRole.MEDICAL_REVIEWER">醫療／資料審核人員</option>
                 <option value="@UserRole.SYSTEM_ADMIN">系統管理／維護人員</option>
             </select>
+            }
         </div>
+        @if (IsReal)
+        {
+            <label>啟用狀態
+                <select class="ia-field" @bind="_activeFilter" @bind:after="RefreshAsync">
+                    <option value="">全部</option><option value="true">啟用</option><option value="false">停用</option>
+                </select>
+            </label>
+        }
     </div>
     <div class="ia-table-wrap">
         <table class="ia-table">
@@ -73,6 +106,41 @@
                 <tr><th>帳號</th><th>姓名</th><th>角色</th><th>MFA</th><th>最後登入</th><th>啟用</th><th><span class="ia-sr-only">操作</span></th></tr>
             </thead>
             <tbody>
+                @if (IsReal)
+                {
+                    @foreach (var user in _realPage?.Items ?? [])
+                    {
+                        <tr @key="user.UserId">
+                            <td class="ia-mono">
+                                <details>
+                                    <summary @onclick="() => ShowDetailsAsync(user.UserId)">@user.Username</summary>
+                                    @if (_detail?.UserId == user.UserId)
+                                    {
+                                        <div>@(_detail.DisplayName ?? "—")</div>
+                                        <div>@_detail.PrimaryRole.DisplayName @(_detail.SecondaryRole?.DisplayName)</div>
+                                        <div>@EmailState(_detail.Email) @_detail.Email.MaskedAddress</div>
+                                        <div>@(_detail.LastLoginAt?.ToString("MM/dd HH:mm") ?? "—")</div>
+                                    }
+                                </details>
+                            </td>
+                            <td>@(user.DisplayName ?? "—")</td>
+                            <td>@user.PrimaryRole.DisplayName @if (user.SecondaryRole is { } secondary) { <div>@secondary.DisplayName</div> }</td>
+                            <td>@EmailState(user.Email) @user.Email.MaskedAddress</td>
+                            <td class="muted">@(user.LastLoginAt?.ToString("MM/dd HH:mm") ?? "—")</td>
+                            <td><MudSwitch T="bool" Value="user.IsActive" Disabled="true" aria-label="啟用狀態" /></td>
+                            <td class="right"><div class="row-actions">
+                                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="true">編輯</MudButton>
+                                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="true">重設 MFA</MudButton>
+                            </div></td>
+                        </tr>
+                    }
+                    @if (_realPage?.Items.Count is not > 0)
+                    {
+                        <tr><td colspan="7" class="empty">@(_readError ?? (_realPage is null ? "載入中…" : "沒有符合條件的帳號"))</td></tr>
+                    }
+                }
+                else
+                {
                 @foreach (var user in FilteredUsers)
                 {
                     var isSelf = string.Equals(user.Username, Auth.CurrentUser?.Username, StringComparison.OrdinalIgnoreCase);
@@ -108,9 +176,22 @@
                         </td>
                     </tr>
                 }
+                }
             </tbody>
         </table>
     </div>
+    @if (IsReal && _realPage is { } current)
+    {
+        <div class="toolbar">
+            <label>頁碼 <input class="ia-field" type="number" min="1" max="@LastPage" value="@current.Page" @onchange="ChangePageAsync" /></label>
+            <label>每頁
+                <select class="ia-field" @bind="_pageSize" @bind:after="RefreshAsync">
+                    <option value="2">2</option><option value="10">10</option><option value="25">25</option><option value="50">50</option>
+                </select>
+            </label>
+            <span class="muted">共 @current.TotalCount 筆</span>
+        </div>
+    }
 </section>
 
 @* ---------- 角色權限對照 ---------- *@
@@ -137,6 +218,24 @@
 </section>
 
 @code {
+    private ApiUserService? _api;
+    private AuthenticationStateProvider? _identity;
+    private bool IsReal => _api is not null;
+    private IUserService UserService => Services.GetRequiredService<IUserService>();
+    private IAuthService Auth => Services.GetRequiredService<IAuthService>();
+    private ApiUserService.UserPage? _realPage;
+    private ApiUserService.UserDetail? _detail;
+    private IReadOnlyList<ApiUserService.Role> _roles = [];
+    private string? _readError;
+    private string? _realRole;
+    private string? _activeFilter;
+    private int _page = 1;
+    private int _pageSize = 25;
+    private long _readVersion;
+    private long _detailVersion;
+    private bool _disposed;
+    private long LastPage => Math.Max(1, (_realPage?.TotalCount ?? 0) / _pageSize +
+        ((_realPage?.TotalCount ?? 0) % _pageSize == 0 ? 0 : 1));
     private IReadOnlyList<ManagedUser>? _users;
     private string _keyword = string.Empty;
     private UserRole? _roleFilter;
@@ -154,12 +253,137 @@
                     || u.Username.Contains(_keyword.Trim(), StringComparison.OrdinalIgnoreCase)
                     || u.DisplayName.Contains(_keyword.Trim(), StringComparison.OrdinalIgnoreCase));
 
-    protected override async Task OnInitializedAsync() => await LoadAsync();
+    protected override async Task OnInitializedAsync()
+    {
+        if (Services.GetService<DevAuthWebRegistration.EnabledMode>() is null)
+        {
+            await LoadAsync();
+            return;
+        }
+        _api = Services.GetRequiredService<ApiUserService>();
+        _identity = Services.GetRequiredService<AuthenticationStateProvider>();
+        _identity.AuthenticationStateChanged += OnAuthenticationChanged;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _api is null)
+            return;
+        var version = _readVersion;
+        var roles = await _api.RolesAsync();
+        if (_disposed || version != _readVersion)
+            return;
+        if (roles.Value is null)
+            FailRead(roles.Status);
+        else
+        {
+            _roles = roles.Value.Items;
+            await ReadPageAsync();
+        }
+        StateHasChanged();
+    }
+
+    private Task RefreshAsync()
+    {
+        _page = 1;
+        return ReadPageAsync();
+    }
+
+    private Task ChangePageAsync(ChangeEventArgs change)
+    {
+        if (!int.TryParse(change.Value?.ToString(), out var page) || page < 1 || page > LastPage)
+            return Task.CompletedTask;
+        _page = page;
+        return ReadPageAsync();
+    }
+
+    private async Task ReadPageAsync()
+    {
+        if (_api is null || _disposed)
+            return;
+        ClearRead();
+        var version = _readVersion;
+        _readError = null;
+        var active = bool.TryParse(_activeFilter, out var filter) ? (bool?)filter : null;
+        var reply = await _api.ListAsync(_keyword, _realRole, active, _page, _pageSize);
+        if (_disposed || version != _readVersion)
+            return;
+        if (reply.Value is null)
+            FailRead(reply.Status);
+        else
+            _realPage = reply.Value;
+    }
+
+    private async Task ShowDetailsAsync(long id)
+    {
+        if (_api is null || _disposed)
+            return;
+        _detail = null;
+        var version = ++_detailVersion;
+        var reply = await _api.GetAsync(id);
+        if (_disposed || version != _detailVersion)
+            return;
+        if (reply.Value is null)
+        {
+            FailRead(reply.Status);
+            return;
+        }
+        _detail = reply.Value;
+    }
+
+    private void ClearRead()
+    {
+        _readVersion++;
+        _detailVersion++;
+        _realPage = null;
+        _detail = null;
+    }
+
+    private void FailRead(int status)
+    {
+        ClearRead();
+        _readError = status switch
+        {
+            400 => "查詢條件無效。",
+            401 => "登入已失效，請重新登入。",
+            403 => "目前角色無法查看使用者。",
+            404 => "查無資料或使用者管理尚未開放。",
+            _ => "目前無法載入使用者，請稍後再試。"
+        };
+        if (status == 401)
+            Navigation.NavigateTo("/login", forceLoad: true);
+    }
+
+    private void OnAuthenticationChanged(Task<AuthenticationState> state) => _ = InvokeAsync(async () =>
+    {
+        if (_disposed || (await state).User.IsInRole(nameof(UserRole.SYSTEM_ADMIN)))
+            return;
+        ClearRead();
+        _roles = [];
+        _readError = "管理員登入已失效。";
+        StateHasChanged();
+    });
+
+    private static string EmailState(ApiUserService.Email email) => email.State switch
+    {
+        "verified" => "已驗證",
+        "pendingVerification" => "待驗證",
+        "unbound" => "未綁定",
+        _ => "—"
+    };
+
+    public void Dispose()
+    {
+        _disposed = true;
+        if (_identity is not null)
+            _identity.AuthenticationStateChanged -= OnAuthenticationChanged;
+    }
 
     private async Task LoadAsync() => _users = await UserService.GetUsersAsync();
 
     private void OpenCreate()
     {
+        if (IsReal) return;
         _editingUsername = null;
         _draft = new UserDraft();
         _formOpen = true;
@@ -167,6 +391,7 @@
 
     private void OpenEdit(ManagedUser user)
     {
+        if (IsReal) return;
         _editingUsername = user.Username;
         _draft = new UserDraft { Username = user.Username, DisplayName = user.DisplayName, Role = user.Role };
         _formOpen = true;
@@ -174,6 +399,7 @@
 
     private async Task SaveAsync()
     {
+        if (IsReal) return;
         _busy = true;
         var result = _editingUsername is null
             ? await UserService.AddUserAsync(_draft, UserName)
@@ -190,6 +416,7 @@
 
     private async Task SetActiveAsync(ManagedUser user, bool isActive)
     {
+        if (IsReal) return;
         var result = await UserService.SetActiveAsync(user.Username, isActive, UserName);
         Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
         await LoadAsync();
@@ -197,6 +424,7 @@
 
     private async Task ResetMfaAsync(ManagedUser user)
     {
+        if (IsReal) return;
         var result = await UserService.ResetMfaAsync(user.Username, UserName);
         Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
         await LoadAsync();

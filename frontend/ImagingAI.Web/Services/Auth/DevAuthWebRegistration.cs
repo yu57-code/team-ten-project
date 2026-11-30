@@ -1,3 +1,4 @@
+using Yarp.ReverseProxy.Configuration;
 using Microsoft.AspNetCore.Authentication;
 using System.Security.Claims;
 using Microsoft.AspNetCore.DataProtection;
@@ -207,11 +208,38 @@ public static class DevAuthWebRegistration
             site.Count == 1 && site[0] == "same-origin";
     }
 
-    private static bool IsAuthProxyRequest(HttpRequest request)
+    internal const string AuthProxyCluster = "phase52-auth";
+    internal static IReadOnlyList<RouteConfig> AuthProxyRoutes { get; } =
+    [
+        AuthRoute("/api/auth/csrf", HttpMethods.Get),
+        AuthRoute("/api/auth/login", HttpMethods.Post),
+        AuthRoute("/api/auth/otp/verify", HttpMethods.Post),
+        AuthRoute("/api/auth/otp/resend", HttpMethods.Post),
+        AuthRoute("/api/auth/select-role", HttpMethods.Post),
+        AuthRoute("/api/auth/me", HttpMethods.Get),
+        AuthRoute("/api/auth/logout", HttpMethods.Post),
+        AuthRoute("/api/admin/users", HttpMethods.Get),
+        AuthRoute("/api/admin/users/{userId}", HttpMethods.Get),
+        AuthRoute("/api/admin/roles", HttpMethods.Get)
+    ];
+
+    private static RouteConfig AuthRoute(string path, string method) => new()
     {
-        var path = request.Path.Value?.ToLowerInvariant();
-        return HttpMethods.IsGet(request.Method) && path is ("/api/auth/csrf" or "/api/auth/me") ||
-               HttpMethods.IsPost(request.Method) && path is ("/api/auth/login" or "/api/auth/otp/verify" or
-                   "/api/auth/otp/resend" or "/api/auth/select-role" or "/api/auth/logout");
-    }
+        RouteId = path,
+        ClusterId = AuthProxyCluster,
+        Match = new() { Path = path, Methods = [method] },
+        Transforms =
+        [
+            new Dictionary<string, string> { ["X-Forwarded"] = "Off" },
+            new Dictionary<string, string> { ["RequestHeaderRemove"] = "Forwarded" }
+        ]
+    };
+
+    private static bool IsAuthProxyRequest(HttpRequest request) =>
+        (!request.PathBase.HasValue && HttpMethods.IsGet(request.Method) &&
+         request.HttpContext.GetEndpoint() is RouteEndpoint endpoint &&
+         endpoint.RoutePattern.RawText == "/api/admin/users/{userId}") ||
+        AuthProxyRoutes.Any(route =>
+            string.Equals(request.Path.Value, route.Match.Path, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(request.Method, route.Match.Methods![0], StringComparison.Ordinal));
 }

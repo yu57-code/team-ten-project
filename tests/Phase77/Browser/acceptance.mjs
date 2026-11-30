@@ -3,17 +3,28 @@ import {mkdtemp,rm,writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-const base="https://localhost:7018", profiles=[];
+const mockMode=process.argv.includes("phase52-mock");
+const base=mockMode?"https://localhost:17451":"https://localhost:7018", profiles=[];
 const chrome=process.env.PHASE77_CHROMIUM;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 class WaitTimeout extends Error {}
+class ProbeLost extends Error {}
+function detachReason(value) {
+ const known = new Map([
+   ["target_closed", "target_closed"], ["Target closed.", "target_closed"],
+   ["Render process gone.", "renderer_gone"],
+   ["replaced_with_devtools", "replaced_with_devtools"],
+   ["Connection closed.", "connection_closed"]
+ ]);
+ return known.get(value) ?? "unclassified";
+}
 let activeCase="Chromium startup", activeStep="open browser", activePage, expectation="browser debugger reachable";
 function step(test, page, action, expected) {
  activeCase=test; activePage=page; activeStep=action; expectation=expected;
 }
 async function wait(fn,label,ms=15000){
  const at=Date.now()+ms; let probeError;
- while(Date.now()<at){try{if(await fn())return;}catch(e){probeError=e?.constructor?.name;}await delay(120);}
+ while(Date.now()<at){try{if(await fn())return;}catch(e){if(e instanceof ProbeLost)throw e;probeError=e?.constructor?.name;}await delay(120);}
  throw new WaitTimeout(label,{cause:probeError});
 }
 let loginRequests=0, frames=0, pollMessages=0, leaks=0;
@@ -21,13 +32,57 @@ const sensitive=new Set();
 async function profile(port,fallback=false){
  const dir=await mkdtemp(path.join(os.tmpdir(),"ImagingAI451-Chromium-"));
  const proc=spawn(chrome,["--user-data-dir="+dir,"--remote-debugging-port="+port,"--no-proxy-server","--disable-background-networking","about:blank"],{windowsHide:true,stdio:"ignore"});
- profiles.push({dir,proc});const root="http://127.0.0.1:"+port;
+ const instance={dir,proc,stopping:false};
+ profiles.push(instance);const root="http://127.0.0.1:"+port;
  await wait(async()=> (await fetch(root+"/json/version")).ok,"Chromium startup");
+ const info=await fetch(root+"/json/version").then(r=>r.json());
+ const observer=new WebSocket(info.webSocketDebuggerUrl);
+ instance.observer=observer;
+ const targets=new Map();
+ await new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>reject(new WaitTimeout("CDP target discovery")),4000);
+   observer.addEventListener("open",()=>observer.send(JSON.stringify({id:1,method:"Target.setDiscoverTargets",params:{discover:true}})));
+   observer.addEventListener("error",()=>{clearTimeout(timer);reject(new ProbeLost("CDP observer unavailable"));},{once:true});
+   observer.addEventListener("message",event=>{
+     const message=JSON.parse(event.data);
+     if(message.id===1){
+       clearTimeout(timer);
+       if(message.error)reject(new ProbeLost("CDP target discovery rejected"));else resolve();
+       return;
+     }
+     const details=message.params??{};
+     targets.get(details.targetId??details.targetInfo?.targetId)?.(message.method);
+   });
+ });
+ proc.on("exit",()=>{for(const observe of targets.values())observe("browserExit");});
+ observer.onclose=()=>{for(const observe of targets.values())observe("observerClose");};
  return async function newPage(){
  const tab=await (await fetch(root+"/json/new?about:blank",{method:"PUT"})).json(),ws=new WebSocket(tab.webSocketDebuggerUrl);
  await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});
+ const mockObserved=new Set();
+ let mockInputs=[];
+ let incomingFrames=0;
  let id=0, documentSerial=0, socketHandshakes=0, documentBaseline=0, httpSequence=0;
  const responses=new Map(),requests=new Map(), http=[];
+ const lifecycle={created:1,changed:0,destroyed:0,crashed:0,detached:null,socketCloseCode:null,
+   socketErrors:0,browserExited:false,observerClosed:false,explicitClose:false};
+ let lost;
+ const lose=(reason)=>{
+   if(lifecycle.explicitClose || instance.stopping)return;
+   lost??=new ProbeLost(reason);
+   for(const request of responses.values())request.reject(lost);
+   responses.clear();
+ };
+ targets.set(tab.id,event=>{
+   if(event==="Target.targetInfoChanged")lifecycle.changed++;
+   if(event==="Target.targetDestroyed"){lifecycle.destroyed++;lose("CDP target destroyed");}
+   if(event==="Target.targetCrashed"){lifecycle.crashed++;lose("CDP target crashed");}
+   if(event==="browserExit"){lifecycle.browserExited=true;lose("Chromium process exited");}
+   if(event==="observerClose")lifecycle.observerClosed=true;
+ });
+ ws.onclose=event=>{lifecycle.socketCloseCode=event.code;lose("CDP page socket closed");};
+ ws.onerror=()=>{lifecycle.socketErrors++;lose("CDP page socket error");};
+ const transport=()=>({...lifecycle,socketState:ws.readyState,documents:documentSerial,probeFailure:lost?.message});
  const apiNames=new Set(["/api/auth/csrf","/api/auth/login","/api/auth/otp/verify","/api/auth/otp/resend","/api/auth/select-role","/api/auth/me","/api/auth/logout"]);
  const safeCodes=new Set(["invalid_csrf","invalid_request","invalid_credentials","invalid_session","invalid_role_selection","role_not_allowed","logout_required","rate_limited","service_unavailable","session_store_unavailable","session_unavailable","account_store_unavailable","pending_store_unavailable"]);
  const record=(p)=>{
@@ -40,11 +95,18 @@ async function profile(port,fallback=false){
  };
 
  const scan=(x)=>{const v=JSON.stringify(x)??"";for(const secret of sensitive)if(v.includes(secret)){leaks++;break}};
- const cmd=(method,params={})=>new Promise((resolve,reject)=>{const key=++id;const timer=setTimeout(()=>{responses.delete(key);reject(new WaitTimeout("Chromium diagnostic command"));},4000);
+ const cmd=(method,params={})=>new Promise((resolve,reject)=>{if(lost){reject(lost);return;}if(ws.readyState!==WebSocket.OPEN){reject(new ProbeLost("CDP page socket unavailable"));return;}const key=++id;const timer=setTimeout(()=>{responses.delete(key);reject(new WaitTimeout("Chromium diagnostic command"));},4000);
  responses.set(key,{resolve:r=>{clearTimeout(timer);resolve(r);},reject:e=>{clearTimeout(timer);reject(e);}});
  try{ws.send(JSON.stringify({id:key,method,params}));}catch(e){responses.get(key)?.reject(e);responses.delete(key);}});
  ws.onmessage=e=>{const m=JSON.parse(e.data),p=m.params;if(m.id){const request=responses.get(m.id);responses.delete(m.id);m.error?request?.reject(Error("browser command failed")):request?.resolve(m.result);return;}
- if(m.method==="Network.webSocketFrameReceived"||m.method==="Network.webSocketFrameSent"){frames++;scan(p.response.opcode===2?Buffer.from(p.response.payloadData,"base64").toString():p.response.payloadData);}
+ if(m.method==="Inspector.detached"){lifecycle.detached=detachReason(p?.reason);lose("CDP inspector detached");}
+ if(m.method==="Network.webSocketFrameReceived"||m.method==="Network.webSocketFrameSent"){
+    frames++;
+    const data=p.response.opcode===2?Buffer.from(p.response.payloadData,"base64").toString():p.response.payloadData;
+    scan(data);
+    if(m.method==="Network.webSocketFrameReceived")incomingFrames++;
+    else for(const value of mockInputs)if(data.includes(value))mockObserved.add(value);
+ }
  if(m.method==="Runtime.consoleAPICalled"||m.method==="Runtime.exceptionThrown")scan(p);
  if(m.method==="Network.requestWillBeSent"){const u=p.request.url;scan(u);if(u===base+"/api/auth/login"||u===base+"/api/auth/otp/verify"){loginRequests++;}else{scan(p.request.postData);for(const each of p.request.postDataEntries??[])if(each.bytes)scan(Buffer.from(each.bytes,"base64").toString());}if(u.startsWith(base))requests.set(p.requestId,u);}
  if(m.method==="Page.frameNavigated"&&!p.frame.parentId)documentSerial++;
@@ -119,14 +181,139 @@ async function profile(port,fallback=false){
   step(test,page,"verify server-side session state","GET me returns 401");
   assert.equal(await req("/api/auth/me"),401);
  };
- const page={cmd,ev,body,nav,ready,fill,click,press,req,expectRole,logout,diagnose,documents:()=>documentSerial,sequence:()=>httpSequence,markDocument:()=>{documentBaseline=documentSerial;},responsesAfter:(since,endpoint)=>http.filter(x=>x.sequence>since&&x.endpoint===endpoint),handshakes:()=>socketHandshakes,close:()=>ws.close()};
+ const page={cmd,ev,body,nav,ready,fill,click,press,req,expectRole,logout,diagnose,transport,
+ watchMockInputs:(...values)=>{mockInputs=values;mockObserved.clear();},mockInputSeen:value=>mockObserved.has(value),incomingFrames:()=>incomingFrames,documents:()=>documentSerial,sequence:()=>httpSequence,markDocument:()=>{documentBaseline=documentSerial;},responsesAfter:(since,endpoint)=>http.filter(x=>x.sequence>since&&x.endpoint===endpoint),handshakes:()=>socketHandshakes,close:()=>{lifecycle.explicitClose=true;ws.close();}};
  return page;
  };
 }
+async function runPhase52Mock(){
+ const {createServer}=await import("node:http");
+ const root=await mkdtemp(path.join(os.tmpdir(),"ImagingAI52-Mock-"));
+ let hits=0,web;
+ const monitor=createServer((_,res)=>{hits++;res.writeHead(418).end();});
+ try{
+   await new Promise((ok,no)=>{monitor.once("error",no);monitor.listen(0,"127.0.0.1",ok);});
+   const target="http://127.0.0.1:"+monitor.address().port+"/";
+   assert.equal(await fetch(target).then(r=>r.status),418);
+   const project=path.resolve("frontend/ImagingAI.Web");
+   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>/^(SYSTEMROOT|WINDIR|PATH|PROGRAMFILES|USERPROFILE)$/i.test(key)));
+   web=spawn("dotnet",[path.join(project,"bin/Debug/net8.0/ImagingAI.Web.dll"),"--urls",base,"--contentRoot",project],{
+     cwd:root,windowsHide:true,stdio:"ignore",env:{...env,APPDATA:root,LOCALAPPDATA:root,TEMP:root,TMP:root,
+       ASPNETCORE_ENVIRONMENT:"Development",DOTNET_ENVIRONMENT:"Development",Auth__EnableDevelopmentLogin:"false",
+       ApiSettings__BaseUrl:target,ReverseProxy__Clusters__backend__Destinations__destination1__Address:target}});
+   await wait(async()=>(await fetch(base+"/login")).ok,"Mock HTTPS readiness");
+   const page=await (await profile(17452))();
+   activePage=page;
+   const has=text=>page.ev("document.body.innerText.includes("+JSON.stringify(text)+")");
+   const click=text=>page.ev("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==="+JSON.stringify(text)+").click();true");
+   const set=async(selector,value)=>{
+     await page.ev("document.querySelector("+JSON.stringify(selector)+").focus();true");
+     await page.cmd("Input.insertText",{text:value});
+   };
+   const nav=route=>page.ev("Array.from(document.querySelectorAll('.ia-nav a')).find(a=>a.pathname==="+JSON.stringify(route)+").click();true");
+   const checkNoOutbound=async(label,run)=>{
+     const before=hits;
+     try{await run();}
+     finally{console.log("Phase52 Mock "+label+" outbound delta="+(hits-before));}
+     assert.equal(hits,before);
+   };
+   const login=async(label,user,route)=>checkNoOutbound("login "+route,async()=>{
+     const previousFrames=page.incomingFrames();
+     await page.nav("/login");await page.ready();await page.cmd("Page.bringToFront");
+     await wait(async()=>{
+       if(await has("請聯絡系統管理人員重設密碼。"))return true;
+       if(page.incomingFrames()>previousFrames)await click("忘記密碼？");
+       return false;
+     },"Mock Circuit callback completed");
+     const password="isolated-mock-input";
+     page.watchMockInputs(user,password);
+     await page.ev("const input=document.querySelector('#acc');input.focus();input.value="+
+       JSON.stringify(user)+";input.dispatchEvent(new InputEvent('input',{bubbles:true}));true");
+     await wait(()=>page.mockInputSeen(user),"Mock account reached Circuit");
+     await set("#pwd",password);
+     await wait(()=>page.mockInputSeen(password),"Mock password reached Circuit");
+     await page.ready();
+     await click("下一步");await wait(()=>has("輸入驗證碼"),"Mock OTP");
+     step("Phase52 Mock",page,"bind Mock OTP cells","each digit accepted by the interactive Circuit");
+     for(let i=0;i<6;i++){
+       await set(".lf-otp:nth-child("+(i+1)+")",String(i+1));
+       await wait(()=>page.ev("Array.from(document.querySelectorAll('.lf-otp')).slice(0,"+
+         (i+1)+").every(x=>x.value.length===1) && "+
+         (i<5?"document.activeElement===document.querySelectorAll('.lf-otp')["+(i+1)+"]":"true")),
+       "Mock OTP digit accepted");
+     }
+     step("Phase52 Mock",page,"verify Mock OTP","role chooser displayed");
+     await click("驗證並登入");await wait(()=>has("驗證成功"),"Mock role choice");
+     await click(label);
+     await wait(()=>page.ev("location.pathname==="+JSON.stringify(route)+" && !!document.querySelector('.ia-user-name')"),"Mock role home");
+   });
+   step("Phase52 Mock",page,"reviewer upload and exceptions","synthetic case, no outbound API");
+   await login("醫療／資料審核人員","phase52-mock-reviewer","/reviewer");
+   step("Phase52 Mock",page,"inspect exception queue","Mock queue loaded without outbound requests");
+   await checkNoOutbound("exceptions",async()=>{await nav("/reviewer/exceptions");await wait(()=>has("異常佇列"),"Mock exceptions");});
+   await checkNoOutbound("upload",async()=>{
+   step("Phase52 Mock",page,"submit synthetic upload","Mock upload creates a local job");
+   await nav("/reviewer/upload");await wait(()=>has("上傳並建立處理任務"),"Mock upload");
+   const selectFile=()=>page.ev("("+(() => {
+      const input=document.querySelector("input.drop-input[type=file]");
+      // .NET 8 InputFile sets this counter when its JS change listener is installed.
+      // Static markup can appear before that interactive initialization.
+      if (!(input instanceof HTMLInputElement) || !input.isConnected || input.disabled ||
+          !Number.isInteger(input._blazorInputFileNextFileId)) return null;
+      const before=input._blazorInputFileNextFileId;
+      const transfer=new DataTransfer();
+      transfer.items.add(new File(["synthetic fixture"],"phase52-synthetic.pdf",{type:"application/pdf"}));
+      let changes=0;
+      input.addEventListener("change",()=>changes++,{once:true,capture:true});
+      input.files=transfer.files;
+      input.dispatchEvent(new Event("change",{bubbles:true}));
+      return {current:input.isConnected && input===document.querySelector("input.drop-input[type=file]"),
+         fileCount:input.files.length,changes,processed:input._blazorInputFileNextFileId===before+1};
+   }).toString()+")()");
+   await wait(()=>page.ev(`{
+      const input=document.querySelector("input.drop-input[type=file]");
+      !!input?.isConnected && !input.disabled && Number.isInteger(input._blazorInputFileNextFileId);
+   }`),"interactive Mock InputFile");
+   const selection=await selectFile();
+   assert.deepEqual(selection,{current:true,fileCount:1,changes:1,processed:true});
+   await wait(()=>has("phase52-synthetic.pdf"),"synthetic file bound to upload form");
+   await set("#mrn","PHASE52");
+   await click("上傳並建立處理任務");
+   await wait(()=>has("已建立 1 筆處理任務"),"Mock job created");
+   });
+   await page.ev("document.querySelector('button[aria-label=登出]').click();true");await page.ready();
+   step("Phase52 Mock",page,"administrator, FHIR and API test","local Mock operations only");
+   await login("系統管理／維護人員","phase52-mock-admin","/admin");
+   await checkNoOutbound("admin users",async()=>{await nav("/admin/users");await wait(()=>has("使用者與角色權限"),"Mock users");});
+   await checkNoOutbound("FHIR",async()=>{
+   await nav("/admin/settings");await wait(()=>has("測試連線"),"Mock FHIR");
+   await page.ev("{const input=document.querySelector('#fhir-url');input.value="+JSON.stringify(target)+";input.dispatchEvent(new Event('change',{bubbles:true}));true}");
+   await click("測試連線");await wait(()=>has("Mock 模式未執行 FHIR 連線測試"),"Mock FHIR skipped");
+   });
+   await checkNoOutbound("api-test",async()=>{
+   await page.nav("/api-test");await wait(()=>has("測試後端連線"),"Mock API test page");
+   await wait(async()=>{if(await has("Mock 模式未執行後端連線測試"))return true;await click("測試後端連線");return false;},"Mock API test skipped");
+   assert.equal(await page.req("/api/auth/me"),404);
+   });
+   assert.equal(hits,1);
+   console.log("PASS Phase52 Mock UI and Loopback monitor; calibration=1; outbound API/FHIR delta=0");
+   page.close();
+ }finally{
+   console.log("Phase52 Mock monitor total="+hits);
+   if(web&&web.exitCode===null&&web.signalCode===null){
+     const exited=new Promise(ok=>web.once("exit",ok));web.kill();await exited;
+   }
+   if(monitor.listening)await new Promise(ok=>monitor.close(ok));
+   await rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:250});
+ }
+}
+
 const lineReader=(await import("node:readline")).createInterface({input:process.stdin});
 let otp=null;
 lineReader.on("line", line=>{otp=line; if (/^[0-9]{6}$/.test(line)) sensitive.add(line);});
 try {
+ if(mockMode){await runPhase52Mock();}
+ else {
  const a=await profile(17446),p=await a();
  const pass="phase75-test-password";sensitive.add(pass);
  const apiStatus=async(path,method="GET")=>p.ev("fetch("+JSON.stringify(path)+",{method:"+JSON.stringify(method)+",redirect:'manual'}).then(r=>r.status)");
@@ -140,8 +327,85 @@ try {
  }`);};
  const start=async(user="413570452")=>{otp=null;await p.fill(user,pass);await p.click();
  await wait(()=>p.ev("document.querySelectorAll('[data-otp-digit]').length===6 && !!document.querySelector('button[type=submit]:not(:disabled)')"),"OTP UI");};
- if(process.argv.includes("completion")){
+ if(process.argv.includes("admin-users")){
    const {unlink}=await import("node:fs/promises");
+   const blocked=["/api/admin/users","/api/admin/users/1","/api/admin/roles"];
+   step("Phase8410",p,"open login and probe anonymous management routes","all management GETs return 401");
+   await p.nav("/login");await p.ready();
+   for(const route of blocked)assert.equal(await apiStatus(route),401);
+   step("Phase8410",p,"complete synthetic administrator login","administrator home");
+   await start("413570438");await enterOtp();await p.click();
+   await p.expectRole("413570438","SYSTEM_ADMIN");
+   await wait(()=>p.ev("!!document.querySelector('.ia-shell--admin')"),"admin home");
+   step("Phase8410",p,"open users from verified administrator session","fixture rows rendered");
+   await p.nav("/admin/users");
+   const has=text=>p.ev("document.body.innerText.includes("+JSON.stringify(text)+")");
+   const change=(selector,value)=>p.ev(`{
+      const field=document.querySelector(${JSON.stringify(selector)});
+      field.value=${JSON.stringify(value)};
+      field.dispatchEvent(new Event('change',{bubbles:true}));true;
+   }`);
+   await wait(()=>has("fixture-gamma"),"read-only admin list");
+   assert.ok(await has("合成姓名") && await has("Fixture Reviewer") && await has("***@***"));
+   assert.ok(await has("待驗證") && await has("未綁定") && await has("已驗證"));
+   assert.ok(await has("MFA 已驗證"));
+   await p.ev(`{
+      window.adminRequests=[];
+      const send=window.fetch.bind(window);
+      window.fetch=(url,options)=>{if(String(url).startsWith('/api/admin/'))
+           window.adminRequests.push({url:String(url),method:options?.method??'GET'});return send(url,options);};true;
+   }`);
+   await p.ev("document.querySelector('summary').click();true");
+   await wait(()=>p.ev("document.querySelector('details[open]')?.innerText.includes('待驗證')"),"admin detail");
+   assert.ok(await p.ev("window.adminRequests.some(r=>r.url==='/api/admin/users/1')"));
+   await change("#role-filter","MEDICAL_REVIEWER");
+   await wait(async()=>await has("fixture-beta") && !(await has("fixture-gamma")),"role filter");
+   await change(".toolbar label select","false");
+   await wait(async()=>await has("fixture-beta") && !(await has("fixture-alpha")),"inactive filter");
+   await change(".toolbar label select","");await change("#role-filter","");
+   await wait(()=>has("fixture-gamma"),"clear filters");
+   await change(".users .toolbar:last-child select","2");
+   await wait(async()=>await has("fixture-beta") && !(await has("fixture-gamma")),"first paginated page");
+   await change(".users input[type=number]","2");
+   await wait(()=>has("fixture-gamma"),"second paginated page");
+   await change("#user-search","合成");
+   await wait(()=>has("fixture-alpha"),"display name search");
+   await change("#user-search","alpha");
+   await wait(()=>p.ev("window.adminRequests.some(r=>r.url.includes('search=alpha'))"),"slow request started");
+   await change("#user-search","beta");
+   await wait(()=>has("fixture-beta"),"latest search");
+   await delay(1500);
+   assert.ok(await has("fixture-beta") && !(await has("fixture-alpha")));
+   assert.ok(await p.ev(`[...document.querySelectorAll('button')].filter(b=>
+       ['新增使用者','編輯','重設 MFA'].includes(b.textContent.trim())).every(b=>{b.click();return b.disabled;})`));
+   assert.ok(await p.ev("window.adminRequests.every(r=>r.method==='GET')"));
+   for(const route of blocked){
+      assert.equal(await apiStatus(route),200);
+      for(const method of ["POST","PUT","PATCH","DELETE"])assert.equal(await apiStatus(route,method),404);
+   }
+   assert.equal(await apiStatus("/api/admin/users/1/extra"),404);
+   assert.equal(await apiStatus("/admin/audit"),404);
+   const marker=process.env.PHASE77_CONTROL+(process.env.PHASE85_CHECK==="version"?".auth-version":".disabled");
+   await writeFile(marker,"on",{flag:"wx"});
+   try{
+     assert.equal(await apiStatus(blocked[0]),401);
+     await wait(async()=>!(await has("fixture-beta")) && !(await has("fixture-alpha")),"session revalidation removes admin data",72000);
+   }finally{await unlink(marker);}
+   const reviewer=await (await profile(17447))();
+   await reviewer.nav("/login");await reviewer.ready();
+   otp=null;await reviewer.fill("413570359",pass);await reviewer.click();
+   await wait(()=>otp!==null,"reviewer fixture OTP");
+   await wait(()=>reviewer.ev("document.querySelectorAll('[data-otp-digit]').length===6"),"reviewer OTP UI");
+   await reviewer.ev(`{const f=document.querySelector('[data-otp-digit]');const t=new DataTransfer();
+      t.setData('text/plain',${JSON.stringify(otp)});f.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:t}));true;}`);
+   await reviewer.click();await reviewer.expectRole("413570359","MEDICAL_REVIEWER");
+   assert.ok(await reviewer.ev("document.body.innerText.includes('MFA 已驗證')"));
+   assert.equal(await reviewer.ev("fetch('/admin/users',{redirect:'manual'}).then(r=>r.status)"),403);
+   assert.equal(await reviewer.ev("fetch('/api/admin/users').then(r=>r.status)"),403);
+   await reviewer.logout("reviewer");reviewer.close();p.close();
+   console.log("PASS Phase8410 Chromium admin list/detail, filters, paging, race, disabled writes, role rejection and session removal");
+ }else if(process.argv.includes("completion")){
+   const {unlink,readFile,access}=await import("node:fs/promises");
    const scope=process.env.PHASE77_CONTROL;
    const tabs=await profile(17447), mutations=await profile(17448);
    const sole=await tabs(), third=await mutations();
@@ -174,6 +438,78 @@ try {
      })()`);
    const restoreCookie=(page,c)=>page.cmd("Network.setCookie",{name:c.name,value:c.value,url:base,path:"/",secure:true,httpOnly:true});
    const readyRole=page=>wait(()=>page.ev("document.body.innerText.includes('角色選擇剩餘')"),"role selection");
+   if(process.env.PHASE52_CHECK==="credentials"){
+     const count=async()=>Number(await readFile(scope+".otp-count","utf8"));
+     const rejectLogin=async(user,password,label)=>{
+       step("Phase52 credentials",p,label,"401 before OTP, no send or formal identity");
+       await p.nav("/login");await p.ready();
+       const before=await count(), sequence=p.sequence();
+       await p.fill(user,password);await p.click();
+       await wait(()=>p.responsesAfter(sequence,"/api/auth/login").some(r=>r.code),"sanitized login response");
+       const outcome=p.responsesAfter(sequence,"/api/auth/login").at(-1);
+       assert.equal(outcome.status,401);assert.equal(outcome.code,"invalid_credentials");
+       assert.equal(await p.ev("document.querySelectorAll('[data-otp-digit]').length"),0);
+       assert.equal((await cookies(p)).some(c=>["__Host-ImagingAI.DevOtp","__Host-ImagingAI.DevAuth","__Host-ImagingAI.DevRole"].includes(c.name)),false);
+       assert.equal(await get(p,"me"),401);
+       for(const path of ["/admin","/reviewer"])
+         assert.equal(await p.ev("fetch("+JSON.stringify(path)+",{redirect:'manual'}).then(r=>r.type)"),"opaqueredirect");
+       assert.equal(await p.ev("!!document.querySelector('.ia-user-name')"),false);
+       assert.equal((await count())-before,0);
+       console.log("PASS Phase52 "+label+" HTTP 401, Fake OTP delta=0");
+     };
+     await assert.rejects(access(scope+".disabled"),{code:"ENOENT"});
+     await writeFile(scope+".disabled","on",{flag:"wx"});
+     try {await rejectLogin("413570438",pass,"disabled account with correct password");}
+     finally {await unlink(scope+".disabled");}
+     await rejectLogin("413570438","synthetic-wrong-password","wrong password");
+     await rejectLogin("dev_uploader",pass,"service account");
+     step("Phase52 credentials",p,"same account re-enabled","normal OTP and formal administrator");
+     await begin(p,"413570438");await finish(p);await p.expectRole("413570438","SYSTEM_ADMIN");
+     assert.equal(await apiStatus("/admin/users"),200);
+     for(const path of ["/admin/audit","/admin/settings"])assert.equal(await apiStatus(path),404);
+     assert.equal(await apiStatus("/reviewer"),403);
+     await p.logout("enabled administrator");
+     await begin(p,"413570359");await finish(p);await p.expectRole("413570359","MEDICAL_REVIEWER");
+     for(const path of ["/reviewer/upload","/reviewer/exceptions","/reviewer/review","/reviewer/structured-data"])
+       assert.equal(await apiStatus(path),404);
+     assert.equal(await apiStatus("/admin"),403);
+     await p.logout("reviewer");
+     assert.equal(leaks,0);
+     console.log("PASS Phase52 re-enabled administrator and reviewer login; closed routes");
+     p.close();sole.close();third.close();
+   }else if(process.env.PHASE52_CHECK==="email"){
+     const marker=scope+".email-unverified";
+     await assert.rejects(access(marker),{code:"ENOENT"});
+     step("Phase52 Circuit",third,"verified account enters protected admin","active formal session");
+     await third.nav("/login");await third.ready();
+     await begin(third,"413570438");await finish(third);await third.expectRole("413570438","SYSTEM_ADMIN");
+     assert.equal(await get(third,"me"),200);
+     const old=(await cookies(third)).find(c=>c.name==="__Host-ImagingAI.DevAuth");
+     assert.ok(old);
+     const changedAt=Date.now();
+     await writeFile(marker,"on",{flag:"wx"});
+     try{
+       step("Phase52 Circuit",third,"remove synthetic Email verification","401 and protected content removed");
+       assert.equal(await get(third,"me"),401);
+       console.log("Phase85 Circuit after backend 401 "+JSON.stringify(third.transport()));
+       await wait(()=>third.ev("!document.querySelector('.ia-user-name,.ia-shell--admin,.ia-shell--reviewer')"),"Email revocation removes protected content",72000);
+       console.log("PASS Phase52 Email revocation removed Circuit content; elapsed "+(Date.now()-changedAt)+" ms");
+       const handshake=third.handshakes();
+       if(await third.ev("window.ownedSocket?.readyState===1")){
+         await third.ev("window.ownedSocket.close(4001);true");
+         await wait(()=>third.handshakes()>handshake,"replacement Circuit transport",30000);
+       }
+       assert.equal(await third.ev("!!document.querySelector('.ia-user-name')"),false);
+     }finally{await unlink(marker);}
+     await assert.rejects(access(marker),{code:"ENOENT"});
+     await restoreCookie(third,old);
+     assert.equal(await get(third,"me"),401);
+     await third.nav("/login");await third.ready();await begin(third,"413570438");await finish(third);
+     await third.expectRole("413570438","SYSTEM_ADMIN");
+     assert.equal(leaks,0);
+     console.log("PASS Phase52 restored verification rejects old cookie and permits fresh login; marker removed");
+     p.close();sole.close();third.close();
+   }else{
    step("C3",p,"reload role-selection document","old role ticket rejected");
    await p.nav("/login");await p.ready();await begin(p,"413570452");await finish(p);await readyRole(p);
    const oldRole=(await cookies(p)).find(c=>c.name==="__Host-ImagingAI.DevRole");assert.ok(oldRole);
@@ -223,6 +559,7 @@ try {
      await network(third,true);
      await third.ev("window.ownedSocket.close(4001);true");
      await wait(()=>third.ev("window.ownedSocket?.readyState===3"),"browser socket disconnected");
+     const changedAt=Date.now();
      await writeFile(scope+"."+suffix,"on",{flag:"wx"});
      try{
        await network(third,false);
@@ -232,7 +569,7 @@ try {
        assert.equal(await get(third,"me"),401);
      }finally{await unlink(scope+"."+suffix);await network(third,false);}
      assert.equal(await get(third,"me"),401);
-     console.log("PASS "+label+" synthetic account mutation while offline rejects the old ticket and removes protected Circuit content");
+     console.log("PASS "+label+" synthetic account mutation rejected old ticket and removed Circuit content; elapsed "+(Date.now()-changedAt)+" ms");
    }
 
    const other=await a();
@@ -250,8 +587,8 @@ try {
    assert.equal(leaks,0);
    console.log("PASS C3.6 concurrent distinct role selection produced one confirmation and one active role");
    p.close();sole.close();third.close();other.close();
- }else
- if(process.argv.includes("outage")){
+   }
+ }else if(process.argv.includes("outage")){
    const pending=await (await profile(17447))();
    await p.nav("/login");await p.ready(); await start("413570438");await enterOtp();await p.click();
    await p.expectRole("413570438","SYSTEM_ADMIN");
@@ -290,6 +627,11 @@ try {
    await wait(()=>p.handshakes()>sockets,"outage replacement WebSocket",18000);
    assert.equal(await p.ev("!!document.querySelector('.ia-user-name,.ia-shell--admin')"),false);
    console.log("PASS recovered API rejects old ticket and replacement transport leaves revoked Circuit anonymous");
+   step("OTP API outage",p,"fresh login after isolated API recovery","new verified administrator session");
+   await p.nav("/login");await p.ready();await start("413570438");await enterOtp();await p.click();
+   await p.expectRole("413570438","SYSTEM_ADMIN");
+   assert.equal(await apiStatus("/api/auth/me"),200);
+   console.log("PASS recovered API accepts a fresh password and OTP login");
    p.close();pending.close();
  }else
  if(process.argv.includes("race")){
@@ -447,12 +789,13 @@ try {
  console.log("PASS real Chromium HTTPS/YARP single and dual role OTP, reload cancellation, no SignalR disclosure, role boundaries and logout");
  p.close();
  }
+ }
 } catch(error) {
- console.error("FAIL browser "+JSON.stringify({step:activeStep,kind:error.constructor.name,source:String(error.stack).split("\n").filter(x=>x.includes("acceptance.mjs")).slice(0,3),actual:await activePage?.diagnose().catch(()=>null)}));
+ console.error("FAIL browser "+JSON.stringify({step:activeStep,kind:error.constructor.name,source:String(error.stack).split("\n").filter(x=>x.includes("acceptance.mjs")).slice(0,3),actual:await activePage?.diagnose().catch(()=>null),transport:activePage?.transport()}));
  process.exitCode=1;
 } finally {
  lineReader.close();process.stdin.pause();
- for(const {proc,dir} of profiles){proc.kill();await new Promise(r=>{if(proc.exitCode!==null)r();else proc.once("exit",r)});await rm(dir,{recursive:true,force:true,maxRetries:4,retryDelay:250});}
+ for(const profile of profiles){profile.stopping=true;profile.observer?.close();const {proc,dir}=profile;proc.kill();await new Promise(r=>{if(proc.exitCode!==null || proc.signalCode!==null)r();else proc.once("exit",r)});await rm(dir,{recursive:true,force:true,maxRetries:4,retryDelay:250});}
 }
 
 

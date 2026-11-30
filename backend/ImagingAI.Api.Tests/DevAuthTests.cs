@@ -58,6 +58,7 @@ internal static class DevAuthTests
         test("DevAuth_expired_pending_is_rejected", ExpiredPending);
         test("DevAuth_pending_replay_is_401", Replay);
         test("DevAuth_parallel_selection_creates_one_session", ConcurrentSelection);
+        test("DevAuth_pre_issue_version_change_revokes_candidate_session", VersionChangeBeforeCookie);
         test("DevAuth_cookie_is_secure_session_only_and_claims_have_one_role", CookieAndClaims);
         test("DevAuth_tampered_cookie_is_401", TamperedCookie);
         test("DevAuth_expired_cookie_is_401", ExpiredCookie);
@@ -223,24 +224,70 @@ internal static class DevAuthTests
         await f.Login(browser, Dual);
         var requestToken = await f.Csrf(browser);
         var secondBrowser = browser.Clone();
+        var replay = browser.Clone();
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var readers = 0;
+        var racingReads = 0;
+        var preIssue = 0;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         f.ReadRoles = async (id, _) =>
         {
-            if (Interlocked.Increment(ref readers) == 2) arrived.SetResult();
-            await release.Task.WaitAsync(timeout.Token);
+            if (SessionCount(f) == 0)
+            {
+                if (Interlocked.Increment(ref racingReads) == 2) arrived.SetResult();
+                await release.Task.WaitAsync(timeout.Token);
+            }
+            else
+            {
+                Check(SessionCount(f) == 1 && PendingCount(f) == 0);
+                Interlocked.Increment(ref preIssue);
+            }
             return Roles(Dual, id);
         };
         var first = Task.Run(() => f.Invoke(browser, "select-role", requestToken, ReviewerRole));
         var second = Task.Run(() => f.Invoke(secondBrowser, "select-role", requestToken, AdminRole));
         await arrived.Task.WaitAsync(timeout.Token);
+        Check(SessionCount(f) == 0 && PendingCount(f) == 1 && preIssue == 0);
         release.SetResult();
         var results = await Task.WhenAll(first, second).WaitAsync(timeout.Token);
-        Check(readers == 2 && results.Count(r => r.Status == 200) == 1 && results.Count(r => r.Status == 401) == 1 &&
-              results.Sum(r => r.Cookies.Count(c => c.Name.Value == CookieName && !string.IsNullOrEmpty(c.Value.Value))) == 1);
+        var issued = results.SelectMany(result => result.Cookies)
+            .Where(cookie => cookie.Name.Value == CookieName && !string.IsNullOrEmpty(cookie.Value.Value)).ToArray();
+        Check(racingReads == 2 && preIssue == 1 && results.Select(r => r.Status).Order().SequenceEqual(new[] { 200, 401 }) &&
+            issued.Length == 1 && SessionCount(f) == 1 && PendingCount(f) == 0);
+        var principal = f.Options.TicketDataFormat.Unprotect(issued[0].Value.Value!)?.Principal;
+        Check(f.Store.FindSession(principal?.FindFirstValue(SessionClaim)) is not null);
+        Check((await f.Select(replay, AdminRole)).Status == 401 && SessionCount(f) == 1 &&
+            PendingCount(f) == 0 && racingReads == 2 && preIssue == 1);
     }
+
+    private static async Task VersionChangeBeforeCookie()
+    {
+        using var f = new Fixture();
+        var browser = new Browser();
+        await f.Login(browser, Dual);
+        var replay = browser.Clone();
+        var checkedBeforeIssue = false;
+        f.ReadRoles = (id, _) =>
+        {
+            var role = Roles(Dual, id);
+            if (SessionCount(f) == 0)
+                return Task.FromResult<AuthService.AccountRoles?>(role);
+            Check(SessionCount(f) == 1 && PendingCount(f) == 0);
+            checkedBeforeIssue = true;
+            return Task.FromResult<AuthService.AccountRoles?>(role with { AuthVersion = 2 });
+        };
+        var rejected = await f.Select(browser, AdminRole);
+        Check(checkedBeforeIssue && rejected.Status == 401 &&
+            rejected.Cookies.All(cookie => cookie.Name.Value != CookieName || string.IsNullOrEmpty(cookie.Value.Value)) &&
+            !browser.Cookies.ContainsKey(CookieName) && SessionCount(f) == 0 && PendingCount(f) == 0);
+        Check((await f.Select(replay, AdminRole)).Status == 401 && SessionCount(f) == 0);
+    }
+
+    private static int SessionCount(Fixture fixture) => StoreCount(fixture, "sessions");
+    private static int PendingCount(Fixture fixture) => StoreCount(fixture, "pending");
+    private static int StoreCount(Fixture fixture, string field) =>
+        ((System.Collections.IDictionary)typeof(AuthSessionStore)
+            .GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fixture.Store)!).Count;
 
     private static async Task CookieAndClaims()
     {

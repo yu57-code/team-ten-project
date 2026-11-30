@@ -20,7 +20,14 @@
                 break;
             case DevAuthPagePolicy.PageKind.Admin:
                 <LayoutView Layout="typeof(AdminLayout)">
-                    <DevAdminHome />
+                    @if (InitialTarget == "/admin/users")
+                    {
+                        <ImagingAI.Web.Components.Pages.Admin.AdminUsers />
+                    }
+                    else
+                    {
+                        <DevAdminHome />
+                    }
                 </LayoutView>
                 break;
             case DevAuthPagePolicy.PageKind.Identity:

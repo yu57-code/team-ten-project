@@ -25,8 +25,8 @@ public static class DevAuthPagePolicy
         Add(PageKind.Reviewer, Reviewer, true, "/reviewer");
         Add(PageKind.Reviewer, Reviewer, false, "/reviewer/upload", "/reviewer/review",
             "/reviewer/exceptions", "/reviewer/structured-data", "/reviewer/history", "/reviewer/audit");
-        Add(PageKind.Admin, Admin, true, "/admin");
-        Add(PageKind.Admin, Admin, false, "/admin/users", "/admin/audit", "/admin/settings");
+        Add(PageKind.Admin, Admin, true, "/admin", "/admin/users");
+        Add(PageKind.Admin, Admin, false, "/admin/audit", "/admin/settings");
         Add(PageKind.Closed, null, false, "/home", "/counter", "/weather", "/api-test", "/upload", "/Error");
         return routes;
 

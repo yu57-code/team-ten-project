@@ -32,7 +32,7 @@ public sealed class AuthSessionStore
     {
         var otpBinding = AuthService.ConsumeRoleGrant(authorization);
         if (otpBinding is not { IsEligible: true } || otpBinding.Id != account.UserId ||
-            otpBinding.Username != account.Username || !otpBinding.MatchesRoles(account.RoleCodes))
+            otpBinding.AuthVersion != account.AuthVersion || otpBinding.Username != account.Username || !otpBinding.MatchesRoles(account.RoleCodes))
             return null;
         lock (gate)
         {
@@ -105,7 +105,7 @@ public sealed class AuthSessionStore
             RemoveExpiredSessions(timestamp);
             if (sessions.Count >= capacity ||
                 AuthService.ConsumeRoleGrant(confirmation.Authorization, activeRole) is not { IsEligible: true } binding ||
-                binding.Id != userId || binding.Username != username || !binding.MatchesRoles(confirmation.ConfirmedRoleCodes))
+                binding.Id != userId || binding.AuthVersion != confirmation.AuthVersion || binding.Username != username || !binding.MatchesRoles(confirmation.ConfirmedRoleCodes))
                 return null;
 
             var now = clock.GetUtcNow();
@@ -139,6 +139,20 @@ public sealed class AuthSessionStore
         {
             RemoveExpiredSessions(clock.GetTimestamp());
             return sessions.Remove(id);
+        }
+    }
+
+    internal void RevokeOlderVersions(long userId, long currentVersion)
+    {
+        lock (gate)
+        {
+            foreach (var (key, value) in pending)
+                if (value.Account.UserId == userId && value.Account.AuthVersion < currentVersion)
+                    pending.Remove(key);
+
+            foreach (var (key, value) in sessions)
+                if (value.UserId == userId && value.OtpBinding.AuthVersion < currentVersion)
+                    sessions.Remove(key);
         }
     }
 

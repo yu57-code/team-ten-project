@@ -16,11 +16,16 @@ using ImagingAI.Api.Controllers;
 var tests = new List<(string Name, Func<Task> Run)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
 AuthServiceTests.Register(Test);
+AuthVersionTests.Register(Test);
 AuthRoleSelectionTests.Register(Test);
 DevAuthTests.Register(Test);
 ImagingAI.Api.Tests.EmailOtpTests.Register(Test);
 Test("OtpHttp_loopback_https_routes_cookies_csrf_and_business_gate", OtpHttpTests.Run);
 GmailSmtpTests.Register(Test);
+Test("Phase52_admin_policy_csrf_endpoint_boundary", Phase52AdminSecurityTests.Run);
+AdminUserContractTests.Register(Test);
+AdminUserReadProjectionTests.Register(Test);
+AdminUserReadEndpointTests.Register(Test);
 void Check(bool value) { if (!value) throw new Exception("Assertion failed (sensitive details suppressed)"); }
 async Task Reject(int status, Func<Task> run)
 {

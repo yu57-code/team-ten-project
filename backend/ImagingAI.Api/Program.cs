@@ -1,24 +1,15 @@
 
-using Microsoft.OpenApi.Models;
-using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using ImagingAI.Api.Data;
 using Microsoft.AspNetCore.DataProtection;
 using System.Text.Json.Serialization;
 using ImagingAI.Api.Services;
 using ImagingAI.Api.Auth;
+using ImagingAI.Api.Services.AdminUsers;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddDataProtection();
-
-if (builder.Environment.IsDevelopment() &&
-    builder.Configuration.GetValue<bool>("Ocr:Enabled"))
-{
-    builder.Services.AddSingleton<IExtractedFieldsStore, PrivateJsonFieldsStore>();
-    builder.Services.AddHostedService<PdfOcrWorker>();
-}
 
 builder.Services.AddDbContext<ImagingAiDbContext>(options =>
     options.UseNpgsql(
@@ -39,19 +30,21 @@ var mvc = builder.Services.AddControllers()
             new JsonStringEnumConverter());
     });
 var developmentAuthEnabled = AuthRegistration.AddDevelopmentAuth(mvc, builder.Environment, builder.Configuration);
-
-builder.Services.AddEndpointsApiExplorer();
-
-// Swagger 設定（保留原本設定）
-builder.Services.AddSwaggerGen(options =>
+using var adminReadTag = developmentAuthEnabled ? AdminUserEntityTag.FromConfiguration(builder.Configuration) : null;
+if (developmentAuthEnabled)
 {
-    options.SwaggerDoc("v1", new OpenApiInfo
-    {
-        Title = "ImagingAI.Api",
-        Version = "v1",
-        Description = "影像病例結構化平台 Web API"
-    });
-});
+    builder.Services.AddSystemAdminAuthorization();
+    builder.Services.AddSingleton<AdminSessionAntiforgery>();
+}
+if (adminReadTag is not null)
+{
+    builder.Services.AddSingleton(adminReadTag);
+    builder.Services.AddScoped<IAdminUserReadStore, EfAdminUserReadStore>();
+    builder.Services.AddAdminReadAuthorizationResponses();
+}
+
+
+
 
 // ==========================================
 // 異常佇列服務（保留 Mock）
@@ -78,103 +71,18 @@ builder.Services.AddScoped<ReviewService>();
 
 var app = builder.Build();
 
-// ==========================================
-// 3. Swagger 設定
-// ==========================================
-
-if (app.Environment.IsDevelopment())
-{
-    // 保留原本 Swagger JSON 版本相容性處理
-    app.Use(async (context, next) =>
-    {
-        if (!context.Request.Path.Equals(
-                "/swagger/v1/swagger.json",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            await next();
-            return;
-        }
-
-        var originalBody = context.Response.Body;
-
-        using var memoryStream = new MemoryStream();
-
-        context.Response.Body = memoryStream;
-
-        try
-        {
-            await next();
-
-            memoryStream.Position = 0;
-
-            if (context.Response.StatusCode == 200)
-            {
-                using var reader = new StreamReader(
-                    memoryStream,
-                    Encoding.UTF8,
-                    leaveOpen: true);
-
-                var json = await reader.ReadToEndAsync();
-
-                // 僅修改文件最外層的 OpenAPI 版本欄位
-                json = Regex.Replace(
-                    json,
-                    "^([\\s\\S]*?\"openapi\"\\s*:\\s*)\"3\\.0\\.4\"",
-                    "$1\"3.0.1\"",
-                    RegexOptions.None,
-                    TimeSpan.FromSeconds(1));
-
-                var bytes = Encoding.UTF8.GetBytes(json);
-
-                context.Response.Body = originalBody;
-                context.Response.ContentLength = bytes.Length;
-
-                await context.Response.Body.WriteAsync(bytes);
-            }
-            else
-            {
-                context.Response.Body = originalBody;
-                memoryStream.Position = 0;
-                await memoryStream.CopyToAsync(originalBody);
-            }
-        }
-        finally
-        {
-            context.Response.Body = originalBody;
-        }
-    });
-
-    app.UseSwagger();
-
-    app.UseSwaggerUI(options =>
-    {
-        options.SwaggerEndpoint(
-            "/swagger/v1/swagger.json",
-            "ImagingAI API v1"
-        );
-
-        options.DocumentTitle =
-            "ImagingAI API Documentation";
-    });
-}
-
-// ==========================================
-// 4. HTTP Middleware
-// ==========================================
-
+app.UseRouting();
+app.UseApiSecurityBoundary(developmentAuthEnabled);
 app.UseDevelopmentAuthBoundary(developmentAuthEnabled);
-app.UseHttpsRedirection();
 
 if (developmentAuthEnabled)
     app.UseAuthentication();
 
 app.UseAuthorization();
 
-// ==========================================
-// 5. Controller 路由
-// ==========================================
-
 app.MapControllers();
+if (adminReadTag is not null)
+    app.MapAdminUserReads();
 
 // ==========================================
 // 6. 啟動 API

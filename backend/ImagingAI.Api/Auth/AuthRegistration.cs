@@ -33,6 +33,9 @@ internal static class AuthRegistration
     private const string PathPrefix = "/api/auth";
     private static readonly object StoreUnavailable = new();
 
+    internal static bool IsAccountStoreUnavailable(HttpContext context) =>
+        context.Items.ContainsKey(StoreUnavailable);
+
     internal static bool AddDevelopmentAuth(IMvcBuilder mvc, IHostEnvironment environment,
         IConfiguration configuration)
     {
@@ -62,7 +65,8 @@ internal static class AuthRegistration
             var database = services.GetRequiredService<ImagingAiDbContext>();
             return new EmailOtpService((id, token) => EmailOtpService.ReadAccountAsync(database, id, token),
                 services.GetRequiredService<EmailOtpChallengeStore>(), services.GetService<IEmailOtpSender>(),
-                services.GetRequiredService<TimeProvider>(), services.GetRequiredService<EmailOtpOptions>());
+                services.GetRequiredService<TimeProvider>(), services.GetRequiredService<EmailOtpOptions>(),
+                services.GetRequiredService<AuthSessionStore>());
         });
         services.TryAddSingleton(services => new AuthProtection(CreateLoginProtection()));
         services.AddSingleton<AuthSessionStore>(services => new(services.GetRequiredService<TimeProvider>(), 256));
@@ -182,10 +186,10 @@ internal static class AuthRegistration
             return;
 
         var auth = services.GetRequiredService<AuthService>();
-        var status = await auth.RevalidateSessionAsync(session, context.HttpContext.RequestAborted);
+        var otp = services.GetRequiredService<EmailOtpService>();
+        var status = await auth.RevalidateSessionAsync(session, context.HttpContext.RequestAborted, otp);
         if (status == RoleConfirmationStatus.RoleConfirmed)
         {
-            var otp = services.GetRequiredService<EmailOtpService>();
             status = await otp.RevalidateAsync(session.OtpBinding, context.HttpContext.RequestAborted);
         }
         if (status == RoleConfirmationStatus.AccountStoreUnavailable)

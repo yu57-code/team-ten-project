@@ -7,14 +7,14 @@ namespace ImagingAI.Api.Services;
 
 internal sealed class EmailOtpService(
     Func<long, CancellationToken, Task<EmailOtpAccount?>> lookup,
-    EmailOtpChallengeStore store, IEmailOtpSender? sender, TimeProvider clock, EmailOtpOptions options)
+    EmailOtpChallengeStore store, IEmailOtpSender? sender, TimeProvider clock, EmailOtpOptions options, AuthSessionStore? sessions = null)
 {
     internal static Task<EmailOtpAccount?> ReadAccountAsync(ImagingAiDbContext database, long id,
         CancellationToken cancellationToken) =>
         database.UserAccounts.AsNoTracking().Where(user => user.UserId == id)
             .Select(user => new EmailOtpAccount(user.UserId, user.Username, user.IsActive,
                 user.Email, user.EmailVerifiedAt, user.Role.RoleCode, user.SecondaryRoleId,
-                user.SecondaryRole == null ? null : user.SecondaryRole.RoleCode))
+                user.SecondaryRole == null ? null : user.SecondaryRole.RoleCode, user.AuthVersion))
             .SingleOrDefaultAsync(cancellationToken);
 
     internal async Task<EmailOtpResult> CreateAsync(VerifiedAccount verified, IPAddress source,
@@ -24,7 +24,7 @@ internal sealed class EmailOtpService(
         source = Normalize(source);
         var (ok, account) = await ReadAsync(verified.UserId, cancellationToken);
         if (!ok) return new(EmailOtpStatus.Unavailable);
-        if (account is not { IsEligible: true } || account.Id != verified.UserId ||
+        if (!CheckVersion(verified.UserId, verified.AuthVersion, account) || account is not { IsEligible: true } || account.Id != verified.UserId ||
             account.Username != verified.Username || !account.MatchesRoles(verified.RoleCodes))
             return new(EmailOtpStatus.Rejected);
         var (status, delivery) = store.Create(account, source);
@@ -36,12 +36,17 @@ internal sealed class EmailOtpService(
     {
         if (sender is null) return new(EmailOtpStatus.Unavailable);
         source = Normalize(source);
-        if (store.FindAccount(id, source) is not long accountId) return new(EmailOtpStatus.Rejected);
-        var (ok, account) = await ReadAsync(accountId, cancellationToken);
+        if (store.FindAccount(id, source) is not { } original) return new(EmailOtpStatus.Rejected);
+        var (ok, account) = await ReadAsync(original.Id, cancellationToken);
         if (!ok)
         {
             store.Revoke(id, source);
             return new(EmailOtpStatus.Unavailable);
+        }
+        if (!CheckVersion(original.Id, original.AuthVersion, account))
+        {
+            store.Revoke(id, source);
+            return new(EmailOtpStatus.Rejected);
         }
         var (status, delivery) = store.Resend(id, source, account);
         return delivery is null
@@ -53,12 +58,17 @@ internal sealed class EmailOtpService(
         CancellationToken cancellationToken = default)
     {
         source = Normalize(source);
-        if (store.FindAccount(id, source) is not long accountId) return new(EmailOtpStatus.Rejected);
-        var (ok, account) = await ReadAsync(accountId, cancellationToken);
+        if (store.FindAccount(id, source) is not { } original) return new(EmailOtpStatus.Rejected);
+        var (ok, account) = await ReadAsync(original.Id, cancellationToken);
         if (!ok)
         {
             store.Revoke(id, source);
             return new(EmailOtpStatus.Unavailable);
+        }
+        if (!CheckVersion(original.Id, original.AuthVersion, account))
+        {
+            store.Revoke(id, source);
+            return new(EmailOtpStatus.Rejected);
         }
         return store.Verify(id, source, account, code);
     }
@@ -83,8 +93,23 @@ internal sealed class EmailOtpService(
     {
         var (ok, account) = await ReadAsync(binding.Id, token);
         return !ok ? RoleConfirmationStatus.AccountStoreUnavailable
-            : account is { IsEligible: true } && account == binding
+            : CheckVersion(binding.Id, binding.AuthVersion, account) && account is { IsEligible: true } && account == binding
                 ? RoleConfirmationStatus.RoleConfirmed : RoleConfirmationStatus.InvalidSelection;
+    }
+
+    internal void RevokeOlderVersions(long userId, long currentVersion) =>
+        store.RevokeOlderVersions(userId, currentVersion);
+
+    private bool CheckVersion(long userId, long expected, EmailOtpAccount? current)
+    {
+        if (current is null || current.Id != userId)
+            return false;
+        if (current.AuthVersion > expected && current.AuthVersion > 0)
+        {
+            RevokeOlderVersions(userId, current.AuthVersion);
+            sessions?.RevokeOlderVersions(userId, current.AuthVersion);
+        }
+        return expected > 0 && current.AuthVersion == expected;
     }
 
     private async Task<EmailOtpResult> SendAsync(EmailOtpAccount account, EmailOtpChallengeStore.Delivery delivery,
@@ -102,6 +127,13 @@ internal sealed class EmailOtpService(
         {
             // Delivery may have happened. Never make this version usable in that case.
             return store.Complete(delivery, sent: false);
+        }
+        var status = await RevalidateAsync(account, linked.Token);
+        if (status != RoleConfirmationStatus.RoleConfirmed)
+        {
+            store.Complete(delivery, sent: false);
+            return new(status == RoleConfirmationStatus.AccountStoreUnavailable
+                ? EmailOtpStatus.Unavailable : EmailOtpStatus.Rejected);
         }
         return store.Complete(delivery, sent: true);
     }

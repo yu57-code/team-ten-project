@@ -109,7 +109,7 @@ public sealed class AuthService
             return RejectWithDummyVerification(password);
         }
 
-        if (verification == PasswordVerificationResult.Failed ||
+        if (verification == PasswordVerificationResult.Failed || account.AuthVersion <= 0 ||
             account.PrimaryRoleCode is not { } primary || !IsLegalRole(primary))
         {
             return new(CredentialVerificationStatus.InvalidCredentials);
@@ -133,7 +133,7 @@ public sealed class AuthService
             ? Array.AsReadOnly(new[] { primary, secondary })
             : Array.AsReadOnly(new[] { primary });
         return new(CredentialVerificationStatus.CredentialsVerified,
-            new VerifiedAccount(account.UserId, account.Username, roles));
+            new VerifiedAccount(account.UserId, account.Username, roles) { AuthVersion = account.AuthVersion });
     }
 
     internal async Task<RoleConfirmationResult> CompleteOtpAsync(EmailOtpService otp, object? proof,
@@ -146,7 +146,7 @@ public sealed class AuthService
         var roles = binding.SecondaryRoleId.HasValue
             ? Array.AsReadOnly(new[] { binding.PrimaryRole!, binding.SecondaryRole! })
             : Array.AsReadOnly(new[] { binding.PrimaryRole! });
-        var account = new VerifiedAccount(binding.Id, binding.Username, roles);
+        var account = new VerifiedAccount(binding.Id, binding.Username, roles) { AuthVersion = binding.AuthVersion };
         var result = await ConfirmCurrentRoleAsync(account, roles[0], binding, otp, cancellationToken);
         if (result.Status != RoleConfirmationStatus.RoleConfirmed || !account.RequiresRoleSelection)
             return result;
@@ -190,11 +190,11 @@ public sealed class AuthService
         VerifiedAccount account, string role, EmailOtpAccount binding, EmailOtpService otp,
         CancellationToken cancellationToken)
     {
-        var (status, current) = await ReadCurrentAccountAsync(account.UserId, account.Username, cancellationToken);
+        var (status, current) = await ReadCurrentAccountAsync(account.UserId, account.Username, account.AuthVersion, otp, cancellationToken);
         if (current is null)
             return new(status);
 
-        if (!binding.MatchesRoles(current.RoleCodes) || !current.RoleCodes.Contains(role, StringComparer.Ordinal))
+        if (binding.AuthVersion != account.AuthVersion || !binding.MatchesRoles(current.RoleCodes) || !current.RoleCodes.Contains(role, StringComparer.Ordinal))
             return new(RoleConfirmationStatus.InvalidSelection);
         var bindingStatus = await otp.RevalidateAsync(binding, cancellationToken);
         return bindingStatus == RoleConfirmationStatus.RoleConfirmed
@@ -204,9 +204,9 @@ public sealed class AuthService
     }
 
     internal async Task<RoleConfirmationStatus> RevalidateSessionAsync(
-        AuthSessionStore.DevelopmentSession session, CancellationToken cancellationToken)
+        AuthSessionStore.DevelopmentSession session, CancellationToken cancellationToken, EmailOtpService? otp = null)
     {
-        var (status, current) = await ReadCurrentAccountAsync(session.UserId, session.Username, cancellationToken);
+        var (status, current) = await ReadCurrentAccountAsync(session.UserId, session.Username, session.OtpBinding.AuthVersion, otp, cancellationToken);
         if (current is null)
             return status;
 
@@ -218,7 +218,7 @@ public sealed class AuthService
     }
 
     private async Task<(RoleConfirmationStatus Status, VerifiedAccount? Account)> ReadCurrentAccountAsync(
-        long userId, string username, CancellationToken cancellationToken)
+        long userId, string username, long expectedVersion, EmailOtpService? otp, CancellationToken cancellationToken)
     {
         if (!IsEligible(username))
             return (RoleConfirmationStatus.InvalidSelection, null);
@@ -234,7 +234,14 @@ public sealed class AuthService
             return (RoleConfirmationStatus.AccountStoreUnavailable, null);
         }
 
-        if (current is not { IsActive: true, PrimaryRoleCode: { } primary } ||
+        if (current is { AuthVersion: > 0 } && current.UserId == userId && current.AuthVersion > expectedVersion)
+        {
+            pendingRoles.RevokeOlderVersions(userId, current.AuthVersion);
+            otp?.RevokeOlderVersions(userId, current.AuthVersion);
+        }
+
+        if (expectedVersion <= 0 || current?.AuthVersion != expectedVersion ||
+            current is not { IsActive: true, PrimaryRoleCode: { } primary } ||
             current.UserId != userId || !string.Equals(current.Username, username, StringComparison.Ordinal) ||
             !IsLegalRole(primary) ||
             (current.HasSecondaryRole && (current.SecondaryRoleCode is not { } secondary ||
@@ -246,7 +253,7 @@ public sealed class AuthService
         var roles = current.HasSecondaryRole
             ? Array.AsReadOnly(new[] { primary, current.SecondaryRoleCode! })
             : Array.AsReadOnly(new[] { primary });
-        return (RoleConfirmationStatus.RoleConfirmed, new VerifiedAccount(userId, username, roles));
+        return (RoleConfirmationStatus.RoleConfirmed, new VerifiedAccount(userId, username, roles) { AuthVersion = current.AuthVersion });
     }
 
     private bool IsEligible(string username) => environment.IsDevelopment() && DevelopmentAccounts.Contains(username);
@@ -256,7 +263,7 @@ public sealed class AuthService
             .Where(account => account.UserId == userId)
             .Select(account => new AccountRoles(account.UserId, account.Username, account.IsActive,
                 account.Role.RoleCode, account.SecondaryRoleId != null,
-                account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode));
+                account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode, account.AuthVersion));
 
     internal static IQueryable<AccountCredentials> CredentialsQuery(ImagingAiDbContext database, string username) =>
         database.UserAccounts
@@ -265,7 +272,7 @@ public sealed class AuthService
             .Select(account => new AccountCredentials(
                 account.UserId, account.Username, account.PasswordHash, account.IsActive,
                 account.Role.RoleCode, account.SecondaryRoleId != null,
-                account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode));
+                account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode, account.AuthVersion));
 
     private static CredentialVerificationResult RejectWithDummyVerification(string password)
     {
@@ -288,8 +295,8 @@ public sealed class AuthService
         bool IsActive,
         string? PrimaryRoleCode,
         bool HasSecondaryRole,
-        string? SecondaryRoleCode);
+        string? SecondaryRoleCode, long AuthVersion = 1);
 
     internal sealed record AccountRoles(long UserId, string Username, bool IsActive,
-        string? PrimaryRoleCode, bool HasSecondaryRole, string? SecondaryRoleCode);
+        string? PrimaryRoleCode, bool HasSecondaryRole, string? SecondaryRoleCode, long AuthVersion = 1);
 }

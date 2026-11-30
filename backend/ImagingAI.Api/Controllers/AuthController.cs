@@ -187,6 +187,18 @@ public sealed class AuthController(AuthService auth, AuthSessionStore sessions,
 
         try
         {
+            var token = HttpContext.RequestAborted;
+            var status = await auth.RevalidateSessionAsync(session, token, Otp);
+            if (status == RoleConfirmationStatus.RoleConfirmed)
+                status = await Otp.RevalidateAsync(session.OtpBinding, token);
+            if (status != RoleConfirmationStatus.RoleConfirmed || !ReferenceEquals(sessions.FindSession(session.Id), session))
+            {
+                sessions.RevokeSession(session.Id);
+                return status == RoleConfirmationStatus.AccountStoreUnavailable
+                    ? Failure(503, "account_store_unavailable")
+                    : Failure(401, "invalid_session");
+            }
+
             await HttpContext.SignInAsync(Scheme, CreatePrincipal(session), new AuthenticationProperties
             {
                 IsPersistent = false,

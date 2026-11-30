@@ -23,6 +23,16 @@ public partial class UserAccount
 
     public DateTime? EmailVerifiedAt { get; set; }
 
+    public string? DisplayName { get; set; }
+
+    public DateTime? LastLoginAt { get; set; }
+
+    public long AuthVersion { get; set; } = 1;
+
+    public bool DevelopmentAdmitted { get; set; }
+
+    public bool PasswordInitialized { get; set; }
+
     public virtual ICollection<AuditTrail> AuditTrails { get; set; } = new List<AuditTrail>();
 
     public virtual ICollection<CaseResult> CaseResults { get; set; } = new List<CaseResult>();

@@ -45,11 +45,15 @@ public sealed class DevAuthIdentityHandler(IOptionsMonitor<AuthenticationSchemeO
     private static bool IsLoopback(IPAddress? address) =>
         address is not null && IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address);
 
+    internal const string SessionMfaClaim = "imagingai:session-email-otp";
+
+    // VerifiedWebIdentity comes from the server-to-server /me check, which requires pwd and email_otp.
     internal static ClaimsIdentity CreateIdentity(VerifiedWebIdentity account) => new(
     [
         new Claim(ClaimTypes.NameIdentifier, account.UserId.ToString(CultureInfo.InvariantCulture)),
         new Claim(ClaimTypes.Name, account.Username),
-        new Claim(ClaimTypes.Role, account.RoleCode)
+        new Claim(ClaimTypes.Role, account.RoleCode),
+        new Claim(SessionMfaClaim, "true")
     ], SchemeName);
 
     // Blazor hands HttpContext.User to its scoped provider in-process. The credential is a

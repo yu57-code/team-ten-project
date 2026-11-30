@@ -610,6 +610,12 @@ CREATE TABLE system.user_account (
     is_active boolean DEFAULT true NOT NULL,
     email character varying(254),
     email_verified_at timestamp with time zone,
+    display_name character varying(100),
+    last_login_at timestamp with time zone,
+    auth_version bigint DEFAULT 1 NOT NULL,
+    development_admitted boolean DEFAULT false NOT NULL,
+    password_initialized boolean DEFAULT false NOT NULL,
+    CONSTRAINT ck_user_account_auth_version_positive CHECK (auth_version > 0),
     CONSTRAINT ck_user_account_email_nonblank CHECK (
         email IS NULL OR (length(email) > 0 AND email !~ '[[:space:][:cntrl:]]')
     ),
@@ -620,6 +626,9 @@ CREATE TABLE system.user_account (
 
 CREATE UNIQUE INDEX ux_user_account_email_normalized
     ON system.user_account (lower(email)) WHERE email IS NOT NULL;
+
+CREATE UNIQUE INDEX ux_user_account_username_normalized
+    ON system.user_account (lower(username COLLATE pg_catalog."C"));
 
 
 ALTER TABLE system.user_account OWNER TO postgres;
@@ -1350,6 +1359,8 @@ REVOKE CREATE ON SCHEMA clinical, system, public FROM imaging_ai_user;
 REVOKE ALL PRIVILEGES ON TABLE system.user_account, system.role FROM imaging_ai_user;
 GRANT SELECT (user_id, username, password_hash, role_id, secondary_role_id,
               is_active, created_at, email, email_verified_at)
+    ON system.user_account TO imaging_ai_user;
+GRANT SELECT (display_name, last_login_at, auth_version, development_admitted, password_initialized)
     ON system.user_account TO imaging_ai_user;
 GRANT SELECT ON system.role TO imaging_ai_user;
 REVOKE TRUNCATE ON ALL TABLES IN SCHEMA clinical, system FROM imaging_ai_user;

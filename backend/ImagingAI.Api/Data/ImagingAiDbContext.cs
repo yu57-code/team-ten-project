@@ -521,8 +521,10 @@ public partial class ImagingAiDbContext : DbContext
                     "email IS NULL OR (length(email) > 0 AND email !~ '[[:space:][:cntrl:]]')");
                 table.HasCheckConstraint("ck_user_account_email_verified_requires_email",
                     "email_verified_at IS NULL OR email IS NOT NULL");
+                table.HasCheckConstraint("ck_user_account_auth_version_positive", "auth_version > 0");
             });
 
+            // The normalized unique username index is managed by the PostgreSQL schema scripts.
             entity.HasIndex(e => e.Username, "user_account_username_key").IsUnique();
 
             entity.Property(e => e.UserId).HasColumnName("user_id");
@@ -540,6 +542,25 @@ public partial class ImagingAiDbContext : DbContext
             entity.Property(e => e.EmailVerifiedAt)
                 .HasColumnType("timestamp with time zone")
                 .HasColumnName("email_verified_at");
+            entity.Property(e => e.DisplayName)
+                .HasMaxLength(100)
+                .HasColumnType("character varying(100)")
+                .HasColumnName("display_name");
+            entity.Property(e => e.LastLoginAt)
+                .HasColumnType("timestamp with time zone")
+                .HasColumnName("last_login_at");
+            entity.Property(e => e.AuthVersion)
+                .HasColumnType("bigint")
+                .HasDefaultValue(1L)
+                .HasColumnName("auth_version");
+            entity.Property(e => e.DevelopmentAdmitted)
+                .HasColumnType("boolean")
+                .HasDefaultValue(false)
+                .HasColumnName("development_admitted");
+            entity.Property(e => e.PasswordInitialized)
+                .HasColumnType("boolean")
+                .HasDefaultValue(false)
+                .HasColumnName("password_initialized");
             entity.Property(e => e.PasswordHash).HasColumnName("password_hash");
             entity.Property(e => e.RoleId).HasColumnName("role_id");
             entity.Property(e => e.SecondaryRoleId)

@@ -1,3 +1,5 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Data;
 using System.Text.Json;
 using ImagingAI.Api.Data;
@@ -190,18 +192,68 @@ internal static class AuthServiceTests
         return Task.CompletedTask;
     }
 
-    private static Task QueryShape()
+    private static async Task QueryShape()
     {
+        string[] newColumns = ["display_name", "last_login_at", "development_admitted", "password_initialized"];
+        var capture = new OfflineSqlCapture();
         using var db = new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>()
-            .UseNpgsql("Host=127.0.0.1;Port=1;Database=offline_model;Username=offline_model").Options);
-        var sql = AuthService.CredentialsQuery(db, Admin).ToQueryString();
-        Check(sql.Contains("LEFT JOIN system.role", StringComparison.Ordinal) &&
-              sql.Contains("password_hash", StringComparison.Ordinal) &&
-              sql.Contains("WHERE", StringComparison.Ordinal) &&
-              !sql.Contains("created_at", StringComparison.Ordinal) &&
-              !sql.Contains("role_name", StringComparison.Ordinal) &&
-              db.Database.GetDbConnection().State == ConnectionState.Closed);
-        return Task.CompletedTask;
+            .UseNpgsql("Host=127.0.0.1;Port=1;Database=offline_model;Username=offline_model")
+            .AddInterceptors(capture).Options);
+        var credentials = AuthService.CredentialsQuery(db, Admin).ToQueryString();
+        var roles = AuthService.RolesQuery(db, long.Parse(Admin)).ToQueryString();
+        Check(credentials.Contains("LEFT JOIN system.role", StringComparison.Ordinal) &&
+              credentials.Contains("password_hash", StringComparison.Ordinal) &&
+              credentials.Contains("WHERE", StringComparison.Ordinal) &&
+              !credentials.Contains("created_at", StringComparison.Ordinal) &&
+              !credentials.Contains("role_name", StringComparison.Ordinal));
+        Check(roles.Contains("LEFT JOIN system.role", StringComparison.Ordinal) &&
+              !roles.Contains("password_hash", StringComparison.Ordinal));
+
+        string otp;
+        capture.CaptureQuery = true;
+        try
+        {
+            await EmailOtpService.ReadAccountAsync(db, long.Parse(Admin), default);
+            throw new InvalidOperationException("The OTP query was expected to be intercepted.");
+        }
+        catch (OfflineQueryCaptured error)
+        {
+            otp = error.Sql;
+        }
+        Check(otp.Contains("email_verified_at", StringComparison.Ordinal) &&
+              otp.Contains("LEFT JOIN system.role", StringComparison.Ordinal) &&
+              !otp.Contains("password_hash", StringComparison.Ordinal));
+        foreach (var projection in new[] { credentials, roles, otp })
+        {
+            Check(newColumns.All(column => !projection.Contains(column, StringComparison.Ordinal)));
+            Check(projection.Contains("auth_version", StringComparison.Ordinal));
+        }
+
+        Check(db.Database.GetDbConnection().State == ConnectionState.Closed);
+    }
+
+    // Suppress physical connection opening and stop the production OTP query
+    // at command initialization, before the provider can execute it.
+    private sealed class OfflineSqlCapture : DbCommandInterceptor, IDbConnectionInterceptor
+    {
+        internal bool CaptureQuery { get; set; }
+
+        public override DbCommand CommandInitialized(CommandEndEventData eventData, DbCommand result) =>
+            CaptureQuery ? throw new OfflineQueryCaptured(result.CommandText) : result;
+
+        InterceptionResult IDbConnectionInterceptor.ConnectionOpening(
+            DbConnection connection, ConnectionEventData eventData, InterceptionResult result) =>
+            InterceptionResult.Suppress();
+
+        ValueTask<InterceptionResult> IDbConnectionInterceptor.ConnectionOpeningAsync(
+            DbConnection connection, ConnectionEventData eventData, InterceptionResult result,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult(InterceptionResult.Suppress());
+    }
+
+    private sealed class OfflineQueryCaptured(string sql) : Exception
+    {
+        internal string Sql { get; } = sql;
     }
 
     private sealed class CaptureLogger : ILogger<AuthService>

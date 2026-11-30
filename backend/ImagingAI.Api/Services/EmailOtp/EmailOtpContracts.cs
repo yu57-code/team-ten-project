@@ -40,9 +40,9 @@ internal sealed record EmailOtpResult(EmailOtpStatus Status, string? ChallengeId
 }
 
 internal sealed record EmailOtpAccount(long Id, string Username, bool Active, string? Email,
-    DateTime? VerifiedAt, string? PrimaryRole, long? SecondaryRoleId, string? SecondaryRole)
+    DateTime? VerifiedAt, string? PrimaryRole, long? SecondaryRoleId, string? SecondaryRole, long AuthVersion = 1)
 {
-    internal bool IsEligible => Id > 0 && Active && !string.IsNullOrWhiteSpace(Username) &&
+    internal bool IsEligible => Id > 0 && AuthVersion > 0 && Active && !string.IsNullOrWhiteSpace(Username) &&
         !string.Equals(Username, "dev_uploader", StringComparison.OrdinalIgnoreCase) &&
         !string.IsNullOrWhiteSpace(Email) && VerifiedAt.HasValue && IsRole(PrimaryRole) &&
         (SecondaryRoleId.HasValue
