@@ -35,6 +35,57 @@ public sealed class ReviewService(
         List<ExtractedDiagnosisItem> DiagnosisItems,
         string? FallbackMrn);
 
+    /// <summary>動態取得系統目前累積的所有不重複報告類型（含基礎預設與資料庫／OCR 已辨識出的新類型）。</summary>
+    public async Task<IReadOnlyList<string>> GetKnownReportTypesAsync(CancellationToken token)
+    {
+        var defaults = new List<string>
+        {
+            "心導管檢查報告",
+            "心臟超音波報告",
+            "電腦斷層（CT）檢查報告",
+            "胸部 X 光檢查報告"
+        };
+
+        var dbTypes = await db.ClinicalReports
+            .AsNoTracking()
+            .Where(r => !r.IsDeleted && r.ReportType != null && r.ReportType != "")
+            .Select(r => r.ReportType!)
+            .Distinct()
+            .ToListAsync(token);
+
+        var result = new List<string>(defaults);
+        foreach (var raw in dbTypes)
+        {
+            var cleaned = raw.Trim();
+            if (IsValidReportTypeLabel(cleaned) && !result.Contains(cleaned, StringComparer.Ordinal))
+            {
+                result.Add(cleaned);
+            }
+        }
+
+        // 掃描地端 OCR 資料夾中尚未送出審核的新報告主標題，一併納入選單
+        var ocrRoot = Path.Combine(environment.ContentRootPath, "PrivateUploads", "ocr");
+        if (Directory.Exists(ocrRoot))
+        {
+            foreach (var dir in Directory.GetDirectories(ocrRoot))
+            {
+                if (!long.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out var rid))
+                    continue;
+
+                var payload = await TryLoadDeidPayloadFromDiskAsync(rid, token);
+                var title = payload?.ReportHeaderTitle?.Trim();
+                if (!string.IsNullOrWhiteSpace(title) &&
+                    IsValidReportTypeLabel(title) &&
+                    !result.Contains(title, StringComparer.Ordinal))
+                {
+                    result.Add(title);
+                }
+            }
+        }
+
+        return result;
+    }
+
     /// <summary>取得所有待覆核病例 ID 清單（依上傳時間新到舊）。</summary>
     public async Task<IReadOnlyList<string>> GetPendingReviewIdsAsync(CancellationToken token)
     {
@@ -47,6 +98,42 @@ public sealed class ReviewService(
             .ToListAsync(token);
 
         return ids.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToList();
+    }
+
+    /// <summary>取得所有待覆核病例摘要清單（純資料庫高速查詢，供待覆核抽屜面板搜尋與快速切換）。</summary>
+    public async Task<IReadOnlyList<PendingReviewSummaryDto>> GetPendingReviewSummariesAsync(CancellationToken token)
+    {
+        var items = await db.ClinicalReports
+            .AsNoTracking()
+            .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW")
+            .OrderByDescending(r => r.UploadedAt)
+            .ThenByDescending(r => r.ReportId)
+            .Select(r => new
+            {
+                r.ReportId,
+                Mrn = r.Patient != null ? r.Patient.Mrn : null,
+                r.ReportType,
+                r.PhysicianSpecialty,
+                r.UploadedAt,
+                ResultCount = r.CaseResults.Count,
+                HasLowConfidence = r.CaseResults.Any(cr => cr.ConfidenceScore != null && cr.ConfidenceScore < 0.85m)
+            })
+            .ToListAsync(token);
+
+        return items
+            .Select(r =>
+            {
+                var resolvedType = ResolveReportType(r.ReportType, null);
+                return new PendingReviewSummaryDto(
+                    CaseId: r.ReportId.ToString(CultureInfo.InvariantCulture),
+                    MaskedMrn: MaskMrn(r.Mrn),
+                    ReportType: resolvedType == "自動辨識" ? "待分類檢查報告" : resolvedType,
+                    Specialty: r.PhysicianSpecialty,
+                    UploadedAt: r.UploadedAt,
+                    ResultCount: r.ResultCount,
+                    HasLowConfidence: r.HasLowConfidence);
+            })
+            .ToList();
     }
 
     /// <summary>取得所有已完成覆核並轉換結構化資料的病例清單。</summary>
@@ -120,7 +207,7 @@ public sealed class ReviewService(
             result.Add(new ArchivedStructuredCaseDto(
                 CaseId: r.ReportId.ToString(CultureInfo.InvariantCulture),
                 MedicalRecordNumber: MaskMrn(rawMrn),
-                ReportType: string.IsNullOrWhiteSpace(r.ReportType) ? "心導管檢查報告" : r.ReportType,
+                ReportType: string.IsNullOrWhiteSpace(r.ReportType) ? "未分類檢查報告" : r.ReportType,
                 ArchivedAt: latestOutput?.CreatedAt ?? latestApproved?.ReviewedAt ?? r.UploadedAt,
                 ReviewedBy: latestApproved?.Reviewer?.Username ?? "醫療/資料審核人員",
                 IsFhirSynced: !string.IsNullOrWhiteSpace(latestOutput?.FhirJson),
@@ -229,21 +316,25 @@ public sealed class ReviewService(
 
         var resolvedReportType = ResolveReportType(report.ReportType, diskPayload?.ReportHeaderTitle);
 
+        // 若資料庫尚未存有有效的報告類型，順手將 OCR 辨識出的真實報告類型回寫資料庫，讓待覆核抽屜清單同步顯示
+        if (!string.Equals(resolvedReportType, "自動辨識", StringComparison.Ordinal) &&
+            !IsValidReportTypeLabel(report.ReportType ?? string.Empty))
+        {
+            await db.ClinicalReports
+                .Where(r => r.ReportId == report.ReportId)
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.ReportType, resolvedReportType), token);
+        }
+
         // 優先帶入資料庫已儲存的摘要；若尚未存檔，則使用從報告 Diagnosis / 臨床重點擷取的醫師結論
         var caseSummary = !string.IsNullOrWhiteSpace(report.CaseSummary) &&
                           !report.CaseSummary.StartsWith("檢查項目：", StringComparison.Ordinal)
             ? report.CaseSummary
             : diskPayload?.ClinicalSummary ?? string.Empty;
 
-        var reportTypeOptions = new List<string>
-        {
-            "上消化道內視鏡檢查報告",
-            "心導管檢查報告",
-            "攜帶式心電圖記錄檢查",
-            "心臟超音波報告",
-            "胸部電腦斷層報告"
-        };
+        // 動態載入系統累積的所有報告類型作為下拉選項
+        var reportTypeOptions = (await GetKnownReportTypesAsync(token)).ToList();
         if (!string.IsNullOrWhiteSpace(resolvedReportType) &&
+            !string.Equals(resolvedReportType, "自動辨識", StringComparison.Ordinal) &&
             !reportTypeOptions.Contains(resolvedReportType, StringComparer.Ordinal))
         {
             reportTypeOptions.Insert(0, resolvedReportType);
@@ -784,7 +875,12 @@ public sealed class ReviewService(
 
                         lines.Add(new ReviewDocLineDto(rowText, lineKey, IsHeading: i == 0));
 
-                        if (i == 0 && !rawRowText.Contains('：') && !rawRowText.Contains(':'))
+                        if (i < 3 &&
+                            reportHeaderTitle is null &&
+                            !rawRowText.Contains('：') &&
+                            !rawRowText.Contains(':') &&
+                            !IsHospitalHeader(rawRowText) &&
+                            IsValidReportTypeLabel(rawRowText))
                         {
                             reportHeaderTitle = rawRowText;
                         }
@@ -897,30 +993,37 @@ public sealed class ReviewService(
         }
     }
 
+    private static bool IsHospitalHeader(string value) =>
+        value.Contains("醫院", StringComparison.Ordinal) ||
+        value.Contains("醫學中心", StringComparison.Ordinal) ||
+        value.Contains("診所", StringComparison.Ordinal) ||
+        value.Contains("Hospital", StringComparison.OrdinalIgnoreCase) ||
+        value.Contains("Medical Center", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidReportTypeLabel(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        if (string.Equals(value, "自動辨識", StringComparison.Ordinal)) return false;
+        if (value is "檢查" or "報告" or "檢查報告" or "醫療報告") return false;
+        if (IsHospitalHeader(value)) return false;
+        if (value.All(char.IsDigit)) return false;
+        if (value.Contains("病歷", StringComparison.Ordinal) || value.Contains("姓名", StringComparison.Ordinal)) return false;
+        return value.Length is >= 4 and <= 40;
+    }
+
     private static string ResolveReportType(string? dbReportType, string? reportHeaderTitle)
     {
-        if (!string.IsNullOrWhiteSpace(dbReportType) &&
-            !string.Equals(dbReportType.Trim(), "自動辨識", StringComparison.Ordinal) &&
-            !dbReportType.Trim().All(char.IsDigit))
+        if (!string.IsNullOrWhiteSpace(dbReportType) && IsValidReportTypeLabel(dbReportType.Trim()))
         {
             return dbReportType.Trim();
         }
 
-        if (!string.IsNullOrWhiteSpace(reportHeaderTitle))
+        if (!string.IsNullOrWhiteSpace(reportHeaderTitle) && IsValidReportTypeLabel(reportHeaderTitle.Trim()))
         {
-            if (reportHeaderTitle.Contains("內視鏡", StringComparison.Ordinal))
-                return "上消化道內視鏡檢查報告";
-            if (reportHeaderTitle.Contains("心電圖", StringComparison.Ordinal))
-                return "攜帶式心電圖記錄檢查";
-            if (reportHeaderTitle.Contains("心導管", StringComparison.Ordinal))
-                return "心導管檢查報告";
-            if (reportHeaderTitle.Contains("超音波", StringComparison.Ordinal))
-                return "心臟超音波報告";
-            if (reportHeaderTitle.Contains("電腦斷層", StringComparison.Ordinal))
-                return "胸部電腦斷層報告";
+            return reportHeaderTitle.Trim();
         }
 
-        return "上消化道內視鏡檢查報告";
+        return "自動辨識";
     }
 
     private static string NormalizeDateString(string raw)
@@ -962,6 +1065,7 @@ public sealed class ReviewService(
 
         report.Comment = detail.Comment;
 
+        var orderIndex = 1;
         foreach (var item in detail.ImportantResults)
         {
             if (long.TryParse(item.Key, NumberStyles.None, CultureInfo.InvariantCulture, out var resultId))
@@ -969,6 +1073,10 @@ public sealed class ReviewService(
                 var entity = report.CaseResults.FirstOrDefault(r => r.ResultId == resultId);
                 if (entity is not null)
                 {
+                    if (string.IsNullOrWhiteSpace(entity.ResultCategory))
+                    {
+                        entity.ResultCategory = "DIAGNOSIS";
+                    }
                     entity.ResultText = item.Title.Trim();
                     entity.ResultStatus = item.Confirmed
                         ? (markConfirmedAsApproved ? "APPROVED" : "CONFIRMED")
@@ -986,9 +1094,12 @@ public sealed class ReviewService(
                     report.CaseResults.Add(new CaseResult
                     {
                         ReportId = report.ReportId,
+                        ResultCategory = "DIAGNOSIS",
+                        ResultName = "診斷結論",
                         ResultText = title,
                         SourceLocation = item.Source,
                         ClinicalSignificance = "SIGNIFICANT",
+                        ResultOrder = orderIndex,
                         ConfidenceScore = (decimal)item.Confidence,
                         ResultStatus = markConfirmedAsApproved ? "APPROVED" : "CONFIRMED",
                         ReviewedBy = reviewerId,
@@ -996,6 +1107,7 @@ public sealed class ReviewService(
                     });
                 }
             }
+            orderIndex++;
         }
 
         foreach (var obs in detail.Observations)

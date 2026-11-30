@@ -119,6 +119,22 @@ public sealed record ReviewOperationResponse(bool Succeeded, string Message);
 
 public sealed record StructuredFieldItemDto(string Label, string Value, bool IsManuallyEdited);
 
-public sealed record ArchivedStructuredCaseDto(string CaseId,string MedicalRecordNumber,string ReportType,
-    DateTime ArchivedAt,string ReviewedBy,bool IsFhirSynced,
-    List<StructuredFieldItemDto> Fields,string FhirJson);
+public sealed record ArchivedStructuredCaseDto(
+    string CaseId,
+    string MedicalRecordNumber,
+    string ReportType,
+    DateTime ArchivedAt,
+    string ReviewedBy,
+    bool IsFhirSynced,
+    List<StructuredFieldItemDto> Fields,
+    string FhirJson);
+
+/// <summary>待覆核案件清單摘要（供側邊抽屜快速瀏覽與搜尋）。</summary>
+public sealed record PendingReviewSummaryDto(
+    string CaseId,
+    string MaskedMrn,
+    string ReportType,
+    string? Specialty,
+    DateTime UploadedAt,
+    int ResultCount,
+    bool HasLowConfidence);

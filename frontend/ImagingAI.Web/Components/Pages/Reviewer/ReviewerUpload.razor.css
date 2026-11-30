@@ -137,6 +137,104 @@
     flex: 1 1 200px;
 }
 
+/* ---------- 報告類型可滾動下拉選單 ---------- */
+.rt-dropdown {
+    position: relative;
+    width: 100%;
+}
+
+.rt-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+    background: #FFFFFF;
+    cursor: pointer;
+}
+
+.rt-value {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.rt-trigger ::deep .rt-arrow {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    color: #5A6577;
+}
+
+.rt-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+}
+
+.rt-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    z-index: 50;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    max-height: 185px;
+    overflow-y: auto;
+    border: 1px solid #CBD2DC;
+    border-radius: 8px;
+    background: #FFFFFF;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+}
+
+    .rt-menu::-webkit-scrollbar {
+        width: 6px;
+    }
+
+    .rt-menu::-webkit-scrollbar-thumb {
+        background: #CBD2DC;
+        border-radius: 999px;
+    }
+
+.rt-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: #1E293B;
+    font-family: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+}
+
+    .rt-option:hover {
+        background: #F1F5F9;
+    }
+
+    .rt-option.is-selected {
+        background: #EFF6FF;
+        color: #1D4ED8;
+        font-weight: 600;
+    }
+
+.rt-option ::deep .rt-check {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    color: #1D4ED8;
+}
+
 .submit-row {
     display: flex;
     flex-wrap: wrap;
