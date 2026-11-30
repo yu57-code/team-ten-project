@@ -5,6 +5,23 @@
     {
         var step = Items[i];
         var isLast = i == Items.Count - 1;
+        if (step.IsPlanned)
+        {
+            <li class="step step--planned">
+                <div class="rail" aria-hidden="true">
+                    <span class="dot dot--planned">@step.Number</span>
+                    @if (!isLast)
+                    {
+                        <span class="line"></span>
+                    }
+                </div>
+                <div class="body">
+                    <div class="title">@step.Number　@step.Title</div>
+                </div>
+            </li>
+            continue;
+        }
+
         <li class="step">
             <div class="rail" aria-hidden="true">
                 <span class="@($"dot dot--{StateKey(step.State)}")">

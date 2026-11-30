@@ -269,7 +269,7 @@
             @if (_tracked.CaseProgress?.Status == CaseStatus.PendingReview || _tracked.State == UploadJobState.PendingReview)
             {
                 <div class="done-banner">
-                    <span>全部完成，已進入「待覆核」</span>
+                    <span>已進入「待覆核」</span>
                     <MudButton Href="@($"/reviewer/review/{_tracked.CaseId}")" Variant="Variant.Filled" Color="Color.Primary"
                                DropShadow="false" Class="ia-btn ia-btn--sm">
                         前往覆核

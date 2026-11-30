@@ -25,13 +25,13 @@
 {
     <section class="ia-stats">
         <StatCard Label="待覆核" Value="@_stats.PendingReview.ToString()" ValueColor="#5B2BB5"
-                  Note="已通過結構化資料驗證" Href="/reviewer/review" />
+                  Note="等待人工覆核" Href="/reviewer/review" />
         <StatCard Label="異常佇列待處理" Value="@_stats.OpenExceptions.ToString()" ValueColor="#B91C1C"
                   Note="@($"{_stats.ExceptionCategoryCount} 類異常・{_stats.ExceptionsAssignedToMe} 件指派給我")" Href="/reviewer/exceptions" />
         <StatCard Label="處理中" Value="@_stats.Processing.ToString()" ValueColor="#1E40AF"
                   Note="@($"地端 OCR {_stats.ProcessingLocal}・雲端解析 {_stats.ProcessingCloud}")" />
-        <StatCard Label="今日已寫入 FHIR" Value="@_stats.WrittenToFhirToday.ToString()" ValueColor="#14653A"
-                  Note="TW Core 驗證通過後寫入" />
+        <StatCard Label="今日已產生 FHIR Bundle" Value="@_stats.WrittenToFhirToday.ToString()" ValueColor="#14653A"
+                  Note="FHIR 轉換與寫入（Server 寫入未啟用）" />
     </section>
 }
 
@@ -39,10 +39,10 @@
     @* ---------- 病例處理進度表 ---------- *@
     <section class="ia-card cases">
         <div class="cases-head">
-            <h2 class="ia-card-title">病例處理進度</h2>
+            <h2 id="overview-cases-title" class="ia-card-title">病例處理進度</h2>
             <FilterChips TValue="CaseFilter" Options="FilterOptions" @bind-Value="_filter" AriaLabel="依狀態篩選" />
         </div>
-        <div class="ia-table-wrap">
+        <div class="ia-table-wrap cases-table-scroll" role="region" aria-labelledby="overview-cases-title" tabindex="0">
             <table class="ia-table">
                 <thead>
                     <tr>
@@ -118,7 +118,7 @@
                 </MudButton>
             }
 
-            <p class="progress-note">結構化資料驗證完成後自動進入「待覆核」，任何階段失敗會轉入異常佇列。</p>
+            <p class="progress-note">地端處理完成後進入「待覆核」，處理異常可在異常佇列查看。</p>
         }
     </section>
 </div>

@@ -24,7 +24,12 @@ public enum StageState
 }
 
 /// <summary>處理流程的一個步驟（顯示用文字）。</summary>
-public sealed record PipelineStage(string Title, string DoneText, string RunningText, string TodoText);
+public sealed record PipelineStage(string Title, string DoneText, string RunningText, string TodoText,
+    string? PlannedLabel = null)
+{
+    public bool IsPlanned => PlannedLabel is not null;
+    public string DisplayTitle => IsPlanned ? $"{Title}（{PlannedLabel}）" : Title;
+}
 
 /// <summary>病例處理流程定義（對應「系統資料驗證流程」）。</summary>
 public static class Pipeline
@@ -34,11 +39,12 @@ public static class Pipeline
     [
         new("上傳與 SHA-256 檢查", "非重複檔案・病歷號正常", "計算 SHA-256 雜湊中…", "計算 SHA-256、檢查病歷號"),
         new("地端 OCR 與去識別化", "OCR 辨識完成・Presidio 個資遮蔽完成", "Qwen2.5-VL-3B 辨識中…", "OCR 辨識文字並遮蔽個資"),
-        new("個資安全檢查", "通過，可送雲端", "檢查遮蔽完整性與雲端傳送條件中…", "確認遮蔽完整、符合雲端傳送條件"),
-        new("雲端 AI 解析", "GPT-4o 擷取結構化欄位完成", "GPT-4o 擷取結構化欄位中…", "GPT-4o 擷取結構化欄位（含信心值）"),
-        new("結構化資料驗證", "欄位完整性、數值合理性、信心值門檻通過", "驗證欄位完整性與信心值中…", "欄位完整性、數值合理性、信心值門檻"),
+        new("個資安全檢查", "通過，可送雲端", "檢查遮蔽完整性與雲端傳送條件中…", "確認遮蔽完整、符合雲端傳送條件", PlannedLabel: "雲端放行未啟用"),
+        new("雲端 AI 解析", "GPT-4o 擷取結構化欄位完成", "GPT-4o 擷取結構化欄位中…", "GPT-4o 擷取結構化欄位（含信心值）", PlannedLabel: "尚未接入"),
+        new("結構化資料驗證", "欄位完整性、數值合理性、信心值門檻通過", "驗證欄位完整性與信心值中…", "欄位完整性、數值合理性、信心值門檻", PlannedLabel: "自動前檢未啟用"),
         new("人工覆核", "重要結果已確認", "等待人工覆核", "確認重要結果是否符合醫療認定"),
-        new("FHIR 轉換與寫入", "TW Core 驗證通過，已寫入 FHIR Server", "依 TW Core Mapping 轉換中…", "依 TW Core Mapping、驗證後寫入"),
+        new("FHIR 轉換與寫入", "TW Core 驗證通過，已寫入 FHIR Server", "依 TW Core Mapping 轉換中…", "依 TW Core Mapping、驗證後寫入",
+            PlannedLabel: "Server 寫入未啟用"),
     ];
 
     /// <summary>上傳頁只顯示到「結構化資料驗證」的前 5 步。</summary>
