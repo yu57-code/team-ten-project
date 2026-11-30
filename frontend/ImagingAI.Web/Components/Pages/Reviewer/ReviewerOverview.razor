@@ -1,5 +1,5 @@
 @page "/reviewer"
-@implements IDisposable
+@implements IAsyncDisposable
 @inject ICaseService CaseService
 @inject IUploadService UploadService
 @inject IAuthService Auth
@@ -140,6 +140,9 @@
     private CaseRecord? _selected;
     private CaseFilter _filter = CaseFilter.All;
     private string _keyword = string.Empty;
+    private readonly CancellationTokenSource _lifetime = new();
+    private Task? _refreshLoop;
+    private bool _refreshing;
 
     private IEnumerable<CaseRecord> FilteredCases => (_cases ?? [])
         .Where(c => _filter switch
@@ -156,30 +159,64 @@
 
     protected override async Task OnInitializedAsync()
     {
-        await LoadAsync();
-        _selected = _cases?.FirstOrDefault(c => c.Status == CaseStatus.PendingReview) ?? _cases?.FirstOrDefault();
+        var token = _lifetime.Token;
+        await RefreshAsync(token);
+        if (token.IsCancellationRequested) return;
 
-        // 處理中的病例進度更新時，自動刷新畫面
         UploadService.JobChanged += OnJobChanged;
+        _refreshLoop = RefreshPeriodicallyAsync(token);
     }
 
-    private async Task LoadAsync()
+    private async Task LoadAsync(CancellationToken token)
     {
         var userName = Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
-        _cases = await CaseService.GetCasesAsync();
-        _stats = await CaseService.GetDashboardStatsAsync(userName);
+        var cases = await CaseService.GetCasesAsync().WaitAsync(token);
+        var stats = await CaseService.GetDashboardStatsAsync(userName).WaitAsync(token);
+        token.ThrowIfCancellationRequested();
 
-        if (_selected is not null)
+        _cases = cases;
+        _stats = stats;
+        _selected = cases.FirstOrDefault(c => c.CaseId == _selected?.CaseId)
+            ?? cases.FirstOrDefault(c => c.Status == CaseStatus.PendingReview)
+            ?? cases.FirstOrDefault();
+    }
+
+    private async Task RefreshPeriodicallyAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        try
         {
-            _selected = _cases.FirstOrDefault(c => c.CaseId == _selected.CaseId) ?? _selected;
+            while (await timer.WaitForNextTickAsync(token))
+                await RefreshAsync(token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task RefreshAsync(CancellationToken token)
+    {
+        if (_refreshing || token.IsCancellationRequested) return;
+        _refreshing = true;
+        try
+        {
+            await LoadAsync(token);
+            StateHasChanged();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            _refreshing = false;
         }
     }
 
-    private void OnJobChanged(UploadJob job) => _ = InvokeAsync(async () =>
-    {
-        await LoadAsync();
-        StateHasChanged();
-    });
+    private void OnJobChanged(UploadJob job) => _ = InvokeAsync(() =>
+        _lifetime.IsCancellationRequested ? Task.CompletedTask : RefreshAsync(_lifetime.Token));
 
-    public void Dispose() => UploadService.JobChanged -= OnJobChanged;
+    public async ValueTask DisposeAsync()
+    {
+        UploadService.JobChanged -= OnJobChanged;
+        await _lifetime.CancelAsync();
+        if (_refreshLoop is not null)
+            await _refreshLoop;
+        _lifetime.Dispose();
+    }
 }

@@ -33,6 +33,21 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
         return await mockFallback.GetCasesAsync();
     }
 
+    public async Task<CaseRecord?> GetCaseProgressAsync(string caseId, CancellationToken token)
+    {
+        try
+        {
+            var result = await http.GetFromJsonAsync<CaseRecord>(
+                $"api/dashboard/cases/{Uri.EscapeDataString(caseId)}", JsonOptions, token);
+            return result?.CaseId == caseId ? result : null;
+        }
+        catch (Exception error) when (!token.IsCancellationRequested &&
+            error is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
     public async Task<DashboardStats> GetDashboardStatsAsync(string currentUserName)
     {
         try

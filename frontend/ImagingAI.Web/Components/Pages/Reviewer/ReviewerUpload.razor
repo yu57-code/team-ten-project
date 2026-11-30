@@ -1,5 +1,5 @@
 @page "/reviewer/upload"
-@implements IDisposable
+@implements IAsyncDisposable
 @using ImagingAI.Web.Services.Api
 @inject IUploadService UploadService
 @inject ICaseService CaseService
@@ -212,6 +212,12 @@
                         @onclick="() => _tracked = job" aria-label="@($"查看 {job.CaseId} 的處理進度")">
                     <span class="ia-mono job-id">@job.CaseId</span>
                     <span class="job-name">@JobDescription(job)</span>
+                    @if (job.CaseProgress is { } progress)
+                    {
+                        <StatusBadge Tone="StatusStyles.Tone(progress.Status)" Text="@progress.StatusLabel" />
+                    }
+                    else
+                    {
                     @switch (job.State)
                     {
                         case UploadJobState.Running:
@@ -232,6 +238,7 @@
                         default:
                             <StatusBadge Tone="BadgeTone.Err" Text="失敗" />
                             break;
+                    }
                     }
                 </button>
             }
@@ -254,7 +261,12 @@
 
             <ProcessSteps Items="StepViewBuilder.ForUpload(_tracked)" />
 
-            @if (_tracked.State == UploadJobState.PendingReview)
+            @if (_tracked.CaseProgress is { Status: CaseStatus.Processing or CaseStatus.Completed or CaseStatus.Closed } progress)
+            {
+                <p class="muted small" role="status">@progress.StatusLabel</p>
+            }
+
+            @if (_tracked.CaseProgress?.Status == CaseStatus.PendingReview || _tracked.State == UploadJobState.PendingReview)
             {
                 <div class="done-banner">
                     <span>全部完成，已進入「待覆核」</span>
@@ -262,6 +274,14 @@
                                DropShadow="false" Class="ia-btn ia-btn--sm">
                         前往覆核
                     </MudButton>
+                </div>
+            }
+            else if (_tracked.CaseProgress is { Status: CaseStatus.Exception } failed)
+            {
+                <div class="dup-banner">
+                    <span role="status">@failed.StatusLabel</span>
+                    <MudButton Href="@($"/reviewer/exceptions?case={_tracked.CaseId}")" Variant="Variant.Outlined"
+                               Class="ia-btn ia-btn--sm">前往異常處理</MudButton>
                 </div>
             }
             else if (_tracked.State == UploadJobState.Duplicate)
@@ -296,6 +316,9 @@
     private bool _reportTypeOpen;
     private bool _dragOver;
     private bool _submitting;
+    private bool _disposed;
+    private readonly CancellationTokenSource _progressCancellation = new();
+    private Task? _progressLoop;
 
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
 
@@ -313,6 +336,32 @@
         {
             await UploadService.ResumeAsync(job.CaseId);
         }
+
+        if (!_disposed)
+            _progressLoop = PollProgressAsync(_progressCancellation.Token);
+    }
+
+    private async Task PollProgressAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                var jobs = _jobs.Where(job => job.CaseProgress?.Status == CaseStatus.Processing).ToArray();
+                foreach (var job in jobs)
+                {
+                    var progress = await CaseService.GetCaseProgressAsync(job.CaseId, token);
+                    token.ThrowIfCancellationRequested();
+                    if (progress is not null)
+                    {
+                        job.CaseProgress = progress;
+                        StateHasChanged();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private async Task LoadReportTypesAsync()
@@ -401,8 +450,7 @@
             var normalizedMrn = _mrn.Trim();
             var created = await UploadService.StartAsync(
                 new UploadRequest(_selectedFiles.ToList(), normalizedMrn, _reportType, UserName));
-            await LoadReportTypesAsync();
-            await LoadJobsAsync();
+            if (_disposed) return;
             _jobs = created.Concat(_jobs).DistinctBy(job => job.CaseId).ToList();
             _tracked = created.FirstOrDefault(job => job.State == UploadJobState.Running)
                        ?? created.FirstOrDefault();
@@ -423,6 +471,7 @@
                 _selectedFiles.Clear();
                 _mrn = string.Empty;
             }
+            await LoadReportTypesAsync();
         }
         catch (UploadConflictException conflict)
         {
@@ -495,17 +544,23 @@
 
     private void OnJobChanged(UploadJob job)
     {
-        if (_jobs.Any(j => j.CaseId == job.CaseId))
+        _ = InvokeAsync(async () =>
         {
-            _ = InvokeAsync(async () =>
+            if (_disposed) return;
+            if (job.CaseProgress is not null && _submitting && _jobs.All(j => j.CaseId != job.CaseId))
             {
-                if (job.State == UploadJobState.PendingReview)
-                {
-                    await LoadReportTypesAsync();
-                }
-                StateHasChanged();
-            });
-        }
+                _jobs.Insert(0, job);
+                _tracked = job;
+            }
+            else if (_jobs.All(j => j.CaseId != job.CaseId))
+            {
+                return;
+            }
+
+            if (job.State == UploadJobState.PendingReview)
+                await LoadReportTypesAsync();
+            if (!_disposed) StateHasChanged();
+        });
     }
 
     private static string FormatCaseLabel(string? caseId) =>
@@ -519,7 +574,15 @@
         ? $"{bytes / 1024d / 1024d:0.0} MB"
         : $"{Math.Max(1, bytes / 1024)} KB";
 
-    public void Dispose() => UploadService.JobChanged -= OnJobChanged;
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        UploadService.JobChanged -= OnJobChanged;
+        await _progressCancellation.CancelAsync();
+        if (_progressLoop is not null)
+            await _progressLoop;
+        _progressCancellation.Dispose();
+    }
 
     private sealed record UploadConflictInfo(
         UploadConflictType ConflictType,

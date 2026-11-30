@@ -33,6 +33,8 @@ public static class StepViewBuilder
                 ? note
                 : state switch
                 {
+                    _ when i == c.StageIndex && c.Status == CaseStatus.Processing &&
+                        !string.IsNullOrWhiteSpace(c.StatusLabel) => c.StatusLabel,
                     StageState.Done => s.DoneText,
                     StageState.Running or StageState.Waiting => s.RunningText,
                     _ => s.TodoText,
@@ -45,6 +47,14 @@ public static class StepViewBuilder
     /// <summary>上傳頁：前 5 步（到結構化資料驗證）。</summary>
     public static IReadOnlyList<StepView> ForUpload(UploadJob job)
     {
+        if (job.CaseProgress is { } progress)
+        {
+            var currentSteps = ForCase(progress).Take(Pipeline.UploadStageCount).ToList();
+            if (progress.Status != CaseStatus.Duplicate && currentSteps[0].State == StageState.Done)
+                currentSteps[0] = currentSteps[0] with { Description = "檔案已上傳，SHA-256 檢查完成" };
+            return currentSteps;
+        }
+
         var stages = Pipeline.Stages.Take(Pipeline.UploadStageCount).ToList();
 
         if (job.State == UploadJobState.Duplicate)

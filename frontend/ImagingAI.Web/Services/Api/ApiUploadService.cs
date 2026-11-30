@@ -149,13 +149,26 @@ public sealed class ApiUploadService : IUploadService
                 SizeBytes = result.FileSize,
                 Description = $"{result.FileSize / 1024d / 1024d:0.0} MB",
                 State = isDuplicate ? UploadJobState.Duplicate : UploadJobState.Running,
-                StageIndex = isDuplicate ? 1 : 0,
+                StageIndex = 1,
                 Progress = 0,
                 DuplicateOf = isDuplicate ? result.DuplicateOf ?? result.CaseId : null,
                 DuplicateReportType = result.DuplicateReportType ?? result.ReportType,
                 CreatedAt = result.UploadedAt ?? result.CreatedAt ?? DateTime.Now,
                 FinishedAt = isDuplicate ? DateTime.Now : null
             };
+            if (!isDuplicate)
+            {
+                job.CaseProgress = new CaseRecord
+                {
+                    CaseId = job.CaseId,
+                    MaskedMrn = string.Empty,
+                    UploadedAt = job.CreatedAt,
+                    Status = CaseStatus.Processing,
+                    StatusLabel = "已上傳，等待處理",
+                    StageIndex = job.StageIndex,
+                    StageState = StageState.Todo
+                };
+            }
 
             jobs.Add(job);
             JobChanged?.Invoke(job);
@@ -166,7 +179,7 @@ public sealed class ApiUploadService : IUploadService
 
     public Task ResumeAsync(string caseId)
     {
-        // 待後端提供處理進度查詢 API
+        // 伺服器負責推進工作，網頁只查詢病例狀態。
         return Task.CompletedTask;
     }
 

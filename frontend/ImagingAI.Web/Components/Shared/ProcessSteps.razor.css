@@ -110,3 +110,30 @@
     background-color: #1D6B4F !important;
     border-radius: 3px;
 }
+
+.indeterminate-bar {
+    height: 6px;
+    margin-top: 8px;
+    overflow: hidden;
+    border-radius: 3px;
+    background: #DCE1E8;
+}
+
+.indeterminate-bar::before {
+    content: "";
+    display: block;
+    width: 32%;
+    height: 100%;
+    border-radius: inherit;
+    background: #1D6B4F;
+    animation: processing-sweep 1.6s ease-in-out infinite;
+}
+
+@keyframes processing-sweep {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(315%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .indeterminate-bar::before { animation: none; }
+}
