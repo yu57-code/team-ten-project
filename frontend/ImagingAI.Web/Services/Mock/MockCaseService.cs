@@ -50,6 +50,26 @@ public sealed class MockCaseService(MockDataStore store) : ICaseService
         }
     }
 
+    public Task<IReadOnlyList<PendingReviewSummary>> GetPendingReviewSummariesAsync()
+    {
+        lock (store.Sync)
+        {
+            IReadOnlyList<PendingReviewSummary> list = store.Cases
+                .Where(c => c.Status == CaseStatus.PendingReview)
+                .OrderByDescending(c => c.UploadedAt)
+                .Select(c => new PendingReviewSummary(
+                    CaseId: c.CaseId,
+                    MaskedMrn: c.MaskedMrn,
+                    ReportType: c.ReportType,
+                    Specialty: null,
+                    UploadedAt: c.UploadedAt,
+                    ResultCount: 0,
+                    HasLowConfidence: false))
+                .ToList();
+            return Task.FromResult(list);
+        }
+    }
+
     public Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
     {
         lock (store.Sync)
@@ -77,6 +97,18 @@ public sealed class MockCaseService(MockDataStore store) : ICaseService
                 .ToList();
 
             return Task.FromResult<IReadOnlyList<ArchivedCaseViewModel>>(completed);
+        }
+    }
+
+    public Task<IReadOnlyList<string>> GetReportTypesAsync()
+    {
+        lock (store.Sync)
+        {
+            IReadOnlyList<string> types = store.ReportTypes
+                .Where(r => r.IsActive)
+                .Select(r => r.NameZh)
+                .ToList();
+            return Task.FromResult(types);
         }
     }
 

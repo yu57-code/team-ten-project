@@ -2,6 +2,7 @@
 @implements IDisposable
 @using ImagingAI.Web.Services.Api
 @inject IUploadService UploadService
+@inject ICaseService CaseService
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
@@ -49,14 +50,41 @@
                            @bind="_mrn" @bind:event="oninput" />
                 </div>
                 <div class="field">
-                    <label class="ia-label" for="report-type">報告類型</label>
-                    <select id="report-type" class="ia-field" @bind="_reportType">
-                        <option value="自動辨識">自動辨識</option>
-                        <option value="心導管檢查報告">心導管檢查報告</option>
-                        <option value="心臟超音波報告">心臟超音波報告</option>
-                        <option value="電腦斷層（CT）檢查報告">電腦斷層（CT）檢查報告</option>
-                        <option value="胸部 X 光檢查報告">胸部 X 光檢查報告</option>
-                    </select>
+                    <label class="ia-label" for="report-type-btn">報告類型</label>
+                    <div class="rt-dropdown">
+                        <button id="report-type-btn"
+                                type="button"
+                                class="ia-field rt-trigger"
+                                aria-haspopup="listbox"
+                                aria-expanded="@_reportTypeOpen"
+                                @onclick="ToggleReportTypeMenu">
+                            <span class="rt-value">@_reportType</span>
+                            <MudIcon Icon="@(_reportTypeOpen ? Icons.Material.Outlined.ExpandLess : Icons.Material.Outlined.ExpandMore)"
+                                     Class="rt-arrow" />
+                        </button>
+
+                        @if (_reportTypeOpen)
+                        {
+                            <div class="rt-backdrop" @onclick="() => _reportTypeOpen = false"></div>
+                            <ul class="rt-menu" role="listbox" aria-label="報告類型選項">
+                                @foreach (var option in AllReportTypeOptions)
+                                {
+                                    var isSelected = string.Equals(option, _reportType, StringComparison.Ordinal);
+                                    <li role="option" aria-selected="@isSelected">
+                                        <button type="button"
+                                                class="@(isSelected ? "rt-option is-selected" : "rt-option")"
+                                                @onclick="() => SelectReportType(option)">
+                                            <span>@option</span>
+                                            @if (isSelected)
+                                            {
+                                                <MudIcon Icon="@Icons.Material.Outlined.Check" Class="rt-check" />
+                                            }
+                                        </button>
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    </div>
                 </div>
             </div>
 
@@ -259,19 +287,25 @@
 
     private readonly List<UploadFile> _selectedFiles = [];
     private List<UploadJob> _jobs = [];
+    private List<string> _dynamicReportTypes = [];
     private UploadJob? _tracked;
     private UploadConflictInfo? _conflictInfo;
 
     private string _mrn = string.Empty;
     private string _reportType = "自動辨識";
+    private bool _reportTypeOpen;
     private bool _dragOver;
     private bool _submitting;
 
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
 
+    private IEnumerable<string> AllReportTypeOptions =>
+        new[] { "自動辨識" }.Concat(_dynamicReportTypes).Distinct(StringComparer.Ordinal);
+
     protected override async Task OnInitializedAsync()
     {
         UploadService.JobChanged += OnJobChanged;
+        await LoadReportTypesAsync();
         await LoadJobsAsync();
         _tracked = _jobs.FirstOrDefault(j => j.State == UploadJobState.Running) ?? _jobs.FirstOrDefault();
 
@@ -279,6 +313,20 @@
         {
             await UploadService.ResumeAsync(job.CaseId);
         }
+    }
+
+    private async Task LoadReportTypesAsync()
+    {
+        var types = await CaseService.GetReportTypesAsync();
+        _dynamicReportTypes = types.ToList();
+    }
+
+    private void ToggleReportTypeMenu() => _reportTypeOpen = !_reportTypeOpen;
+
+    private void SelectReportType(string option)
+    {
+        _reportType = option;
+        _reportTypeOpen = false;
     }
 
     private async Task LoadJobsAsync() => _jobs = (await UploadService.GetRecentJobsAsync(UserName)).ToList();
@@ -353,6 +401,7 @@
             var normalizedMrn = _mrn.Trim();
             var created = await UploadService.StartAsync(
                 new UploadRequest(_selectedFiles.ToList(), normalizedMrn, _reportType, UserName));
+            await LoadReportTypesAsync();
             await LoadJobsAsync();
             _jobs = created.Concat(_jobs).DistinctBy(job => job.CaseId).ToList();
             _tracked = created.FirstOrDefault(job => job.State == UploadJobState.Running)
@@ -361,7 +410,6 @@
             var duplicateJob = created.FirstOrDefault(job => job.State == UploadJobState.Duplicate);
             if (duplicateJob is not null)
             {
-                // 若後端在病歷號一致時以 HTTP 200 回傳 Duplicate 狀態，同步顯示情境 A 卡片
                 _conflictInfo = new UploadConflictInfo(
                     UploadConflictType.ExactDuplicate,
                     duplicateJob.FileName,
@@ -449,7 +497,14 @@
     {
         if (_jobs.Any(j => j.CaseId == job.CaseId))
         {
-            _ = InvokeAsync(StateHasChanged);
+            _ = InvokeAsync(async () =>
+            {
+                if (job.State == UploadJobState.PendingReview)
+                {
+                    await LoadReportTypesAsync();
+                }
+                StateHasChanged();
+            });
         }
     }
 

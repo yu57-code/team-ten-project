@@ -1,4 +1,3 @@
-
 using Microsoft.OpenApi.Models;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -36,6 +35,7 @@ builder.Services.AddControllers()
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddScoped<ReviewService>();
+builder.Services.AddScoped<DashboardService>();
 
 // Swagger 設定（保留原本設定）
 builder.Services.AddSwaggerGen(options =>

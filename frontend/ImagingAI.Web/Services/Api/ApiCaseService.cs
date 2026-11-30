@@ -15,11 +15,42 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
         Converters = { new JsonStringEnumConverter() }
     };
 
-    // 總覽頁統計與列表暫維持 Mock，不影響其他頁面運作
-    public Task<IReadOnlyList<CaseRecord>> GetCasesAsync() => mockFallback.GetCasesAsync();
+    public async Task<IReadOnlyList<CaseRecord>> GetCasesAsync()
+    {
+        try
+        {
+            var items = await http.GetFromJsonAsync<List<CaseRecord>>("api/dashboard/cases", JsonOptions);
+            if (items is not null)
+            {
+                return items;
+            }
+        }
+        catch
+        {
+            // 後端暫未連線或端點尚未就緒時退回本地備援
+        }
 
-    public Task<DashboardStats> GetDashboardStatsAsync(string currentUserName) =>
-        mockFallback.GetDashboardStatsAsync(currentUserName);
+        return await mockFallback.GetCasesAsync();
+    }
+
+    public async Task<DashboardStats> GetDashboardStatsAsync(string currentUserName)
+    {
+        try
+        {
+            var url = $"api/dashboard/stats?userName={Uri.EscapeDataString(currentUserName ?? string.Empty)}";
+            var stats = await http.GetFromJsonAsync<DashboardStats>(url, JsonOptions);
+            if (stats is not null)
+            {
+                return stats;
+            }
+        }
+        catch
+        {
+            // 後端暫未連線或端點尚未就緒時退回本地備援
+        }
+
+        return await mockFallback.GetDashboardStatsAsync(currentUserName ?? string.Empty);
+    }
 
     public async Task<IReadOnlyList<string>> GetPendingReviewIdsAsync()
     {
@@ -27,10 +58,53 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
         return ids ?? [];
     }
 
+    public async Task<IReadOnlyList<PendingReviewSummary>> GetPendingReviewSummariesAsync()
+    {
+        try
+        {
+            var items = await http.GetFromJsonAsync<List<PendingReviewSummary>>("api/reviews/pending-summaries", JsonOptions);
+            if (items is not null)
+            {
+                return items;
+            }
+        }
+        catch
+        {
+            // 若後端尚未更新端點，退回以 pending-ids 組成基本摘要
+        }
+
+        var ids = await GetPendingReviewIdsAsync();
+        return ids.Select(id => new PendingReviewSummary(id, "—", "待覆核病例", null, DateTime.Now, 0, false)).ToList();
+    }
+
     public async Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
     {
         var items = await http.GetFromJsonAsync<List<ArchivedCaseViewModel>>("api/reviews/completed", JsonOptions);
         return items ?? [];
+    }
+
+    public async Task<IReadOnlyList<string>> GetReportTypesAsync()
+    {
+        try
+        {
+            var types = await http.GetFromJsonAsync<List<string>>("api/reviews/report-types", JsonOptions);
+            if (types is { Count: > 0 })
+            {
+                return types;
+            }
+        }
+        catch
+        {
+            // 若後端暫時未連線則回傳基礎預設清單
+        }
+
+        return
+        [
+            "心導管檢查報告",
+            "心臟超音波報告",
+            "電腦斷層（CT）檢查報告",
+            "胸部 X 光檢查報告"
+        ];
     }
 
     public async Task<CaseReviewDetail?> GetReviewAsync(string? caseId)
@@ -96,7 +170,29 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
 
     private static async Task<OperationResult> ReadOperationResultAsync(HttpResponseMessage response)
     {
-        var result = await response.Content.ReadFromJsonAsync<OperationResult>(JsonOptions);
-        return result ?? new OperationResult(response.IsSuccessStatusCode, response.IsSuccessStatusCode ? "操作成功" : "操作失敗");
+        var raw = await response.Content.ReadAsStringAsync();
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            try
+            {
+                var result = JsonSerializer.Deserialize<OperationResult>(raw, JsonOptions);
+                if (result is not null && !string.IsNullOrWhiteSpace(result.Message))
+                {
+                    return result;
+                }
+            }
+            catch
+            {
+                // 後端回傳非 JSON（例如 500 純文字例外堆疊），改取第一行核心錯誤訊息顯示
+            }
+
+            var firstLine = raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? raw;
+            if (firstLine.Length > 240) firstLine = firstLine[..240] + "...";
+            return new OperationResult(response.IsSuccessStatusCode, $"HTTP {(int)response.StatusCode}：{firstLine}");
+        }
+
+        return new OperationResult(
+            response.IsSuccessStatusCode,
+            response.IsSuccessStatusCode ? "操作成功" : $"操作失敗（HTTP {(int)response.StatusCode}）");
     }
 }

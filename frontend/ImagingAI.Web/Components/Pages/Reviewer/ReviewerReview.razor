@@ -2,6 +2,7 @@
 @page "/reviewer/review/{CaseId}"
 @using System.Text.RegularExpressions
 @inject ICaseService CaseService
+@inject INavBadgeService Badges
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
 @inject NavigationManager Nav
@@ -38,7 +39,7 @@ else
             </p>
         </SubtitleContent>
         <Actions>
-            @if (_pendingIds.Count > 1)
+            @if (_pendingSummaries.Count > 0)
             {
                 <div class="queue-switcher" role="group" aria-label="切換待覆核病例">
                     <MudIconButton Icon="@Icons.Material.Outlined.ChevronLeft"
@@ -46,23 +47,19 @@ else
                                    Disabled="@(CurrentQueueIndex <= 0)"
                                    OnClick="GoPrevCase"
                                    title="上一筆待覆核病例" />
-                    <select class="queue-select ia-mono"
-                            aria-label="選擇待覆核病例"
-                            value="@_detail.CaseId"
-                            @onchange="OnSelectCaseChanged">
-                        @for (var i = 0; i < _pendingIds.Count; i++)
-                        {
-                            var id = _pendingIds[i];
-                            <option value="@id">@($"{i + 1}/{_pendingIds.Count}・{id}")</option>
-                        }
-                        @if (CurrentQueueIndex < 0)
-                        {
-                            <option value="@_detail.CaseId">@_detail.CaseId</option>
-                        }
-                    </select>
+                    <button type="button"
+                            class="queue-drawer-btn"
+                            @onclick="OpenQueueDrawer"
+                            title="開啟待覆核案件清單抽屜">
+                        <MudIcon Icon="@Icons.Material.Outlined.FormatListBulleted" Class="queue-btn-icon" />
+                        <span>待覆核清單</span>
+                        <span class="queue-count-pill ia-mono">
+                            @(CurrentQueueIndex >= 0 ? $"{CurrentQueueIndex + 1}/{_pendingSummaries.Count}" : $"{_pendingSummaries.Count}")
+                        </span>
+                    </button>
                     <MudIconButton Icon="@Icons.Material.Outlined.ChevronRight"
                                    Size="Size.Small"
-                                   Disabled="@(CurrentQueueIndex < 0 || CurrentQueueIndex >= _pendingIds.Count - 1)"
+                                   Disabled="@(CurrentQueueIndex < 0 || CurrentQueueIndex >= _pendingSummaries.Count - 1)"
                                    OnClick="GoNextCase"
                                    title="下一筆待覆核病例" />
                 </div>
@@ -77,6 +74,94 @@ else
             </MudButton>
         </Actions>
     </PageHeader>
+
+    @* ---------- 待覆核案件清單側邊抽屜（Slide-over Drawer） ---------- *@
+    @if (_queueDrawerOpen)
+    {
+        <div class="qd-backdrop" @onclick="CloseQueueDrawer"></div>
+        <aside class="qd-panel" role="dialog" aria-modal="true" aria-label="待覆核案件清單">
+            <div class="qd-head">
+                <div>
+                    <h2 class="qd-title">待覆核案件清單（@_pendingSummaries.Count）</h2>
+                    <p class="qd-sub">點選任一病例立即切換檢視與審核</p>
+                </div>
+                <MudIconButton Icon="@Icons.Material.Outlined.Close"
+                               Size="Size.Small"
+                               aria-label="關閉清單"
+                               OnClick="CloseQueueDrawer" />
+            </div>
+
+            <div class="qd-filters">
+                <div class="qd-search-wrap">
+                    <MudIcon Icon="@Icons.Material.Outlined.Search" Class="qd-search-icon" />
+                    <input type="text"
+                           class="ia-field qd-search-input"
+                           placeholder="搜尋病例編號、病歷號、報告類型或科別..."
+                           @bind="_queueSearch"
+                           @bind:event="oninput" />
+                    @if (!string.IsNullOrWhiteSpace(_queueSearch))
+                    {
+                        <button type="button" class="qd-clear-btn" @onclick="() => _queueSearch = string.Empty" aria-label="清除搜尋">
+                            <MudIcon Icon="@Icons.Material.Outlined.Close" Size="Size.Small" />
+                        </button>
+                    }
+                </div>
+                <div class="qd-chip-row">
+                    <button type="button"
+                            class="@(!_filterLowConfidenceOnly ? "qd-chip is-active" : "qd-chip")"
+                            @onclick="() => _filterLowConfidenceOnly = false">
+                        全部（@_pendingSummaries.Count）
+                    </button>
+                    <button type="button"
+                            class="@(_filterLowConfidenceOnly ? "qd-chip is-active" : "qd-chip")"
+                            @onclick="() => _filterLowConfidenceOnly = true">
+                        需重點核對（@_pendingSummaries.Count(x => x.HasLowConfidence)）
+                    </button>
+                </div>
+            </div>
+
+            <div class="qd-list">
+                @if (!FilteredSummaries.Any())
+                {
+                    <div class="qd-empty">找不到符合「@_queueSearch」的待覆核病例</div>
+                }
+                else
+                {
+                    @foreach (var item in FilteredSummaries)
+                    {
+                        var isCurrent = string.Equals(item.CaseId, _detail.CaseId, StringComparison.OrdinalIgnoreCase);
+                        <button type="button"
+                                class="@(isCurrent ? "qd-item is-current" : "qd-item")"
+                                @onclick="() => SelectCaseFromDrawer(item.CaseId)">
+                            <div class="qd-item-top">
+                                <span class="qd-case-id ia-mono">#@item.CaseId</span>
+                                <span class="qd-report-type">@item.ReportType</span>
+                                @if (isCurrent)
+                                {
+                                    <span class="qd-current-tag">檢視中</span>
+                                }
+                            </div>
+                            <div class="qd-item-meta">
+                                <span>病歷號 <span class="ia-mono">@item.MaskedMrn</span></span>
+                                @if (!string.IsNullOrWhiteSpace(item.Specialty))
+                                {
+                                    <span>・@item.Specialty</span>
+                                }
+                                <span>・@item.UploadedAt.ToString("MM/dd HH:mm")</span>
+                            </div>
+                            <div class="qd-item-tags">
+                                <span class="qd-mini-tag">重要結果 @item.ResultCount 項</span>
+                                @if (item.HasLowConfidence)
+                                {
+                                    <span class="qd-mini-tag is-warn">含低信心欄位</span>
+                                }
+                            </div>
+                        </button>
+                    }
+                }
+            </div>
+        </aside>
+    }
 
     @if (_showReturn)
     {
@@ -108,7 +193,7 @@ else
                     @foreach (var page in _detail.Pages)
                     {
                         <button type="button" role="tab" aria-selected="@(page.Number == _page ? "true" : "false")"
-                                class="@(page.Number == _page ? "tab is-on" : "tab")" @onclick="() => _page = page.Number">
+                                class="@(page.Number == _page ? "tab is-on" : "tab")" @onclick="() => SelectPage(page.Number)">
                             第 @(page.Number) 頁
                         </button>
                     }
@@ -121,12 +206,23 @@ else
             </div>
             <div class="sheet-wrap">
                 <div class="sheet">
-                    @* 上半部：去識別化原圖（固定不隨文字捲走） *@
-                    <div class="deid-image-pane">
-                        <img src="@GetDeidentifiedPageImageUrl()"
-                             alt="@($"第 {_page} 頁去識別化原始文件")"
-                             class="deid-image"
-                             onerror="this.parentElement.style.display='none'" />
+                    @* 上半部：去識別化原圖（按鈕固定於外框右上角，不隨圖片捲動位移） *@
+                    <div class="deid-image-box">
+                        <button type="button"
+                                class="zoom-toggle-btn"
+                                @onclick="() => _imageZoomed = !_imageZoomed"
+                                aria-label="@(_imageZoomed ? "還原大小" : "放大檢視")"
+                                title="@(_imageZoomed ? "還原大小" : "放大檢視")">
+                            <MudIcon Icon="@(_imageZoomed ? Icons.Material.Outlined.ZoomOut : Icons.Material.Outlined.ZoomIn)"
+                                     Class="zoom-icon" />
+                        </button>
+                        <div class="@(_imageZoomed ? "deid-image-pane is-zoomed" : "deid-image-pane")">
+                            <img src="@GetDeidentifiedPageImageUrl()"
+                                 alt="@($"第 {_page} 頁去識別化原始文件")"
+                                 class="deid-image"
+                                 @onclick="() => _imageZoomed = !_imageZoomed"
+                                 onerror="this.parentElement.parentElement.style.display='none'" />
+                        </div>
                     </div>
 
                     @* 下半部：掃描文字檔獨立捲動區 *@
@@ -388,7 +484,7 @@ else
     private static readonly Regex MaskPattern = new(@"\[(PERSON|ID|DATE|HOSPITAL)\]", RegexOptions.Compiled);
 
     private CaseReviewDetail? _detail;
-    private IReadOnlyList<string> _pendingIds = [];
+    private IReadOnlyList<PendingReviewSummary> _pendingSummaries = [];
     private bool _loading = true;
     private bool _busy;
     private int _page = 1;
@@ -398,16 +494,47 @@ else
     private bool _showReturn;
     private string _returnReason = string.Empty;
 
+    private bool _queueDrawerOpen;
+    private string _queueSearch = string.Empty;
+    private bool _filterLowConfidenceOnly;
+    private bool _imageZoomed;
+
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
 
-    private int CurrentQueueIndex => _detail is null
-        ? -1
-        : _pendingIds
-            .Select((id, idx) => (id, idx))
-            .FirstOrDefault(x => string.Equals(x.id, _detail.CaseId, StringComparison.OrdinalIgnoreCase))
-            .idx is var index && _pendingIds.Count > 0 && string.Equals(_pendingIds[index], _detail.CaseId, StringComparison.OrdinalIgnoreCase)
-            ? index
-            : -1;
+    private IEnumerable<PendingReviewSummary> FilteredSummaries => _pendingSummaries.Where(item =>
+    {
+        if (_filterLowConfidenceOnly && !item.HasLowConfidence)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(_queueSearch))
+        {
+            return true;
+        }
+
+        var q = _queueSearch.Trim();
+        return item.CaseId.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || item.MaskedMrn.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || item.ReportType.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || (!string.IsNullOrWhiteSpace(item.Specialty) && item.Specialty.Contains(q, StringComparison.OrdinalIgnoreCase));
+    });
+
+    private int CurrentQueueIndex
+    {
+        get
+        {
+            if (_detail is null || _pendingSummaries.Count == 0) return -1;
+            for (var i = 0; i < _pendingSummaries.Count; i++)
+            {
+                if (string.Equals(_pendingSummaries[i].CaseId, _detail.CaseId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+    }
 
     private bool ReadOnly => _detail?.Status != CaseStatus.PendingReview;
 
@@ -440,7 +567,7 @@ else
     private int UnmappedCount => _detail?.Observations.Count(o => !o.CodeMapped) ?? 0;
 
     private string SheetNote => HighlightedResult is null
-        ? "點選右側重要結果，會在原文標示來源位置。"
+        ? "點選右側重要結果，會在原文標示來源位置（點擊圖片可放大或還原大小）。"
         : $"點選右側重要結果，會在原文標示來源位置（目前：{HighlightedResult.Title}，第 {HighlightedResult.SourcePage} 頁）。";
 
     private string FhirStatusText => !HasFhirResult
@@ -461,14 +588,41 @@ else
     {
         Snackbar.Configuration.PositionClass = Defaults.Classes.Position.BottomRight;
         _loading = true;
-        _pendingIds = await CaseService.GetPendingReviewIdsAsync();
-        _detail = await CaseService.GetReviewAsync(CaseId);
+
+        var summariesTask = CaseService.GetPendingReviewSummariesAsync();
+        var detailTask = CaseService.GetReviewAsync(CaseId);
+        await Task.WhenAll(summariesTask, detailTask);
+
+        _pendingSummaries = await summariesTask;
+        _detail = await detailTask;
+
         _page = 1;
         _editingKey = null;
         _editingObsItem = null;
         _showReturn = false;
+        _queueDrawerOpen = false;
+        _imageZoomed = false;
         _highlightKey = _detail?.ImportantResults.FirstOrDefault()?.Key;
         _loading = false;
+    }
+
+    private void SelectPage(int pageNumber)
+    {
+        _page = pageNumber;
+        _imageZoomed = false;
+    }
+
+    private void OpenQueueDrawer() => _queueDrawerOpen = true;
+
+    private void CloseQueueDrawer() => _queueDrawerOpen = false;
+
+    private void SelectCaseFromDrawer(string targetId)
+    {
+        _queueDrawerOpen = false;
+        if (!string.Equals(targetId, _detail?.CaseId, StringComparison.OrdinalIgnoreCase))
+        {
+            Nav.NavigateTo($"/reviewer/review/{targetId}");
+        }
     }
 
     private void GoPrevCase()
@@ -476,25 +630,16 @@ else
         var idx = CurrentQueueIndex;
         if (idx > 0)
         {
-            Nav.NavigateTo($"/reviewer/review/{_pendingIds[idx - 1]}");
+            Nav.NavigateTo($"/reviewer/review/{_pendingSummaries[idx - 1].CaseId}");
         }
     }
 
     private void GoNextCase()
     {
         var idx = CurrentQueueIndex;
-        if (idx >= 0 && idx < _pendingIds.Count - 1)
+        if (idx >= 0 && idx < _pendingSummaries.Count - 1)
         {
-            Nav.NavigateTo($"/reviewer/review/{_pendingIds[idx + 1]}");
-        }
-    }
-
-    private void OnSelectCaseChanged(ChangeEventArgs e)
-    {
-        var targetId = e.Value?.ToString();
-        if (!string.IsNullOrWhiteSpace(targetId) && !string.Equals(targetId, _detail?.CaseId, StringComparison.OrdinalIgnoreCase))
-        {
-            Nav.NavigateTo($"/reviewer/review/{targetId}");
+            Nav.NavigateTo($"/reviewer/review/{_pendingSummaries[idx + 1].CaseId}");
         }
     }
 
@@ -537,6 +682,10 @@ else
 
     private void Highlight(ImportantResult item)
     {
+        if (_page != item.SourcePage)
+        {
+            _imageZoomed = false;
+        }
         _highlightKey = item.Key;
         _page = item.SourcePage;
     }
@@ -568,48 +717,77 @@ else
     private async Task SaveDraftAsync()
     {
         _busy = true;
-        var result = await CaseService.SaveReviewDraftAsync(_detail!, UserName);
-        _busy = false;
-
-        if (result.Succeeded)
+        try
         {
-            _detail!.Version++;
+            var result = await CaseService.SaveReviewDraftAsync(_detail!, UserName);
+            if (result.Succeeded)
+            {
+                _detail!.Version++;
+            }
+            Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Error);
         }
-        Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Error);
+        catch (Exception ex)
+        {
+            Snackbar.Add($"儲存草稿失敗：{ex.Message}", Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
+        }
     }
 
     private async Task SubmitAsync()
     {
         _busy = true;
-        var result = await CaseService.SubmitReviewAsync(_detail!, UserName);
-        _busy = false;
-
-        if (result.Succeeded)
+        try
         {
-            _detail = await CaseService.GetReviewAsync(_detail!.CaseId);
-            _pendingIds = await CaseService.GetPendingReviewIdsAsync();
+            var result = await CaseService.SubmitReviewAsync(_detail!, UserName);
+            if (result.Succeeded)
+            {
+                _detail = await CaseService.GetReviewAsync(_detail!.CaseId);
+                _pendingSummaries = await CaseService.GetPendingReviewSummariesAsync();
+                Badges.NotifyStateChanged();
 
-            Snackbar.Add(
-                $"{result.Message} 可前往左側「結構化資料」頁面查看最終結果。",
-                Severity.Success,
-                config => config.VisibleStateDuration = 6000);
+                Snackbar.Add(
+                    $"{result.Message} 可前往左側「結構化資料」頁面查看最終結果。",
+                    Severity.Success,
+                    config => config.VisibleStateDuration = 6000);
+            }
+            else
+            {
+                Snackbar.Add(result.Message, Severity.Warning);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            Snackbar.Add(result.Message, Severity.Warning);
+            Snackbar.Add($"送出審核失敗：{ex.Message}", Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
         }
     }
 
     private async Task ReturnAsync()
     {
         _busy = true;
-        var result = await CaseService.ReturnToExceptionQueueAsync(_detail!.CaseId, _returnReason, UserName);
-        _busy = false;
-
-        Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
-        if (result.Succeeded)
+        try
         {
-            Nav.NavigateTo($"/reviewer/exceptions?case={_detail.CaseId}");
+            var result = await CaseService.ReturnToExceptionQueueAsync(_detail!.CaseId, _returnReason, UserName);
+            Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
+            if (result.Succeeded)
+            {
+                Badges.NotifyStateChanged();
+                Nav.NavigateTo($"/reviewer/exceptions?case={_detail.CaseId}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Snackbar.Add($"退回異常佇列失敗：{ex.Message}", Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
         }
     }
 

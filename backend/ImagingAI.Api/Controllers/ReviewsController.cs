@@ -12,12 +12,28 @@ public sealed class ReviewsController(
     ReviewService reviewService,
     IWebHostEnvironment environment) : ControllerBase
 {
+    /// <summary>取得系統目前累積的所有報告類型清單（供上傳與覆核選單動態載入）。</summary>
+    [HttpGet("report-types")]
+    public async Task<ActionResult<IReadOnlyList<string>>> GetReportTypes(CancellationToken token)
+    {
+        var types = await reviewService.GetKnownReportTypesAsync(token);
+        return Ok(types);
+    }
+
     /// <summary>取得所有待覆核病例 ID 清單。</summary>
     [HttpGet("pending-ids")]
     public async Task<ActionResult<IReadOnlyList<string>>> GetPendingIds(CancellationToken token)
     {
         var ids = await reviewService.GetPendingReviewIdsAsync(token);
         return Ok(ids);
+    }
+
+    /// <summary>取得所有待覆核病例摘要清單（供側邊抽屜搜尋與切換）。</summary>
+    [HttpGet("pending-summaries")]
+    public async Task<ActionResult<IReadOnlyList<PendingReviewSummaryDto>>> GetPendingSummaries(CancellationToken token)
+    {
+        var items = await reviewService.GetPendingReviewSummariesAsync(token);
+        return Ok(items);
     }
 
     /// <summary>取得所有已完成覆核並轉換結構化資料的病例清單。</summary>
