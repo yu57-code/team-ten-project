@@ -206,6 +206,13 @@ public sealed class AuthController(AuthService auth, AuthSessionStore sessions,
                 IssuedUtc = session.CreatedAt,
                 ExpiresUtc = session.ExpiresAt
             });
+            if (HttpContext.RequestServices.GetService<LoginActivityWriter>() is { } activity &&
+                !await activity.RecordAsync(session, token))
+            {
+                sessions.RevokeSession(session.Id);
+                Response.Cookies.Delete(CookieName, AuxiliaryCookie());
+                return Failure(401, "invalid_session");
+            }
         }
         catch (Exception) when (!Response.HasStarted)
         {

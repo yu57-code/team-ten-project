@@ -30,7 +30,26 @@ var mvc = builder.Services.AddControllers()
             new JsonStringEnumConverter());
     });
 var developmentAuthEnabled = AuthRegistration.AddDevelopmentAuth(mvc, builder.Environment, builder.Configuration);
+if (developmentAuthEnabled && builder.Configuration.GetValue<bool>(LoginActivityWriter.EnableKey))
+    builder.Services.AddScoped<LoginActivityWriter>();
+var initializationEnabled = developmentAuthEnabled && builder.Configuration.GetValue<bool>(AccountInitializationEndpoints.EnableKey);
+if (initializationEnabled)
+{
+    builder.Services.AddSingleton<AccountInitializationAntiforgery>();
+    builder.Services.AddSingleton<AccountInitializationService.Flows>();
+    builder.Services.AddSingleton<AccountInitializationService.DeliveryQueue>();
+    builder.Services.AddHostedService(services => services.GetRequiredService<AccountInitializationService.DeliveryQueue>());
+    builder.Services.AddScoped<AccountInitializationService>();
+}
 using var adminReadTag = developmentAuthEnabled ? AdminUserEntityTag.FromConfiguration(builder.Configuration) : null;
+var adminWritesEnabled = adminReadTag is not null && builder.Configuration.GetValue<bool>(AdminUserWriteEndpoints.EnableKey);
+if (adminWritesEnabled)
+{
+    builder.Services.AddSingleton<AdminUserWriteEndpoints.CreateIntents>();
+    builder.Services.AddScoped<AdminUserStepUpStore>();
+    builder.Services.AddScoped<AdminUserCreateService>();
+    builder.Services.AddScoped<AdminUserWriteService>();
+}
 if (developmentAuthEnabled)
 {
     builder.Services.AddSystemAdminAuthorization();
@@ -83,6 +102,10 @@ app.UseAuthorization();
 app.MapControllers();
 if (adminReadTag is not null)
     app.MapAdminUserReads();
+if (adminWritesEnabled)
+    app.MapAdminUserWrites();
+if (initializationEnabled)
+    app.MapAccountInitialization();
 
 // ==========================================
 // 6. 啟動 API

@@ -17,6 +17,37 @@ internal sealed class ApiUserService(IJSRuntime js) : IAsyncDisposable
 
     internal Task<ReadResult<RoleList>> RolesAsync() => ReadAsync<RoleList>("listRoles");
 
+    internal sealed record CreateUser(string Username, string? DisplayName, string PrimaryRoleCode, string Email,
+        string? SecondaryRoleCode = null);
+    internal sealed record WriteResult(int Status, string? OperationId, string? Location, string? Code = null);
+    internal sealed record SecurityChange(string Operation, string? DisplayName = null, string? PrimaryRoleCode = null,
+        string? SecondaryRoleCode = null, string? Email = null, bool? IsActive = null);
+
+    internal Task<WriteResult> ChangeSecurityAsync(long id, SecurityChange change, string etag, bool verify) =>
+        WriteAsync("changeSecurity", id.ToString(CultureInfo.InvariantCulture), change, etag, verify);
+
+    internal Task<WriteResult> CancelSecurityAsync(long id) =>
+        WriteAsync("cancelSecurity", id.ToString(CultureInfo.InvariantCulture));
+
+    internal Task<WriteResult> BeginCreateAsync(CreateUser user) => WriteAsync("beginCreate", user);
+    internal Task<WriteResult> VerifyAndCreateAsync(CreateUser user) => WriteAsync("verifyAndCreate", user);
+    internal Task<WriteResult> CancelCreateAsync() => WriteAsync("cancelCreate");
+    internal Task<WriteResult> RenameAsync(long id, string? displayName, string etag) =>
+        WriteAsync("renameUser", id.ToString(CultureInfo.InvariantCulture), displayName, etag);
+
+    private async Task<WriteResult> WriteAsync(string operation, params object?[] args)
+    {
+        try
+        {
+            module ??= js.InvokeAsync<IJSObjectReference>("import", "./js/adminUsers.js").AsTask();
+            return await (await module).InvokeAsync<WriteResult>(operation, args);
+        }
+        catch (Exception error) when (error is JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            return new(0, null, null);
+        }
+    }
+
     private async Task<ReadResult<T>> ReadAsync<T>(string operation, params object?[] args) where T : class
     {
         try

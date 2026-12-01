@@ -327,7 +327,106 @@ try {
  }`);};
  const start=async(user="413570452")=>{otp=null;await p.fill(user,pass);await p.click();
  await wait(()=>p.ev("document.querySelectorAll('[data-otp-digit]').length===6 && !!document.querySelector('button[type=submit]:not(:disabled)')"),"OTP UI");};
- if(process.argv.includes("admin-users")){
+ if(process.argv.includes("admin-writes")){
+   step("Admin writes through YARP",p,"sign in as synthetic dual-role administrator","actual SYSTEM_ADMIN session");
+   await p.nav("/login");await p.ready();
+   await start("413570452");await enterOtp();await p.click();
+   await wait(()=>p.ev("document.body.innerText.includes('角色選擇剩餘')"),"admin role picker");
+   const clickText=text=>p.ev(`[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)}).click();true`);
+   await clickText("系統管理／維護人員");await p.expectRole("413570452","SYSTEM_ADMIN");
+   await p.nav("/admin/users");
+   await wait(()=>p.ev("document.body.innerText.includes('fixture-beta')"),"admin write fixtures");
+   await p.ev(`{
+      window.adminWriteStatuses=[];
+      const request=window.fetch.bind(window);
+      window.fetch=async (url,options)=>{
+         const response=await request(url,options);
+         if(typeof url==='string' && url.startsWith('/api/admin/'))
+            window.adminWriteStatuses.push({url,status:response.status});
+         return response;
+      };true;
+   }`);
+   await p.ev(`{
+     const row=[...document.querySelectorAll('tr')].find(r=>r.textContent.includes('fixture-beta'));
+     [...row.querySelectorAll('button')].find(b=>b.textContent.trim()==='編輯').click();true;
+   }`);
+   await wait(()=>p.ev("!!document.querySelector('#admin-create-email')"),"reviewer edit form");
+   const fill=(selector,value)=>p.ev(`{
+      const field=document.querySelector(${JSON.stringify(selector)});
+      field.value=${JSON.stringify(value)};
+      field.dispatchEvent(new Event('input',{bubbles:true}));true;
+   }`);
+   await fill("#user-display","Fixture edited name");
+   await fill("#admin-create-email","changed@example.invalid");
+   await wait(()=>p.ev("!!document.querySelector('#admin-create-password')"),"sensitive password prompt");
+   assert.ok(await p.ev(`document.querySelector('[autocomplete="section-adminstepup username"]').value==='413570452'`));
+   step("Admin writes through YARP",p,"submit the actual name and Email form","wrong password is identified, correct password reaches OTP");
+   await fill("#admin-create-password","different-fixture-password");await clickText("儲存");
+   await wait(()=>p.ev("document.body.innerText.includes('目前登入管理員的密碼驗證失敗')"),"specific password rejection");
+   otp=null;
+   await fill("#admin-create-password",pass);await clickText("儲存");
+   await wait(()=>otp!==null,"OTP delivered to the signed-in administrator fixture");
+   await wait(()=>p.ev("!!document.querySelector('#admin-create-otp')"),"proxied Step-up OTP prompt");
+   await fill("#admin-create-otp",otp);await clickText("儲存");
+   await wait(()=>p.ev("document.body.innerText.includes('未能確認操作結果')"),"edit reaches unavailable isolated write store");
+   assert.deepEqual(await p.ev(`window.adminWriteStatuses.filter(r=>r.url==='/api/admin/users/2/step-up' ||
+      r.url==='/api/admin/users/2/security').map(r=>[r.url,r.status])`),[
+      ["/api/admin/users/2/step-up",403],["/api/admin/users/2/step-up",204],
+      ["/api/admin/users/2/step-up",204],["/api/admin/users/2/security",503]
+   ]);
+   await clickText("取消");
+   await wait(()=>p.ev("!document.querySelector('#admin-create-email')"),"proxied cancellation");
+
+   const tag=await p.ev("fetch('/api/admin/users/2').then(r=>r.headers.get('ETag'))");
+   assert.ok(tag);
+   const send=(path,method,body,etag=null,csrf=true)=>p.ev(`(async()=>{
+      const headers={'Content-Type':'application/json'};
+      if(${csrf}) {
+         const bootstrap=await fetch('/api/admin/csrf',{cache:'no-store'});
+         if(!bootstrap.ok)return {status:bootstrap.status};
+         headers['X-ADMIN-CSRF-TOKEN']=(await bootstrap.json()).token;
+      }
+      if(${JSON.stringify(etag)})headers['If-Match']=${JSON.stringify(etag)};
+      const response=await fetch(${JSON.stringify(path)},{method:${JSON.stringify(method)},
+         credentials:'same-origin',headers,body:JSON.stringify(${JSON.stringify(body)})});
+      const problem=response.status===403?await response.json():null;
+      return {status:response.status,code:problem?.code??null};
+   })()`);
+   const stepPath="/api/admin/users/2/step-up", putPath="/api/admin/users/2/security";
+   assert.equal((await send("/api/admin/users/2","PUT",{displayName:"Fixture"},tag)).status,503);
+   assert.deepEqual(await send(stepPath,"POST",{cancel:true},null,false),{status:403,code:"invalid_admin_csrf"});
+   assert.equal((await send(putPath,"PUT",{operation:"USER_RESET_MFA"})).status,428);
+   assert.equal(await apiStatus(stepPath,"PUT"),404);
+   assert.equal(await apiStatus(putPath,"PATCH"),404);
+   const changes=[
+      {operation:"USER_EDIT",displayName:"Fixture",primaryRoleCode:"SYSTEM_ADMIN",secondaryRoleCode:"MEDICAL_REVIEWER"},
+      {operation:"USER_EDIT",displayName:"Fixture",primaryRoleCode:"MEDICAL_REVIEWER",email:"replacement@example.invalid"},
+      {operation:"USER_ACTIVE",isActive:true},{operation:"USER_ACTIVE",isActive:false},
+      {operation:"USER_RESET_MFA"}
+   ];
+   for(const [index,change] of changes.entries()) {
+      if(index===2)await writeFile(process.env.PHASE77_CONTROL+".rate-window","on",{flag:"wx"});
+      step("Admin writes through YARP",p,change.operation,"password, OTP and final PUT reach their correct phases");
+      otp=null;
+      assert.equal((await send(stepPath,"POST",{change,password:pass},tag)).status,204);
+      await wait(()=>otp!==null,"synthetic management OTP");
+      if(change.operation==="USER_RESET_MFA") {
+         const wrong=otp==="000000"?"000001":"000000";
+         assert.deepEqual(await send(stepPath,"POST",{change,code:wrong},tag),{status:403,code:"step_up_code_rejected"});
+      }
+      assert.equal((await send(stepPath,"POST",{change,code:otp},tag)).status,204);
+      assert.equal((await send(putPath,"PUT",change,tag)).status,503);
+      assert.equal((await send(stepPath,"POST",{cancel:true})).status,204);
+   }
+   const user={username:"fixture.new",displayName:"Fixture",primaryRoleCode:"MEDICAL_REVIEWER",email:"new@example.invalid"};
+   otp=null;
+   assert.equal((await send("/api/admin/users/create-step-up","POST",{user,password:pass})).status,204);
+   await wait(()=>otp!==null,"synthetic create OTP");
+   assert.equal((await send("/api/admin/users/create-step-up/verify","POST",{user,code:otp})).status,204);
+   assert.equal((await send("/api/admin/users","POST",user)).status,503);
+   console.log("PASS HTTPS 7018 -> YARP -> HTTPS 7090 management flow and real form Step-up; isolated datastore unavailable, no writes");
+   p.close();
+ }else if(process.argv.includes("admin-users")){
    const {unlink}=await import("node:fs/promises");
    const blocked=["/api/admin/users","/api/admin/users/1","/api/admin/roles"];
    step("Phase8410",p,"open login and probe anonymous management routes","all management GETs return 401");
@@ -368,6 +467,14 @@ try {
    await wait(async()=>await has("fixture-beta") && !(await has("fixture-gamma")),"first paginated page");
    await change(".users input[type=number]","2");
    await wait(()=>has("fixture-gamma"),"second paginated page");
+   const hideLastRow=process.env.PHASE77_CONTROL+".hide-last-row";
+   await writeFile(hideLastRow,"on",{flag:"wx"});
+   try {
+      await change(".users input[type=number]","2");
+      await wait(async()=>await has("fixture-beta") &&
+         await p.ev("document.querySelector('.users input[type=number]')?.value==='1'"),
+         "empty last page returns to the last available page");
+   } finally { await unlink(hideLastRow); }
    await change("#user-search","合成");
    await wait(()=>has("fixture-alpha"),"display name search");
    await change("#user-search","alpha");

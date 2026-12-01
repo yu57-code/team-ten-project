@@ -1,0 +1,53 @@
+@using Microsoft.JSInterop
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>帳號初始化｜影像病例結構化平台</PageTitle>
+
+<main class="ia-card form" @ref="_root">
+    <h1>帳號初始化</h1>
+    <p>驗證帳號綁定的 Email 後設定密碼。</p>
+    <form data-init-start method="post">
+        <label for="init-username">帳號</label>
+        <input id="init-username" name="username" class="ia-field" maxlength="32" required />
+        <label for="init-email">Email</label>
+        <input id="init-email" name="email" class="ia-field" type="email" maxlength="254" required />
+        <button type="submit" class="ia-btn" disabled>寄送驗證碼</button>
+    </form>
+    <form data-init-verify method="post" hidden>
+        <label for="init-code">Email 驗證碼</label>
+        <input id="init-code" name="code" class="ia-field" inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]{6}" maxlength="6" required />
+        <button type="submit" class="ia-btn">驗證</button>
+    </form>
+    <form data-init-complete method="post" hidden>
+        <label for="init-password">初始密碼</label>
+        <input id="init-password" name="password" class="ia-field" type="password" autocomplete="new-password"
+               minlength="15" maxlength="256" required />
+        <label for="init-confirmation">確認密碼</label>
+        <input id="init-confirmation" name="confirmation" class="ia-field" type="password" autocomplete="new-password"
+               minlength="15" maxlength="256" required />
+        <button type="submit" class="ia-btn">設定密碼</button>
+    </form>
+    <p data-init-status role="status" aria-live="polite"></p>
+    <a href="/login" data-enhance-nav="false">返回登入</a>
+</main>
+
+@code {
+    private ElementReference _root;
+    private IJSObjectReference? _module;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        _module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/accountInitialization.js");
+        await _module.InvokeVoidAsync("attach", _root);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_module is null) return;
+        try { await _module.DisposeAsync(); }
+        catch (JSDisconnectedException) { }
+    }
+}

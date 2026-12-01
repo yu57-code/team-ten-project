@@ -16,6 +16,8 @@ public static class DevAuthWebRegistration
     public sealed class EnabledMode;
 
     public const string IdentityPath = "/login?view=identity";
+    private const string SecurityStepRoute = "/api/admin/users/{userId:long:min(1)}/step-up";
+    private const string SecurityWriteRoute = "/api/admin/users/{userId:long:min(1)}/security";
 
     private static bool IsEnabled(IHostEnvironment environment, IConfiguration configuration) =>
         environment.IsDevelopment() &&
@@ -77,6 +79,11 @@ public static class DevAuthWebRegistration
             if (page.Kind != DevAuthPagePolicy.PageKind.Unknown &&
                 (HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method)))
             {
+                if (page.Kind == DevAuthPagePolicy.PageKind.Initialization && !InitializationEnabled(context))
+                {
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    return;
+                }
                 await AuthorizePage(context, next, page);
                 return;
             }
@@ -220,26 +227,60 @@ public static class DevAuthWebRegistration
         AuthRoute("/api/auth/logout", HttpMethods.Post),
         AuthRoute("/api/admin/users", HttpMethods.Get),
         AuthRoute("/api/admin/users/{userId}", HttpMethods.Get),
-        AuthRoute("/api/admin/roles", HttpMethods.Get)
+        AuthRoute("/api/admin/roles", HttpMethods.Get),
+        AdminWriteRoute("/api/admin/csrf", HttpMethods.Get),
+        AdminWriteRoute("/api/admin/users/create-step-up", HttpMethods.Post),
+        AdminWriteRoute("/api/admin/users/create-step-up/verify", HttpMethods.Post),
+        AdminWriteRoute("/api/admin/users", HttpMethods.Post),
+        AdminWriteRoute("/api/admin/users/{userId:long:min(1)}", HttpMethods.Put),
+        AdminWriteRoute(SecurityStepRoute, HttpMethods.Post),
+        AdminWriteRoute(SecurityWriteRoute, HttpMethods.Put),
+        AuthRoute("/api/account-initialization/csrf", HttpMethods.Get),
+        AuthRoute("/api/account-initialization/challenge", HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute("/api/account-initialization/verify", HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute("/api/account-initialization/complete", HttpMethods.Post, preserveOriginalHost: true)
     ];
 
-    private static RouteConfig AuthRoute(string path, string method) => new()
+    private static RouteConfig AdminWriteRoute(string path, string method) =>
+        AuthRoute(path, method, preserveOriginalHost: true);
+
+    private static RouteConfig AuthRoute(string path, string method, bool preserveOriginalHost = false) => new()
     {
-        RouteId = path,
+        RouteId = method + ":" + path,
         ClusterId = AuthProxyCluster,
         Match = new() { Path = path, Methods = [method] },
         Transforms =
         [
             new Dictionary<string, string> { ["X-Forwarded"] = "Off" },
-            new Dictionary<string, string> { ["RequestHeaderRemove"] = "Forwarded" }
+            new Dictionary<string, string> { ["RequestHeaderRemove"] = "Forwarded" },
+            .. (preserveOriginalHost
+                ? new[] { new Dictionary<string, string> { ["RequestHeaderOriginalHost"] = "true" } }
+                : [])
         ]
     };
 
-    private static bool IsAuthProxyRequest(HttpRequest request) =>
-        (!request.PathBase.HasValue && HttpMethods.IsGet(request.Method) &&
-         request.HttpContext.GetEndpoint() is RouteEndpoint endpoint &&
-         endpoint.RoutePattern.RawText == "/api/admin/users/{userId}") ||
-        AuthProxyRoutes.Any(route =>
-            string.Equals(request.Path.Value, route.Match.Path, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(request.Method, route.Match.Methods![0], StringComparison.Ordinal));
+    private static bool IsAuthProxyRequest(HttpRequest request)
+    {
+        if (request.PathBase.HasValue) return false;
+        var path = (request.HttpContext.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
+        return AuthProxyRoutes.Any(route =>
+            (string.Equals(request.Path.Value, route.Match.Path, StringComparison.OrdinalIgnoreCase) ||
+             (route.Match.Path is "/api/admin/users/{userId}" or "/api/admin/users/{userId:long:min(1)}" or
+                 SecurityStepRoute or SecurityWriteRoute &&
+              path == route.Match.Path)) &&
+            string.Equals(request.Method, route.Match.Methods![0], StringComparison.Ordinal) &&
+            (!route.Match.Path!.StartsWith("/api/account-initialization/", StringComparison.Ordinal) ||
+             InitializationEnabled(request.HttpContext)) &&
+            (!IsAdminWriteRoute(route) || request.HttpContext.RequestServices
+                .GetRequiredService<IConfiguration>().GetValue<bool>("AdminUsers:EnableWrites")) &&
+            (route.Match.Path is not (SecurityStepRoute or SecurityWriteRoute) || request.HttpContext.RequestServices
+                .GetRequiredService<IConfiguration>().GetValue<bool>("AdminUsers:EnableLifecycle")));
+    }
+
+    internal static bool InitializationEnabled(HttpContext context) =>
+        context.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>("AdminUsers:EnableInitialization");
+
+    private static bool IsAdminWriteRoute(RouteConfig route) =>
+        route.Match.Path!.StartsWith("/api/admin/", StringComparison.Ordinal) &&
+        (route.Match.Methods![0] != HttpMethods.Get || route.Match.Path == "/api/admin/csrf");
 }

@@ -1,4 +1,5 @@
 using ImagingAI.Api.Controllers;
+using ImagingAI.Api.Services;
 using ImagingAI.Api.Services.AdminUsers;
 using Microsoft.AspNetCore.Mvc.Controllers;
 
@@ -22,8 +23,9 @@ internal static class ApiSecurityBoundary
         app.Use((context, next) =>
         {
             if (developmentAuthEnabled && AuthRegistration.IsLocalHttps(context) &&
-                !context.Request.PathBase.HasValue && HttpMethods.IsGet(context.Request.Method) &&
-                AdminUserReadEndpoints.IsAdminReadEndpoint(context))
+                !context.Request.PathBase.HasValue &&
+                ((HttpMethods.IsGet(context.Request.Method) && AdminUserReadEndpoints.IsAdminReadEndpoint(context)) ||
+                 AdminUserWriteEndpoints.IsAllowed(context) || AccountInitializationEndpoints.IsAllowed(context)))
             {
                 return next(context);
             }

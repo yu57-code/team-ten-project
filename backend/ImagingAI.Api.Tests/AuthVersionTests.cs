@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using ImagingAI.Api.Models;
 using ImagingAI.Api.Services;
+using ImagingAI.Api.Services.AdminUsers;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -15,6 +16,7 @@ internal static class AuthVersionTests
         register("Phase85_resend_verify_and_proof_reject_stale_version", ChallengeAndProof);
         register("Phase85_pending_selection_rejects_version_change", PendingSelection);
         register("Phase85_account_revocation_preserves_new_and_other_sessions", Sessions);
+        register("Phase8_reverification_cleanup_revokes_old_session_and_proof_after_commit", ReverificationCleanup);
         register("Phase85_version_bounds_and_store_unavailable", Bounds);
     }
 
@@ -86,6 +88,26 @@ internal static class AuthVersionTests
         var session = await f.Session();
         f.Fail = true;
         Check(await f.Auth.RevalidateSessionAsync(session, default, f.Otp) == RoleConfirmationStatus.AccountStoreUnavailable);
+    }
+
+    private static async Task ReverificationCleanup()
+    {
+        using var f = new Fixture();
+        var old = await f.Session();
+        var proof = await f.Proof();
+        var other = await f.Session(Fixture.Other);
+        var cleanup = AdminUserWriteService.CleanupOlderCredentials(f.Store, f.Otp, Fixture.Id, 2);
+        await AdminUserWriteService.CommitThenCleanupAsync(() =>
+        {
+            Check(ReferenceEquals(f.Store.FindSession(old.Id), old));
+            f.Version = 2;
+            return Task.CompletedTask;
+        }, cleanup, NullLogger.Instance, Guid.NewGuid());
+        Check(f.Store.FindSession(old.Id) is null && f.Otp.ConsumeProof(proof) is null);
+        Check(ReferenceEquals(f.Store.FindSession(other.Id), other));
+        var current = await f.Session();
+        cleanup();
+        Check(ReferenceEquals(f.Store.FindSession(current.Id), current));
     }
 
     private static void Check(bool result)

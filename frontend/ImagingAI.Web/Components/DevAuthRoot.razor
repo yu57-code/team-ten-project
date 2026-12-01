@@ -6,6 +6,7 @@
 @inject DevAuthFlow Flow
 @inject DevAuthStateProvider State
 @inject NavigationManager Navigation
+@inject IConfiguration Configuration
 
 @{ var activePage = ActivePage; }
 @if (activePage != DevAuthPagePolicy.PageKind.Unknown)
@@ -40,6 +41,11 @@
                     <Login />
                 </LayoutView>
                 break;
+            case DevAuthPagePolicy.PageKind.Initialization:
+                <LayoutView Layout="typeof(EmptyLayout)">
+                    <AccountInitialization />
+                </LayoutView>
+                break;
         }
     </CascadingValue>
 }
@@ -64,6 +70,9 @@ else if (State.RequiresFullReload)
                 DevAuthPagePolicy.Resolve(InitialTarget![..separator], InitialTarget[separator..]);
             var current = DevAuthPagePolicy.FromNavigation(Navigation.Uri, Navigation.BaseUri);
             if (issued != current)
+                return DevAuthPagePolicy.PageKind.Unknown;
+            if (issued.Kind == DevAuthPagePolicy.PageKind.Initialization &&
+                !Configuration.GetValue<bool>("AdminUsers:EnableInitialization"))
                 return DevAuthPagePolicy.PageKind.Unknown;
 
             var state = State.GetAuthenticationStateAsync().GetAwaiter().GetResult();

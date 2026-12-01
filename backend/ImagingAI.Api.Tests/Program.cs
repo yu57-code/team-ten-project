@@ -12,6 +12,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using ImagingAI.Api.Controllers;
 
+if (args.Length > 0 && args[0] == "--admin-user-write-live")
+    return await AdminUserWriteLiveVerification.RunAsync(args[1..]);
+
 // Dependency-free, isolated tests. No connection string, live PostgreSQL or production files.
 var tests = new List<(string Name, Func<Task> Run)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
@@ -26,6 +29,8 @@ Test("Phase52_admin_policy_csrf_endpoint_boundary", Phase52AdminSecurityTests.Ru
 AdminUserContractTests.Register(Test);
 AdminUserReadProjectionTests.Register(Test);
 AdminUserReadEndpointTests.Register(Test);
+AdminUserWriteTests.Register(Test);
+AdminUserStepUpTests.Register(Test);
 void Check(bool value) { if (!value) throw new Exception("Assertion failed (sensitive details suppressed)"); }
 async Task Reject(int status, Func<Task> run)
 {

@@ -29,7 +29,14 @@ internal sealed record EmailOtpOptions
 internal enum EmailOtpStatus
 {
     Pending, Verified, Rejected, Expired, AttemptsExhausted, RateLimited,
-    Busy, Unavailable, DeliveryFailed
+    Busy, Unavailable, DeliveryFailed, PasswordRejected
+}
+
+// A null scope is reserved for the existing login flow.
+internal sealed record EmailOtpStepUpScope(string SessionId, long ActorId, long AuthVersion,
+    string Operation, long TargetId, string IntentDigest, DateTimeOffset ExpiresAt, bool IsInitialization = false)
+{
+    public override string ToString() => nameof(EmailOtpStepUpScope);
 }
 
 internal sealed record EmailOtpResult(EmailOtpStatus Status, string? ChallengeId = null)
@@ -40,8 +47,36 @@ internal sealed record EmailOtpResult(EmailOtpStatus Status, string? ChallengeId
 }
 
 internal sealed record EmailOtpAccount(long Id, string Username, bool Active, string? Email,
-    DateTime? VerifiedAt, string? PrimaryRole, long? SecondaryRoleId, string? SecondaryRole, long AuthVersion = 1)
+    DateTime? VerifiedAt, string? PrimaryRole, long? SecondaryRoleId, string? SecondaryRole, long AuthVersion = 1,
+    bool PasswordInitialized = false, bool DevelopmentAdmitted = false)
 {
+    internal bool IsInitializationEligible => Id > 0 && AuthVersion is > 0 and < long.MaxValue && !Active &&
+        !PasswordInitialized && !DevelopmentAdmitted && VerifiedAt is null && IsRole(PrimaryRole) &&
+        (SecondaryRoleId.HasValue ? IsRole(SecondaryRole) && PrimaryRole != SecondaryRole : SecondaryRole is null) &&
+        GmailSmtpOptions.Mailbox(Email) is not null &&
+        !string.Equals(Username, "dev_uploader", StringComparison.OrdinalIgnoreCase);
+
+    internal bool IsEmailReverificationEligible => Id > 0 && AuthVersion is > 0 and < long.MaxValue &&
+        VerifiedAt is null && IsRole(PrimaryRole) &&
+        (SecondaryRoleId.HasValue ? IsRole(SecondaryRole) && PrimaryRole != SecondaryRole : SecondaryRole is null) &&
+        GmailSmtpOptions.Mailbox(Email) is not null &&
+        !string.Equals(Username, "dev_uploader", StringComparison.OrdinalIgnoreCase);
+
+    internal bool IsEligibleForActivation(bool legacy) => (this with { Active = true }).IsEligible &&
+        CanResetMfa(legacy);
+
+    internal bool CanResetMfa(bool legacy) => (legacy || PasswordInitialized) &&
+        GmailSmtpOptions.Mailbox(Email) is not null;
+
+    internal bool IsEligibleFor(EmailOtpStepUpScope? scope) =>
+        scope?.IsInitialization == true
+            ? scope.TargetId == Id && (scope.Operation switch
+            {
+                "INITIAL_PASSWORD" => IsInitializationEligible,
+                "EMAIL_REVERIFY" => IsEmailReverificationEligible,
+                _ => false
+            })
+            : IsEligible;
     internal bool IsEligible => Id > 0 && AuthVersion > 0 && Active && !string.IsNullOrWhiteSpace(Username) &&
         !string.Equals(Username, "dev_uploader", StringComparison.OrdinalIgnoreCase) &&
         !string.IsNullOrWhiteSpace(Email) && VerifiedAt.HasValue && IsRole(PrimaryRole) &&

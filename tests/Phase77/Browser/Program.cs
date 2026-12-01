@@ -14,10 +14,14 @@ using ImagingAI.Api.Controllers;
 using ImagingAI.Api.Services;
 using ImagingAI.Api.Services.AdminUsers;
 using ImagingAI.Api.Contracts.AdminUsers;
+using ImagingAI.Api.Data;
+using Microsoft.EntityFrameworkCore;
 
 var root = Directory.GetCurrentDirectory();
 var mode = args.SingleOrDefault() ?? "smoke";
-if (mode is not ("quick" or "smoke" or "race" or "timed" or "outage" or "completion" or "api-child" or "admin-users")) return 2;
+if (mode is not ("quick" or "smoke" or "race" or "timed" or "outage" or "completion" or "api-child" or "admin-users" or "admin-writes")) return 2;
+var adminWrites = mode == "admin-writes";
+var adminHost = mode == "admin-users" || adminWrites;
 if (!File.Exists(Path.Combine(root, "frontend", "ImagingAI.Web", "ImagingAI.Web.csproj")) ||
     !File.Exists(Environment.GetEnvironmentVariable("PHASE77_CHROMIUM"))) return 2;
 if (mode != "api-child" && System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port is 7018 or 7090 or 17446 or 17447 or 17448 or 17449)) return 2;
@@ -58,27 +62,48 @@ WebApplication BuildApi()
     (id,_) => Task.FromResult<AuthService.AccountRoles?>(new(id,id.ToString(),IsActive(id),CurrentRole(id),id==413570452,id==413570452?"SYSTEM_ADMIN":null,Version(id))),
     sp.GetRequiredService<AuthSessionStore>()));
     builder.Services.AddScoped(sp => new EmailOtpService((id,_) => Task.FromResult<EmailOtpAccount?>(new(id,id.ToString(),IsActive(id),
-    "synthetic@example.invalid",VerifiedAt(id),CurrentRole(id),id==413570452?2:null,id==413570452?"SYSTEM_ADMIN":null,Version(id))),
+    adminWrites ? $"fixture-{id}@example.invalid" : "synthetic@example.invalid",
+    VerifiedAt(id),CurrentRole(id),id==413570452?2:null,id==413570452?"SYSTEM_ADMIN":null,Version(id))),
     sp.GetRequiredService<EmailOtpChallengeStore>(),sender,TimeProvider.System,sp.GetRequiredService<EmailOtpOptions>()));
-    if (mode == "admin-users")
+    if (adminHost)
     {
         builder.Services.AddSystemAdminAuthorization();
         builder.Services.AddAdminReadAuthorizationResponses();
         builder.Services.AddSingleton<AdminUserEntityTag>();
-        builder.Services.AddSingleton<IAdminUserReadStore, BrowserAdminStore>();
+        builder.Services.AddSingleton<IAdminUserReadStore>(_ => new BrowserAdminStore(
+            () => controlPath is not null && File.Exists(controlPath + ".hide-last-row")));
+    }
+    if (adminWrites)
+    {
+        builder.Configuration["AdminUsers:EnableLifecycle"] = "true";
+        builder.Configuration["AdminUsers:EnableAdministratorChanges"] = "true";
+        builder.Services.AddSingleton(new EmailOtpOptions { AccountCreates = 12, AccountSends = 12 });
+        builder.Services.AddSingleton(new DevelopmentAuthRateLimiter(new BrowserRateClock(
+            () => controlPath is not null && File.Exists(controlPath + ".rate-window"))));
+        builder.Services.AddSingleton<AdminSessionAntiforgery>();
+        builder.Services.AddSingleton<AdminUserWriteEndpoints.CreateIntents>();
+        builder.Services.AddScoped<AdminUserStepUpStore>();
+        builder.Services.AddScoped<AdminUserCreateService>();
+        builder.Services.AddScoped<AdminUserWriteService>();
+        // Exercise real routing, authorization, CSRF and proofs with a deliberately unavailable store.
+        builder.Services.AddDbContext<ImagingAiDbContext>(options =>
+            options.UseNpgsql("Host=127.0.0.1;Port=1;Database=disabled;Username=disabled;Timeout=1"));
+        sender.ExpectedRecipient = "fixture-413570452@example.invalid";
     }
     var api=builder.Build();
-    if (mode == "admin-users")
+    if (adminHost)
     {
         api.UseRouting();
         api.UseApiSecurityBoundary(true);
         api.UseAuthentication();
     }
     api.UseDevelopmentAuthBoundary(true);
-    if (mode == "admin-users")
+    if (adminHost)
     {
         api.UseAuthorization();
         api.MapAdminUserReads();
+        if (adminWrites)
+            api.MapAdminUserWrites();
     }
     api.MapControllers();
     return api;
@@ -91,9 +116,12 @@ var webInfo=new ProcessStartInfo("dotnet") { WorkingDirectory=Path.Combine(root,
 foreach(var arg in new[]{"run","--no-build","--no-launch-profile","--","--urls","https://localhost:7018"}) webInfo.ArgumentList.Add(arg);
 webInfo.Environment["ASPNETCORE_ENVIRONMENT"]="Development";
 webInfo.Environment["Auth__EnableDevelopmentLogin"]="true";
+webInfo.Environment["AdminUsers__EnableWrites"] = adminWrites ? "true" : "false";
+webInfo.Environment["AdminUsers__EnableLifecycle"] = adminWrites ? "true" : "false";
+webInfo.Environment["AdminUsers__EnableAdministratorChanges"] = adminWrites ? "true" : "false";
 webInfo.Environment["ReverseProxy__Clusters__backend__Destinations__destination1__Address"]="https://localhost:7090/";
 var testAppData = Directory.CreateTempSubdirectory("phase77-web-");
-if (mode is "completion" or "admin-users") controlPath = Path.Combine(testAppData.FullName, "control");
+if (mode == "completion" || adminHost) controlPath = Path.Combine(testAppData.FullName, "control");
 webInfo.Environment["APPDATA"] = testAppData.FullName;
 webInfo.Environment["DOTNET_ENVIRONMENT"] = "Development";
 foreach (var key in webInfo.Environment.Keys.Where(k => k.StartsWith("EmailOtp__", StringComparison.OrdinalIgnoreCase)).ToArray())
@@ -220,14 +248,23 @@ static AuthService.AccountCredentials Credentials(string name, bool isActive)
 sealed class Sender : IEmailOtpSender
 {
     public Action<string>? Deliver {get;set;}
+    public string? ExpectedRecipient { get; set; }
     public Task SendAsync(string email,string code,CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (ExpectedRecipient is not null && email != ExpectedRecipient)
+            throw new InvalidOperationException("Unexpected synthetic OTP recipient");
         (Deliver ?? throw new InvalidOperationException())(code);
         return Task.CompletedTask;
     }
 }
-sealed class BrowserAdminStore : IAdminUserReadStore
+
+sealed class BrowserRateClock(Func<bool> nextWindow) : TimeProvider
+{
+    public override long GetTimestamp() =>
+        base.GetTimestamp() + (nextWindow() ? 61 * TimestampFrequency : 0);
+}
+sealed class BrowserAdminStore(Func<bool> hideLastRow) : IAdminUserReadStore
 {
     private static readonly AdminRole Admin = new("SYSTEM_ADMIN", "Fixture Admin");
     private static readonly AdminRole Reviewer = new("MEDICAL_REVIEWER", "Fixture Reviewer");
@@ -243,6 +280,7 @@ sealed class BrowserAdminStore : IAdminUserReadStore
         if (query.Search == "alpha")
             await Task.Delay(1200, token);
         var rows = Users.Where(row =>
+            (!hideLastRow() || row.UserId != 3) &&
             (query.IsActive is null || row.IsActive == query.IsActive) &&
             (string.IsNullOrEmpty(query.RoleCode) || row.PrimaryRole.Code == query.RoleCode || row.SecondaryRole?.Code == query.RoleCode) &&
             (string.IsNullOrEmpty(query.Search) || row.Username.Contains(query.Search) || row.DisplayName?.Contains(query.Search) == true))

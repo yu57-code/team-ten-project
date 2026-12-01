@@ -11,7 +11,9 @@ using Microsoft.AspNetCore.Authorization.Policy;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.Options;
 using ImagingAI.Api.Controllers;
+using ImagingAI.Api.Data;
 using ImagingAI.Api.Services;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
@@ -39,10 +41,12 @@ internal static class AdminUserReadEndpointTests
         register("Phase845_isolated_admin_get_contract", () => RunHost(enableAdminReads: true));
         register("Phase845_default_api_boundary_denies_admin_gets", () => RunHost(enableAdminReads: false));
         register("Phase8410_configured_etag_restart_and_invalid_settings", ConfiguredKey);
+        register("Phase87_write_endpoints_csrf_intent_and_route_boundaries",
+            () => RunHost(enableAdminReads: true, enableAdminWrites: true));
     }
 
     private static async Task RunHost(bool enableAdminReads, IConfiguration? keyConfig = null,
-        Action<string>? captureRestartTag = null)
+        Action<string>? captureRestartTag = null, bool enableAdminWrites = false)
     {
         const string name = "413570438";
         const string password = "isolated test password";
@@ -106,6 +110,20 @@ internal static class AdminUserReadEndpointTests
             services.GetRequiredService<AuthSessionStore>()));
         builder.Services.AddSystemAdminAuthorization();
         builder.Services.AddSingleton<AdminSessionAntiforgery>();
+        if (enableAdminWrites)
+        {
+            builder.Configuration["AdminUsers:EnableLifecycle"] = "true";
+            builder.Services.AddDbContext<ImagingAiDbContext>(options =>
+                options.UseNpgsql("Host=127.0.0.1;Port=1;Database=disabled;Username=disabled;Timeout=1"));
+            builder.Services.AddSingleton<AdminUserWriteEndpoints.CreateIntents>();
+            builder.Services.AddScoped<AdminUserStepUpStore>();
+            builder.Services.AddScoped<AdminUserCreateService>();
+            builder.Services.AddScoped<AdminUserWriteService>();
+            builder.Services.AddSingleton<AccountInitializationAntiforgery>();
+            builder.Services.AddSingleton<AccountInitializationService.Flows>();
+            builder.Services.AddSingleton<AccountInitializationService.DeliveryQueue>();
+            builder.Services.AddScoped<AccountInitializationService>();
+        }
         builder.Services.AddScoped(services => new EmailOtpService(
             (accountId, _) =>
             {
@@ -141,6 +159,11 @@ internal static class AdminUserReadEndpointTests
         app.MapControllers();
         if (enableAdminReads)
             app.MapAdminUserReads();
+        if (enableAdminWrites)
+        {
+            app.MapAdminUserWrites();
+            app.MapAccountInitialization();
+        }
         await app.StartAsync();
 
         HttpClient NewClient(bool useCookies = true)
@@ -158,7 +181,7 @@ internal static class AdminUserReadEndpointTests
 
         async Task<HttpResponseMessage> Send(HttpClient client, HttpMethod method, string path,
             string? header = null, string? token = null, object? body = null, string? origin = null,
-            string? rawCookie = null, string? host = null)
+            string? rawCookie = null, string? host = null, string? ifMatch = null)
         {
             using var call = new HttpRequestMessage(method, path);
             if (header is not null)
@@ -177,6 +200,8 @@ internal static class AdminUserReadEndpointTests
             call.Headers.Add("X-Forwarded-Host", "localhost");
             if (host is not null)
                 call.Headers.Host = host;
+            if (ifMatch is not null)
+                call.Headers.TryAddWithoutValidation("If-Match", ifMatch);
             if (body is not null)
                 call.Content = JsonContent.Create(body);
             return await client.SendAsync(call);
@@ -253,6 +278,88 @@ internal static class AdminUserReadEndpointTests
 
         using var admin = NewClient();
         await Password(admin, name);
+        if (enableAdminWrites)
+        {
+            async Task Status(Func<Task<HttpResponseMessage>> send, int expected, [CallerLineNumber] int line = 0)
+            {
+                using var response = await send();
+                Check((int)response.StatusCode == expected,
+                    $"Expected {expected}, got {(int)response.StatusCode} at line {line}");
+                assertions++;
+            }
+            const string begin = Users + "/create-step-up";
+            const string verify = begin + "/verify";
+            using var anonymousWriter = NewClient();
+            await Status(() => Send(anonymousWriter, HttpMethod.Get, "/api/admin/csrf"), 401);
+            await Otp(admin);
+            using var csrfResponse = await Send(admin, HttpMethod.Get, "/api/admin/csrf");
+            Check((int)csrfResponse.StatusCode == 200 && csrfResponse.Headers.CacheControl?.NoStore == true);
+            using var csrfJson = await JsonDocument.ParseAsync(await csrfResponse.Content.ReadAsStreamAsync());
+            var csrfToken = csrfJson.RootElement.GetProperty("token").GetString()!;
+            var origin = admin.BaseAddress!.GetLeftPart(UriPartial.Authority);
+            Task<HttpResponseMessage> Write(HttpMethod method, string path, object body, string? source = null) =>
+                Send(admin, method, path, AdminSessionAntiforgery.HeaderName, csrfToken, body, source ?? origin);
+            var user = new CreateAdminUserRequest("Review.Test", null, "MEDICAL_REVIEWER", null, "review@example.invalid");
+            var changed = user with { Email = "changed@example.invalid" };
+            await Status(() => Send(admin, HttpMethod.Post, begin, body: new { user, password }, origin: origin), 403);
+            await Status(() => Write(HttpMethod.Post, begin, new { user, password }, "https://localhost:1"), 403);
+            await Status(() => Write(HttpMethod.Post, begin, new { user = user with { PrimaryRoleCode = role }, password }), 403);
+            await Status(() => Write(HttpMethod.Post, begin, new { user = user with { SecondaryRoleCode = role }, password }), 403);
+            await Status(() => Write(HttpMethod.Post, Users, user), 403);
+            await Status(() => Write(HttpMethod.Put, Users + "/27", new { displayName = "Test" }), 428);
+            await Status(() => Write(HttpMethod.Patch, Users + "/27", user), 404);
+            await Status(() => Write(HttpMethod.Post, begin, new { user, password }), 204);
+            await Status(() => Write(HttpMethod.Post, verify, new { user, code = sender.Code }), 204);
+            await Status(() => Write(HttpMethod.Post, begin, new { cancel = true }), 204);
+            await Status(() => Write(HttpMethod.Post, Users, user), 403);
+            await Status(() => Write(HttpMethod.Post, begin, new { user, password }), 204);
+            await Status(() => Write(HttpMethod.Post, verify, new { user, code = sender.Code }), 204);
+            await Status(() => Write(HttpMethod.Post, Users, changed), 403);
+            await Status(() => Write(HttpMethod.Post, Users, user), 403);
+            const string init = "/api/account-initialization";
+            using var guest = NewClient();
+            using var guestCsrf = await Send(guest, HttpMethod.Get, init + "/csrf");
+            Check((int)guestCsrf.StatusCode == 200 && guestCsrf.Headers.CacheControl?.NoStore == true);
+            using var guestJson = await JsonDocument.ParseAsync(await guestCsrf.Content.ReadAsStreamAsync());
+            var guestToken = guestJson.RootElement.GetProperty("token").GetString()!;
+            Task<HttpResponseMessage> InitPost(string path, object body, string source, string token) =>
+                Send(guest, HttpMethod.Post, init + path, "X-INITIALIZATION-CSRF-TOKEN", token, body, source);
+            await Status(() => InitPost("/challenge", new { username = "fixture", email = "invalid" }, origin, guestToken), 202);
+            await Status(() => InitPost("/challenge", new { username = "fixture", email = "fixture@example.invalid" }, origin, guestToken), 202);
+            await Status(() => InitPost("/challenge", new { }, "https://localhost:1", guestToken), 403);
+            await Status(() => InitPost("/challenge", new { }, origin, csrfToken), 403);
+            await Status(() => InitPost("/verify", new { code = "123456" }, origin, guestToken), 403);
+            await Status(() => InitPost("/complete", new { password = "synthetic acceptable password" }, origin, guestToken), 403);
+            await Status(() => Send(guest, HttpMethod.Get, Users), 401);
+            await Status(() => Send(guest, HttpMethod.Get, init + "/verify"), 404);
+            var securityPath = Users + "/27/security";
+            var stepPath = Users + "/27/step-up";
+            var change = new { operation = "USER_ACTIVE", isActive = false };
+            await Status(() => Send(anonymousWriter, HttpMethod.Put, securityPath, body: change, origin: origin), 401);
+            await Status(() => Write(HttpMethod.Post, stepPath, new { cancel = true }, "https://localhost:1"), 403);
+            await Status(() => Write(HttpMethod.Post, stepPath, new { cancel = true }), 204);
+            await Status(() => Write(HttpMethod.Post, stepPath, new { change, password }), 400);
+            await Status(() => Write(HttpMethod.Put, securityPath, change), 428);
+            await Status(() => Write(HttpMethod.Patch, securityPath, change), 404);
+            await Status(() => Write(HttpMethod.Post, Users + "/0/step-up", new { cancel = true }), 404);
+            Task<HttpResponseMessage> SecurityStep(string tag, object body) =>
+                Send(admin, HttpMethod.Post, stepPath, AdminSessionAntiforgery.HeaderName, csrfToken, body,
+                    origin, ifMatch: tag);
+            clock.Advance(TimeSpan.FromMinutes(16));
+            await Status(() => SecurityStep("\"test-tag\"", new { change, password }), 204);
+            await Status(() => SecurityStep("\"other-tag\"", new { change, code = sender.Code }), 403);
+            // A changed ETag invalidates the stored intent. Start a new challenge to verify the bound path.
+            await Status(() => SecurityStep("\"test-tag\"", new { change, password }), 204);
+            await Status(() => SecurityStep("\"test-tag\"", new { change, code = sender.Code }), 204);
+            await Status(() => Write(HttpMethod.Post, stepPath, new { cancel = true }), 204);
+            builder.Configuration["AdminUsers:EnableAdministratorChanges"] = "true";
+            var dualRole = user with { SecondaryRoleCode = role };
+            await Status(() => Write(HttpMethod.Post, begin, new { user = dualRole, password }), 204);
+            await Status(() => Write(HttpMethod.Post, verify, new { user = dualRole, code = sender.Code }), 204);
+            await Status(() => Write(HttpMethod.Post, begin, new { cancel = true }), 204);
+            Console.WriteLine($"Phase87 write boundary: {assertions} HTTP assertions");
+            return;
+        }
         if (captureRestartTag is not null)
         {
             await Otp(admin);

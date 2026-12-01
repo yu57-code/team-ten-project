@@ -67,10 +67,17 @@ internal static class AdminUserReadEndpoints
             if (detail is null)
                 return Problem(AdminUserError.NotFound);
 
-            var representation = JsonSerializer.SerializeToUtf8Bytes(detail.User, json.Value.SerializerOptions);
-            context.Response.Headers.ETag = entityTag.Create(detail.User.UserId, detail.AuthVersion, representation);
+            var (representation, tag) = CreateRepresentation(detail, entityTag, json.Value.SerializerOptions);
+            context.Response.Headers.ETag = tag;
             return Results.Bytes(representation, "application/json; charset=utf-8");
         });
+    }
+
+    internal static (byte[] Bytes, string Tag) CreateRepresentation(AdminUserDetailResult detail,
+        AdminUserEntityTag entityTag, JsonSerializerOptions options)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(detail.User, options);
+        return (bytes, entityTag.Create(detail.User.UserId, detail.AuthVersion, bytes));
     }
 
     private static Task<IResult> ListRolesAsync(HttpContext context, IAdminUserReadStore store) =>

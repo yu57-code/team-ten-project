@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Models;
+using ImagingAI.Api.Models.Database;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
@@ -32,6 +33,7 @@ public sealed class AuthService
     };
 
     private static readonly PasswordHasher<object> Hasher = new();
+    internal static string HashPassword(string password) => Hasher.HashPassword(HashSubject, password);
     private static readonly object HashSubject = new();
     private static readonly string DummyHash =
         Hasher.HashPassword(HashSubject, Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
@@ -42,6 +44,7 @@ public sealed class AuthService
     private readonly AuthSessionStore pendingRoles;
     private readonly IHostEnvironment environment;
     private readonly ILogger<AuthService> logger;
+    private readonly ImagingAiDbContext? admissionDatabase;
 
     public AuthService(ImagingAiDbContext database, IHostEnvironment environment, ILogger<AuthService> logger)
         : this(database, environment, logger, ProcessPendingRoles)
@@ -49,11 +52,13 @@ public sealed class AuthService
     }
 
     public AuthService(ImagingAiDbContext database, IHostEnvironment environment, ILogger<AuthService> logger,
-        AuthSessionStore pendingRoles)
+        AuthSessionStore pendingRoles, IConfiguration? configuration = null)
         : this((username, token) => CredentialsQuery(database, username).SingleOrDefaultAsync(token),
             environment, logger,
             (userId, token) => RolesQuery(database, userId).SingleOrDefaultAsync(token), pendingRoles)
     {
+        if (environment.IsDevelopment() && configuration?.GetValue<bool>("AdminUsers:EnableAccountAdmission") == true)
+            admissionDatabase = database;
     }
 
     internal AuthService(Func<string, CancellationToken, Task<AccountCredentials?>> readAccount,
@@ -78,11 +83,17 @@ public sealed class AuthService
         }
 
         AccountCredentials? account = null;
-        if (IsEligible(username))
+        var legacy = IsEligible(username);
+        if (!legacy && CanCheckAdmission(username))
+            username = username.ToLowerInvariant();
+        if (legacy || CanCheckAdmission(username))
         {
             try
             {
-                account = await readAccount(username, cancellationToken);
+                account = legacy
+                    ? await readAccount(username, cancellationToken)
+                    : await ProjectCredentials(AdmittedAccounts().Where(user => user.Username == username))
+                        .SingleOrDefaultAsync(cancellationToken);
             }
             catch (Exception error) when (IsAccountStoreFailure(error))
             {
@@ -140,7 +151,7 @@ public sealed class AuthService
         CancellationToken cancellationToken)
     {
         var binding = otp.ConsumeProof(proof);
-        if (binding is null || !IsEligible(binding.Username))
+        if (binding is null || (!IsEligible(binding.Username) && !CanCheckAdmission(binding.Username)))
             return new(RoleConfirmationStatus.InvalidSelection);
 
         var roles = binding.SecondaryRoleId.HasValue
@@ -220,13 +231,17 @@ public sealed class AuthService
     private async Task<(RoleConfirmationStatus Status, VerifiedAccount? Account)> ReadCurrentAccountAsync(
         long userId, string username, long expectedVersion, EmailOtpService? otp, CancellationToken cancellationToken)
     {
-        if (!IsEligible(username))
+        var legacy = IsEligible(username);
+        if (!legacy && !CanCheckAdmission(username))
             return (RoleConfirmationStatus.InvalidSelection, null);
 
         AccountRoles? current;
         try
         {
-            current = await readRoles(userId, cancellationToken);
+            current = legacy
+                ? await readRoles(userId, cancellationToken)
+                : await ProjectRoles(AdmittedAccounts().Where(account => account.UserId == userId))
+                    .SingleOrDefaultAsync(cancellationToken);
         }
         catch (Exception error) when (IsAccountStoreFailure(error))
         {
@@ -256,20 +271,33 @@ public sealed class AuthService
         return (RoleConfirmationStatus.RoleConfirmed, new VerifiedAccount(userId, username, roles) { AuthVersion = current.AuthVersion });
     }
 
-    private bool IsEligible(string username) => environment.IsDevelopment() && DevelopmentAccounts.Contains(username);
+    internal bool IsEligible(string username) => environment.IsDevelopment() && DevelopmentAccounts.Contains(username);
+
+    internal bool CanSignIn(EmailOtpAccount account) => account.IsEligible &&
+        (IsEligible(account.Username) || CanCheckAdmission(account.Username) &&
+            account.PasswordInitialized && account.DevelopmentAdmitted);
+
+    private bool CanCheckAdmission(string username) => admissionDatabase is not null &&
+        Contracts.AdminUsers.AdminUserContractValidation.IsUsernameValid(username) &&
+        !string.Equals(username, "dev_uploader", StringComparison.OrdinalIgnoreCase);
+
+    private IQueryable<UserAccount> AdmittedAccounts() => admissionDatabase!.UserAccounts.AsNoTracking()
+        .Where(account => account.IsActive && account.PasswordInitialized && account.DevelopmentAdmitted &&
+            account.Email != null && account.EmailVerifiedAt != null);
 
     internal static IQueryable<AccountRoles> RolesQuery(ImagingAiDbContext database, long userId) =>
-        database.UserAccounts.AsNoTracking()
-            .Where(account => account.UserId == userId)
-            .Select(account => new AccountRoles(account.UserId, account.Username, account.IsActive,
+        ProjectRoles(database.UserAccounts.AsNoTracking().Where(account => account.UserId == userId));
+
+    private static IQueryable<AccountRoles> ProjectRoles(IQueryable<UserAccount> accounts) =>
+        accounts.Select(account => new AccountRoles(account.UserId, account.Username, account.IsActive,
                 account.Role.RoleCode, account.SecondaryRoleId != null,
                 account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode, account.AuthVersion));
 
     internal static IQueryable<AccountCredentials> CredentialsQuery(ImagingAiDbContext database, string username) =>
-        database.UserAccounts
-            .AsNoTracking()
-            .Where(account => account.Username == username)
-            .Select(account => new AccountCredentials(
+        ProjectCredentials(database.UserAccounts.AsNoTracking().Where(account => account.Username == username));
+
+    private static IQueryable<AccountCredentials> ProjectCredentials(IQueryable<UserAccount> accounts) =>
+        accounts.Select(account => new AccountCredentials(
                 account.UserId, account.Username, account.PasswordHash, account.IsActive,
                 account.Role.RoleCode, account.SecondaryRoleId != null,
                 account.SecondaryRole == null ? null : account.SecondaryRole.RoleCode, account.AuthVersion));

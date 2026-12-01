@@ -11,7 +11,7 @@ public sealed record AdminUserListQuery(
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record CreateAdminUserRequest(
-    string? Username, string? DisplayName, string? PrimaryRoleCode, string? SecondaryRoleCode);
+    string? Username, string? DisplayName, string? PrimaryRoleCode, string? SecondaryRoleCode, string? Email = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpdateAdminUserProfileRequest([property: JsonRequired] string? DisplayName);

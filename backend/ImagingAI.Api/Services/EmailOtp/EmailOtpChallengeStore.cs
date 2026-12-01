@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Text.Json;
 using System.Security.Cryptography;
 
 namespace ImagingAI.Api.Services;
@@ -22,10 +23,11 @@ internal sealed class EmailOtpChallengeStore : IDisposable
     }
 
     private sealed class Challenge(string id, EmailOtpAccount account, IPAddress source,
-        DateTimeOffset created, DateTimeOffset expires, int attempts)
+        DateTimeOffset created, DateTimeOffset expires, int attempts, EmailOtpStepUpScope? scope)
     {
         internal string Id { get; } = id;
         internal EmailOtpAccount Account { get; } = account;
+        internal EmailOtpStepUpScope? Scope { get; } = scope;
         internal IPAddress Source { get; } = source;
         internal DateTimeOffset Created { get; } = created;
         internal DateTimeOffset Expires { get; } = expires;
@@ -66,7 +68,7 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
-    internal (EmailOtpStatus Status, Delivery? Delivery) Create(EmailOtpAccount account, IPAddress source)
+    internal (EmailOtpStatus Status, Delivery? Delivery) Create(EmailOtpAccount account, IPAddress source, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
@@ -78,30 +80,37 @@ internal sealed class EmailOtpChallengeStore : IDisposable
                 !Take(now, Limits(Limit.Create, account.Id, source).Concat(Limits(Limit.Send, account.Id, source))))
                 return (EmailOtpStatus.RateLimited, null);
 
+            if (scope is not null && (scope.ActorId != account.Id ||
+                scope.AuthVersion != account.AuthVersion || scope.ExpiresAt <= now))
+                return (EmailOtpStatus.Rejected, null);
+            var expires = now + options.Lifetime;
+            if (scope is not null)
+                expires = new[] { expires, scope.ExpiresAt, now.AddMinutes(5) }.Min();
+
             var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            var item = new Challenge(id, account, source, now, now + options.Lifetime, options.Attempts);
+            var item = new Challenge(id, account, source, now, expires, options.Attempts, scope);
             challenges.Add(id, item);
             return (EmailOtpStatus.Busy, Prepare(item, now));
         }
     }
 
-    internal EmailOtpAccount? FindAccount(string? id, IPAddress source)
+    internal EmailOtpAccount? FindAccount(string? id, IPAddress source, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
             if (!disposed && ValidId(id) && challenges.TryGetValue(id!, out var item) &&
-                item.Source.Equals(source))
+                item.Source.Equals(source) && item.Scope == scope)
                 return item.Account;
             return null;
         }
     }
 
-    internal (EmailOtpStatus Status, Delivery? Delivery) Resend(string id, IPAddress source, EmailOtpAccount? account)
+    internal (EmailOtpStatus Status, Delivery? Delivery) Resend(string id, IPAddress source, EmailOtpAccount? account, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
             var now = clock.GetUtcNow();
-            var status = Check(id, source, account, now, out var item);
+            var status = Check(id, source, account, scope, now, out var item);
             if (status != EmailOtpStatus.Pending) return (status, null);
             if (item!.Version >= options.TotalSends || now - item.LastSend < options.ResendInterval ||
                 !Take(now, Limits(Limit.Send, item.Account.Id, source)))
@@ -110,12 +119,12 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal EmailOtpResult Verify(string id, IPAddress source, EmailOtpAccount? account, string? code)
+    internal EmailOtpResult Verify(string id, IPAddress source, EmailOtpAccount? account, string? code, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
             var now = clock.GetUtcNow();
-            var status = Check(id, source, account, now, out var item);
+            var status = Check(id, source, account, scope, now, out var item);
             if (status != EmailOtpStatus.Pending) return new(status);
 
             // Reserve the shared account error bucket before checking the secret.
@@ -140,12 +149,12 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal EmailOtpResult Complete(Delivery delivery, bool sent)
+    internal EmailOtpResult Complete(Delivery delivery, bool sent, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
             if (disposed || !challenges.TryGetValue(delivery.Id, out var item) ||
-                item.Version != delivery.Version || item.State != State.Sending)
+                item.Scope != scope || item.Version != delivery.Version || item.State != State.Sending)
                 return new(EmailOtpStatus.Rejected);
             if (clock.GetUtcNow() >= item.Expires)
             {
@@ -167,11 +176,11 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal void Revoke(string id, IPAddress source)
+    internal void Revoke(string id, IPAddress source, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
-            if (ValidId(id) && challenges.TryGetValue(id, out var item) && item.Source.Equals(source))
+            if (ValidId(id) && challenges.TryGetValue(id, out var item) && item.Source.Equals(source) && item.Scope == scope)
                 End(item, State.Revoked);
         }
     }
@@ -186,12 +195,12 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal EmailOtpAccount? ConsumeProof(object? proof)
+    internal EmailOtpAccount? ConsumeProof(object? proof, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
             if (disposed || proof is not VerifiedProof issued || !ReferenceEquals(issued.Owner, this) ||
-                !challenges.TryGetValue(issued.Id, out var item) || item.State != State.Consumed ||
+                !challenges.TryGetValue(issued.Id, out var item) || item.Scope != scope || item.State != State.Consumed ||
                 item.Expires <= clock.GetUtcNow())
                 return null;
             Remove(issued.Id);
@@ -199,11 +208,11 @@ internal sealed class EmailOtpChallengeStore : IDisposable
         }
     }
 
-    internal int ResendRetryAfter(string id, IPAddress source)
+    internal int ResendRetryAfter(string id, IPAddress source, EmailOtpStepUpScope? scope = null)
     {
         lock (gate)
         {
-            if (challenges.TryGetValue(id, out var item) && item.Source.Equals(source))
+            if (challenges.TryGetValue(id, out var item) && item.Source.Equals(source) && item.Scope == scope)
             {
                 if (item.Version >= options.TotalSends)
                     return Math.Max(1, (int)Math.Ceiling((item.Expires - clock.GetUtcNow()).TotalSeconds));
@@ -215,14 +224,14 @@ internal sealed class EmailOtpChallengeStore : IDisposable
     }
 
     private EmailOtpStatus Check(string id, IPAddress source, EmailOtpAccount? account,
-        DateTimeOffset now, out Challenge? item)
+        EmailOtpStepUpScope? scope, DateTimeOffset now, out Challenge? item)
     {
         challenges.TryGetValue(id, out item);
         var expired = item is not null && now >= item.Expires;
         Prune(now);
-        if (disposed || item is null || !item.Source.Equals(source)) return EmailOtpStatus.Rejected;
+        if (disposed || item is null || !item.Source.Equals(source) || item.Scope != scope) return EmailOtpStatus.Rejected;
         if (expired) return EmailOtpStatus.Expired;
-        if (account is not { IsEligible: true } || account != item.Account)
+        if (account is null || !account.IsEligibleFor(scope) || account != item.Account)
         {
             End(item, State.Revoked);
             return EmailOtpStatus.Rejected;
@@ -256,12 +265,21 @@ internal sealed class EmailOtpChallengeStore : IDisposable
 
     private byte[] Digest(Challenge item, int version, string code)
     {
-        // 32-byte binary challenge ID + 8-byte account + 4-byte version + six ASCII bytes.
-        Span<byte> input = stackalloc byte[50];
+        // Authenticate the challenge, resend version, account version and purpose binding.
+        Span<byte> input = stackalloc byte[91];
+        input.Clear();
         Convert.FromHexString(item.Id).CopyTo(input);
         BinaryPrimitives.WriteInt64BigEndian(input[32..], item.Account.Id);
         BinaryPrimitives.WriteInt32BigEndian(input[40..], version);
         for (var i = 0; i < 6; i++) input[44 + i] = (byte)code[i];
+        BinaryPrimitives.WriteInt64BigEndian(input[50..], item.Account.AuthVersion);
+        if (item.Scope is { } scope)
+        {
+            input[58] = 1;
+            var encoded = JsonSerializer.SerializeToUtf8Bytes(scope);
+            try { SHA256.HashData(encoded, input[59..]); }
+            finally { CryptographicOperations.ZeroMemory(encoded); }
+        }
         try { return HMACSHA256.HashData(key, input); }
         finally { CryptographicOperations.ZeroMemory(input); }
     }

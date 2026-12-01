@@ -13,7 +13,7 @@
             Subtitle="管理 UserAccount 與 Role；所有帳號皆須啟用 MFA，權限變更會寫入稽核軌跡。">
     <Actions>
         <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                   StartIcon="@Icons.Material.Filled.Add" Disabled="IsReal" OnClick="OpenCreate">
+                   StartIcon="@Icons.Material.Filled.Add" Disabled="@(IsReal && (!CanWrite || _formOpen || _busy))" OnClick="OpenCreate">
             新增使用者
         </MudButton>
     </Actions>
@@ -23,32 +23,82 @@
 @if (_formOpen)
 {
     <section class="ia-card form">
-        <h2 class="ia-card-title">@(_editingUsername is null ? "新增使用者" : $"編輯 {_editingUsername}")</h2>
+        <h2 class="ia-card-title">@(_pendingAction switch
+        {
+            { Operation: "USER_RESET_MFA" } => $"重設 MFA：{_editingUsername}",
+            { IsActive: true } => $"啟用 {_editingUsername}",
+            { IsActive: false } => $"停用 {_editingUsername}",
+            _ => _editingUsername is null ? "新增使用者" : $"編輯 {_editingUsername}"
+        })</h2>
         <div class="form-grid">
+            @if (_pendingAction is null)
+            {
             <div>
                 <label class="ia-label" for="user-name">帳號</label>
-                <input id="user-name" class="ia-field ia-mono" placeholder="英數字，可包含 . _ -" disabled="@(_editingUsername is not null)"
+                <input id="user-name" class="ia-field ia-mono" autocomplete="@(IsReal ? "off" : null)" placeholder="英數字，可包含 . _ -" disabled="@(_editingUsername is not null || (IsReal && (_stepStarted || _busy || _uncertain)))"
                        @bind="_draft.Username" @bind:event="oninput" />
             </div>
             <div>
                 <label class="ia-label" for="user-display">姓名</label>
                 <input id="user-display" class="ia-field" placeholder="顯示在側欄與稽核軌跡的名稱"
+                       disabled="@(IsReal && (_stepStarted || _busy || _uncertain))"
                        @bind="_draft.DisplayName" @bind:event="oninput" />
             </div>
             <div>
                 <label class="ia-label" for="user-role">角色</label>
-                <select id="user-role" class="ia-field" @bind="_draft.Role">
+                <select id="user-role" class="ia-field" title="@RoleSelectionRestriction"
+                        disabled="@RoleSelectionDisabled" @bind="_draft.Role" @bind:after="KeepDistinctRoles">
                     <option value="@UserRole.MEDICAL_REVIEWER">醫療／資料審核人員</option>
                     <option value="@UserRole.SYSTEM_ADMIN">系統管理／維護人員</option>
                 </select>
             </div>
+            @if (IsReal)
+            {
+                <div><label class="ia-label" for="admin-create-secondary-role">次要角色</label>
+                    <select id="admin-create-secondary-role" class="ia-field" title="@RoleSelectionRestriction"
+                            disabled="@RoleSelectionDisabled" @bind="_createSecondaryRole">
+                        <option value="">無</option>
+                        @if (_draft.Role == UserRole.SYSTEM_ADMIN)
+                        {
+                            <option value="MEDICAL_REVIEWER">醫療／資料審核人員</option>
+                        }
+                        else
+                        {
+                            <option value="SYSTEM_ADMIN">系統管理／維護人員</option>
+                        }
+                    </select></div>
+            }
+            @if (IsReal && (_editId is null || CanEditAccountSecurity))
+            {
+                <div><label class="ia-label" for="admin-create-email">Email</label>
+                    <input id="admin-create-email" class="ia-field" type="email" maxlength="254" autocomplete="off"
+                           placeholder="@(_editId is not null ? "留白保留現有 Email" : null)"
+                           disabled="@(_stepStarted || _busy || _uncertain)" @bind="_createEmail" @bind:event="oninput" /></div>
+            }
+            }
+            @if (IsReal && (_editId is null || SensitiveChange is not null))
+            {
+                @if (_stepStarted)
+                {
+                    <div><label class="ia-label" for="admin-create-otp">Email 驗證碼</label>
+                        <input id="admin-create-otp" class="ia-field" inputmode="numeric"
+                               maxlength="6" autocomplete="section-adminstepup one-time-code" disabled="@(_busy || _uncertain)" /></div>
+                }
+                else
+                {
+                    <div><label class="ia-label" for="admin-create-password">管理員目前密碼</label>
+                        <input type="hidden" autocomplete="section-adminstepup username" value="@_actorUsername" />
+                        <input id="admin-create-password" class="ia-field" type="password"
+                               maxlength="256" autocomplete="section-adminstepup current-password" disabled="@(_busy || _uncertain)" /></div>
+                }
+            }
         </div>
         <div class="form-actions">
-            <span class="muted small">新帳號首次登入時需綁定 MFA 驗證器。</span>
+            <span class="muted small" role="status">@(FormRestriction ?? FormHint)</span>
             <div class="buttons">
-                <MudButton Variant="Variant.Outlined" Class="ia-btn" OnClick="() => _formOpen = false">取消</MudButton>
+                <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(IsReal && _busy)" OnClick="CancelAsync">取消</MudButton>
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                           Disabled="@(IsReal || _busy)" OnClick="SaveAsync">儲存</MudButton>
+                           Disabled="@(_busy || (IsReal && (!CanWrite || _uncertain || FormRestriction is not null)))" OnClick="SaveAsync">儲存</MudButton>
             </div>
         </div>
     </section>
@@ -119,18 +169,23 @@
                                         <div>@(_detail.DisplayName ?? "—")</div>
                                         <div>@_detail.PrimaryRole.DisplayName @(_detail.SecondaryRole?.DisplayName)</div>
                                         <div>@EmailState(_detail.Email) @_detail.Email.MaskedAddress</div>
-                                        <div>@(_detail.LastLoginAt?.ToString("MM/dd HH:mm") ?? "—")</div>
+                                        <div>@FormatLastLogin(_detail.LastLoginAt)</div>
                                     }
                                 </details>
                             </td>
                             <td>@(user.DisplayName ?? "—")</td>
                             <td>@user.PrimaryRole.DisplayName @if (user.SecondaryRole is { } secondary) { <div>@secondary.DisplayName</div> }</td>
                             <td>@EmailState(user.Email) @user.Email.MaskedAddress</td>
-                            <td class="muted">@(user.LastLoginAt?.ToString("MM/dd HH:mm") ?? "—")</td>
-                            <td><MudSwitch T="bool" Value="user.IsActive" Disabled="true" aria-label="啟用狀態" /></td>
+                            <td class="muted">@FormatLastLogin(user.LastLoginAt)</td>
+                            <td><span title="@SecurityRestriction(user, true)"><MudSwitch @key="(user.UserId, user.IsActive, _switchRevision)" T="bool" Value="user.IsActive"
+                                Disabled="@(SecurityRestriction(user, true) is not null)" aria-label="啟用狀態"
+                                ValueChanged="@((bool value) => OpenSecurityActionAsync(user.UserId, new("USER_ACTIVE", IsActive: value)))" /></span></td>
                             <td class="right"><div class="row-actions">
-                                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="true">編輯</MudButton>
-                                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="true">重設 MFA</MudButton>
+                                <span title="@EditRestriction(user)"><MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm"
+                                           Disabled="@(EditRestriction(user) is not null)" OnClick="() => OpenRealEditAsync(user.UserId)">編輯</MudButton></span>
+                                <span title="@SecurityRestriction(user, false)"><MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm"
+                                    Disabled="@(SecurityRestriction(user, false) is not null)"
+                                    OnClick="@(() => OpenSecurityActionAsync(user.UserId, new("USER_RESET_MFA")))">重設 MFA</MudButton></span>
                             </div></td>
                         </tr>
                     }
@@ -152,7 +207,7 @@
                                          Text="@(user.Role == UserRole.SYSTEM_ADMIN ? "系統管理／維護人員" : "醫療／資料審核人員")" />
                         </td>
                         <td><StatusBadge Tone="@(user.MfaBound ? BadgeTone.Ok : BadgeTone.Warn)" Text="@(user.MfaBound ? "已綁定" : "未綁定")" /></td>
-                        <td class="muted">@(user.LastLoginAt?.ToString("MM/dd HH:mm") ?? "—")</td>
+                        <td class="muted">@FormatLastLogin(user.LastLoginAt)</td>
                         <td>
                             <MudSwitch T="bool" Value="user.IsActive" Color="Color.Primary" Disabled="isSelf"
                                        ValueChanged="@((bool v) => SetActiveAsync(user, v))"
@@ -221,6 +276,7 @@
     private ApiUserService? _api;
     private AuthenticationStateProvider? _identity;
     private bool IsReal => _api is not null;
+    private bool CanWrite => IsReal && Services.GetRequiredService<IConfiguration>().GetValue<bool>("AdminUsers:EnableWrites");
     private IUserService UserService => Services.GetRequiredService<IUserService>();
     private IAuthService Auth => Services.GetRequiredService<IAuthService>();
     private ApiUserService.UserPage? _realPage;
@@ -234,16 +290,99 @@
     private long _readVersion;
     private long _detailVersion;
     private bool _disposed;
-    private long LastPage => Math.Max(1, (_realPage?.TotalCount ?? 0) / _pageSize +
-        ((_realPage?.TotalCount ?? 0) % _pageSize == 0 ? 0 : 1));
+    private long LastPage => CalculateLastPage(_realPage?.TotalCount ?? 0);
+    private long CalculateLastPage(long count) => count <= 0 ? 1 : 1 + (count - 1) / _pageSize;
     private IReadOnlyList<ManagedUser>? _users;
     private string _keyword = string.Empty;
     private UserRole? _roleFilter;
 
     private bool _formOpen;
+    private long _formVersion;
     private string? _editingUsername;
     private UserDraft _draft = new();
     private bool _busy;
+    private bool _stepStarted;
+    private string _createEmail = "";
+    private string _createSecondaryRole = "";
+    private bool CanChooseAdministrator => Services.GetRequiredService<IConfiguration>()
+        .GetValue<bool>("AdminUsers:EnableAdministratorChanges");
+    private bool _mayHaveCreateIntent;
+    private bool _uncertain;
+    private long? _editId;
+    private string? _editTag;
+    private ApiUserService.UserDetail? _editBaseline;
+    private ApiUserService.SecurityChange? _pendingAction;
+    private int _switchRevision;
+    private bool CanManageSecurity => CanWrite && Services.GetRequiredService<IConfiguration>()
+        .GetValue<bool>("AdminUsers:EnableLifecycle");
+    private bool CanEditAccountSecurity => CanManageSecurity && _editBaseline is { } account &&
+        (CanChooseAdministrator || !HasAdministrator(account));
+    private static bool HasAdministrator(ApiUserService.UserRow user) =>
+        user.PrimaryRole.Code == "SYSTEM_ADMIN" || user.SecondaryRole?.Code == "SYSTEM_ADMIN";
+    private long? _actorId;
+    private string? _actorUsername;
+    private string? EditRestriction(ApiUserService.UserRow user)
+    {
+        if (string.Equals(user.Username, "dev_uploader", StringComparison.OrdinalIgnoreCase))
+            return "受保護服務帳號不可異動。";
+        if (!CanWrite) return "使用者管理寫入尚未開放。";
+        return _formOpen || _busy ? "請先儲存或取消目前操作。" : null;
+    }
+
+    private string? SecurityRestriction(ApiUserService.UserRow user, bool toggle)
+    {
+        if (EditRestriction(user) is { } reason) return reason;
+        if (!CanManageSecurity) return "帳號狀態與 MFA 管理尚未開放。";
+        if (toggle && user.IsActive && user.UserId == _actorId) return "不可停用自己的管理員帳號。";
+        if (HasAdministrator(user) && !CanChooseAdministrator)
+            return "管理員資格異動尚未開放。";
+        if (!toggle && user.Email.State == "unbound") return "請先透過編輯表單補綁 Email。";
+        if (toggle && !user.IsActive && user.Email.VerifiedAt is null)
+            return "啟用前須先完成 Email 所有權驗證。";
+        return null;
+    }
+
+    private ApiUserService.SecurityChange? SensitiveChange => _pendingAction ??
+        (CanEditAccountSecurity && _editBaseline is { } original &&
+         (original.PrimaryRole.Code != _draft.Role.ToString() ||
+          original.SecondaryRole?.Code != SecondaryRoleValue || !string.IsNullOrWhiteSpace(_createEmail))
+        ? new("USER_EDIT", _draft.DisplayName, _draft.Role.ToString(), SecondaryRoleValue,
+            string.IsNullOrWhiteSpace(_createEmail) ? null : _createEmail)
+        : null);
+    private string? SecondaryRoleValue => _createSecondaryRole.Length == 0 ? null : _createSecondaryRole;
+    private bool RoleSelectionDisabled => IsReal &&
+        ((_editId is not null && !CanManageSecurity) || _stepStarted || _busy || _uncertain);
+    private string? RoleSelectionRestriction => !RoleSelectionDisabled ? null :
+        _editId is not null && !CanManageSecurity ? "角色異動尚未開放。" :
+        "請先完成或取消目前的驗證流程。";
+    private string? FormRestriction =>
+        IsReal && _pendingAction is null && _editBaseline is { } account &&
+        account.UserId == _actorId && HasAdministrator(account) &&
+        _draft.Role != UserRole.SYSTEM_ADMIN && SecondaryRoleValue != "SYSTEM_ADMIN"
+            ? "不可移除自己的管理員資格。"
+            : AdministratorRoleChangeBlocked
+                ? "管理員資格異動尚未開放，請選擇可儲存的角色組合。"
+                : null;
+    private string FormHint => (IsReal, _editId.HasValue, SensitiveChange is not null, CanEditAccountSecurity) switch
+    {
+        (false, _, _, _) => "新帳號首次登入時需綁定 MFA 驗證器。",
+        (_, false, _, _) => "新帳號預設停用。",
+        (_, _, true, _) => "敏感異動須重新驗證管理員身分。",
+        (_, _, _, true) => "可編輯姓名、角色或 Email。",
+        _ when !CanManageSecurity => "目前可編輯姓名。角色與 Email 異動尚未開放。",
+        _ => "目前可編輯姓名。管理員 Email 與角色異動尚未開放。"
+    };
+    private bool AdministratorRoleChangeBlocked => IsReal && _pendingAction is null && !CanChooseAdministrator &&
+        (_draft.Role == UserRole.SYSTEM_ADMIN || SecondaryRoleValue == "SYSTEM_ADMIN" ||
+            _editBaseline is { } original && HasAdministrator(original)) &&
+        (_editBaseline is null || _editBaseline.PrimaryRole.Code != _draft.Role.ToString() ||
+            _editBaseline.SecondaryRole?.Code != SecondaryRoleValue);
+
+    private void KeepDistinctRoles()
+    {
+        if (SecondaryRoleValue == _draft.Role.ToString())
+            _createSecondaryRole = "";
+    }
 
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.SYSTEM_ADMIN).DisplayName;
 
@@ -263,6 +402,15 @@
         _api = Services.GetRequiredService<ApiUserService>();
         _identity = Services.GetRequiredService<AuthenticationStateProvider>();
         _identity.AuthenticationStateChanged += OnAuthenticationChanged;
+        SetActor((await _identity.GetAuthenticationStateAsync()).User);
+    }
+
+    private void SetActor(System.Security.Claims.ClaimsPrincipal principal)
+    {
+        _actorId = principal.IsInRole(nameof(UserRole.SYSTEM_ADMIN)) &&
+            long.TryParse(principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var id)
+            ? id : null;
+        _actorUsername = _actorId.HasValue ? principal.Identity?.Name : null;
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -270,15 +418,20 @@
         if (!firstRender || _api is null)
             return;
         var version = _readVersion;
+        var actorId = _actorId;
         var roles = await _api.RolesAsync();
-        if (_disposed || version != _readVersion)
+        if (_disposed || actorId != _actorId)
             return;
-        if (roles.Value is null)
+        if (roles.Status is 401 or 403)
             FailRead(roles.Status);
         else
         {
-            _roles = roles.Value.Items;
-            await ReadPageAsync();
+            if (roles.Value is { } roleList)
+                _roles = roleList.Items;
+            else
+                Snackbar.Add("目前無法載入角色篩選選項。", Severity.Warning);
+            if (version == _readVersion)
+                await ReadPageAsync();
         }
         StateHasChanged();
     }
@@ -305,13 +458,25 @@
         var version = _readVersion;
         _readError = null;
         var active = bool.TryParse(_activeFilter, out var filter) ? (bool?)filter : null;
-        var reply = await _api.ListAsync(_keyword, _realRole, active, _page, _pageSize);
-        if (_disposed || version != _readVersion)
-            return;
-        if (reply.Value is null)
-            FailRead(reply.Status);
-        else
-            _realPage = reply.Value;
+        while (true)
+        {
+            var reply = await _api.ListAsync(_keyword, _realRole, active, _page, _pageSize);
+            if (_disposed || version != _readVersion)
+                return;
+            if (reply.Value is not { } page)
+            {
+                FailRead(reply.Status);
+                return;
+            }
+            var lastPage = CalculateLastPage(page.TotalCount);
+            if (_page <= lastPage)
+            {
+                _realPage = page;
+                return;
+            }
+            // An edit or state change can remove the last result on the current filtered page.
+            _page = (int)lastPage;
+        }
     }
 
     private async Task ShowDetailsAsync(long id)
@@ -325,7 +490,10 @@
             return;
         if (reply.Value is null)
         {
-            FailRead(reply.Status);
+            if (reply.Status is 401 or 403)
+                FailRead(reply.Status);
+            else
+                Snackbar.Add("目前無法載入此帳號的詳細資料。", Severity.Warning);
             return;
         }
         _detail = reply.Value;
@@ -356,13 +524,26 @@
 
     private void OnAuthenticationChanged(Task<AuthenticationState> state) => _ = InvokeAsync(async () =>
     {
-        if (_disposed || (await state).User.IsInRole(nameof(UserRole.SYSTEM_ADMIN)))
+        if (_disposed)
             return;
+        var principal = (await state).User;
+        SetActor(principal);
+        if (principal.IsInRole(nameof(UserRole.SYSTEM_ADMIN)))
+        {
+            StateHasChanged();
+            return;
+        }
         ClearRead();
+        CloseForm();
         _roles = [];
         _readError = "管理員登入已失效。";
         StateHasChanged();
     });
+
+    private static readonly TimeSpan TaipeiOffset = TimeSpan.FromHours(8);
+
+    private static string FormatLastLogin(DateTimeOffset? value) =>
+        value?.ToOffset(TaipeiOffset).ToString("MM/dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) ?? "—";
 
     private static string EmailState(ApiUserService.Email email) => email.State switch
     {
@@ -383,10 +564,97 @@
 
     private void OpenCreate()
     {
-        if (IsReal) return;
+        if (IsReal && (!CanWrite || _formOpen || _busy)) return;
         _editingUsername = null;
-        _draft = new UserDraft();
+        _editId = null;
+        _createEmail = "";
+        _createSecondaryRole = "";
+        _draft = IsReal ? new UserDraft { Role = UserRole.MEDICAL_REVIEWER } : new UserDraft();
         _formOpen = true;
+    }
+
+    private async Task OpenRealEditAsync(long id)
+    {
+        if (!CanWrite || _busy || _formOpen) return;
+        _busy = true;
+        try
+        {
+            var version = _formVersion;
+            var reply = await _api!.GetAsync(id);
+            if (_disposed || version != _formVersion) return;
+            if (reply.Value is not { IsProtectedServiceAccount: false } user || reply.ETag is null)
+            {
+                ReportWrite(reply.Value?.IsProtectedServiceAccount == true ? 403 : reply.Status);
+                return;
+            }
+            _detail = user;
+            _editBaseline = user;
+            _editId = id;
+            _editTag = reply.ETag;
+            _editingUsername = user.Username;
+            _draft = new UserDraft { Username = user.Username, DisplayName = user.DisplayName ?? "",
+                Role = Enum.Parse<UserRole>(user.PrimaryRole.Code) };
+            _createSecondaryRole = user.SecondaryRole?.Code ?? "";
+            _createEmail = "";
+            _formOpen = true;
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task OpenSecurityActionAsync(long id, ApiUserService.SecurityChange change)
+    {
+        _switchRevision++;
+        if (_realPage?.Items.FirstOrDefault(user => user.UserId == id) is not { } user ||
+            SecurityRestriction(user, change.Operation == "USER_ACTIVE") is not null) return;
+        await OpenRealEditAsync(id);
+        if (_editId == id)
+            _pendingAction = change;
+    }
+
+    private void CloseForm()
+    {
+        _formVersion++;
+        _formOpen = false;
+        _stepStarted = false;
+        _createEmail = "";
+        _mayHaveCreateIntent = false;
+        _uncertain = false;
+        _editId = null;
+        _editTag = null;
+        _editBaseline = null;
+        _pendingAction = null;
+        _createSecondaryRole = "";
+        _draft = new();
+    }
+
+    private async Task CancelAsync()
+    {
+        if (!IsReal)
+        {
+            _formOpen = false;
+            return;
+        }
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            var version = _formVersion;
+            if (_mayHaveCreateIntent)
+            {
+                var cancellation = _editId is long target
+                    ? await _api!.CancelSecurityAsync(target)
+                    : await _api!.CancelCreateAsync();
+                if (_disposed || version != _formVersion) return;
+                if (cancellation.Status != 204 && cancellation.Status != 401)
+                {
+                    Snackbar.Add("尚未確認取消驗證，請再按一次取消或登出。", Severity.Warning);
+                    return;
+                }
+            }
+            CloseForm();
+            await ReadPageAsync();
+        }
+        finally { _busy = false; }
     }
 
     private void OpenEdit(ManagedUser user)
@@ -399,7 +667,11 @@
 
     private async Task SaveAsync()
     {
-        if (IsReal) return;
+        if (IsReal)
+        {
+            await SaveRealAsync();
+            return;
+        }
         _busy = true;
         var result = _editingUsername is null
             ? await UserService.AddUserAsync(_draft, UserName)
@@ -412,6 +684,132 @@
             _formOpen = false;
             await LoadAsync();
         }
+    }
+
+    private async Task SaveRealAsync()
+    {
+        if (!CanWrite || !_formOpen || _busy || _uncertain || FormRestriction is not null) return;
+        _busy = true;
+        try
+        {
+            var version = _formVersion;
+            var id = _editId;
+            ApiUserService.WriteResult result;
+            if (id is long target)
+            {
+                if (SensitiveChange is { } change)
+                {
+                    _mayHaveCreateIntent = true;
+                    result = await _api!.ChangeSecurityAsync(target, change, _editTag!, _stepStarted);
+                    if (_disposed || version != _formVersion) return;
+                    if (!_stepStarted && result.Status == 204)
+                    {
+                        _stepStarted = true;
+                        Snackbar.Add("請輸入 Email 驗證碼後再按儲存。", Severity.Info);
+                        return;
+                    }
+                }
+                else
+                    result = await _api!.RenameAsync(target, _draft.DisplayName, _editTag!);
+            }
+            else
+            {
+                var user = new ApiUserService.CreateUser(_draft.Username, _draft.DisplayName, _draft.Role.ToString(),
+                    _createEmail, string.IsNullOrEmpty(_createSecondaryRole) ? null : _createSecondaryRole);
+                _mayHaveCreateIntent = true;
+                if (!_stepStarted)
+                {
+                    result = await _api!.BeginCreateAsync(user);
+                    if (_disposed || version != _formVersion) return;
+                    if (result.Status == 204)
+                    {
+                        _stepStarted = true;
+                        Snackbar.Add("請輸入 Email 驗證碼後再按儲存。", Severity.Info);
+                    }
+                    else if (result.Status == 0)
+                    {
+                        _uncertain = true;
+                        ReportWrite(result.Status, code: result.Code);
+                    }
+                    else ReportWrite(result.Status, code: result.Code);
+                    return;
+                }
+                result = await _api!.VerifyAndCreateAsync(user);
+            }
+            if (_disposed || version != _formVersion) return;
+
+            if (result.Status == 201 || (id.HasValue && result.Status == 204))
+            {
+                if (result.Status == 201 && result.Location is { } location &&
+                    location.StartsWith("/api/admin/users/", StringComparison.Ordinal) &&
+                    long.TryParse(location.AsSpan("/api/admin/users/".Length), out var created))
+                    id = created;
+                CloseForm();
+                Snackbar.Add("儲存成功。", Severity.Success);
+                await ReadPageAsync();
+                if (id is long savedId && _realPage?.Items.Any(user => user.UserId == savedId) == true)
+                    await ShowDetailsAsync(savedId);
+                return;
+            }
+
+            if (result.Status == 412 && id is long stale)
+            {
+                var latest = await _api!.GetAsync(stale);
+                if (_disposed || version != _formVersion) return;
+                _detail = latest.Value;
+                _uncertain = true;
+            }
+            if (result.Status is 0 or 503 || result.OperationId is not null)
+                _uncertain = true;
+            if (result.Status == 409)
+            {
+                _stepStarted = false;
+                _mayHaveCreateIntent = false;
+            }
+            if (result.Code == "step_up_restart_required")
+                _stepStarted = false;
+            ReportWrite(result.Status, result.OperationId, result.Code);
+            if (_pendingAction is { Operation: "USER_ACTIVE" })
+                await ReadPageAsync();
+        }
+        finally { _busy = false; }
+    }
+
+    private void ReportWrite(int status, string? operation = null, string? code = null)
+    {
+        if (status == 401)
+        {
+            CloseForm();
+            Navigation.NavigateTo("/login", forceLoad: true);
+            return;
+        }
+        var message = code switch
+        {
+            "protected_account" => "受保護服務帳號不可異動。",
+            "invalid_admin_csrf" => "管理請求來源或安全權杖未通過驗證。請重新整理管理頁後再試。",
+            "step_up_password_required" => "請輸入目前登入管理員的密碼。",
+            "step_up_password_rejected" => "目前登入管理員的密碼驗證失敗，請確認後重試。",
+            "step_up_code_required" => "請輸入六位數 Email 驗證碼。",
+            "step_up_code_rejected" => "驗證碼錯誤或已過期。逾期時請取消後重新開始。",
+            "step_up_restart_required" => "此操作的安全驗證已失效，請重新輸入管理員密碼。",
+            "self_account_change" => "不可停用自己或移除自己的管理員資格。",
+            "administrator_gate" => "管理員資格異動尚未開放。",
+            "last_eligible_administrator" => "此操作會使最後一位合格管理員無法登入，已拒絕異動。",
+            "activation_not_ready" => "啟用前須完成密碼初始化及 Email 所有權驗證，且角色必須有效。",
+            "mfa_reset_not_ready" => "重設前須先補綁 Email。新帳號應先完成密碼初始化。",
+            _ => status switch
+        {
+            400 => "請確認帳號、姓名或驗證碼格式。",
+            403 => "權限或驗證不符。驗證逾期時請取消後重新開始。",
+            404 => "查無帳號或功能尚未開放。",
+            409 => "帳號或 Email 已被使用。",
+            412 => "帳號已有更新，請取消後重新開啟編輯，以最新資料重新驗證。",
+            428 => "缺少帳號版本資訊，請取消後重新開啟編輯。",
+            429 => "驗證嘗試過多，請稍後再試。",
+            _ => "未能確認操作結果，請先核對資料再操作。"
+        }};
+        if (Guid.TryParse(operation, out var id)) message += $" 操作編號：{id}";
+        Snackbar.Add(message, Severity.Warning);
     }
 
     private async Task SetActiveAsync(ManagedUser user, bool isActive)

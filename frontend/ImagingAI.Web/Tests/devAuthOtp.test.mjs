@@ -4,6 +4,40 @@ import test from "node:test";
 
 const source = await readFile(new URL("../wwwroot/js/devAuth.js", import.meta.url), "utf8");
 const api = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+const adminSource = await readFile(new URL("../wwwroot/js/adminUsers.js", import.meta.url), "utf8");
+const adminApi = await import("data:text/javascript;base64," + Buffer.from(adminSource).toString("base64"));
+
+test("admin security write needs OTP success and preserves If-Match on both requests", async () => {
+    const code = { value: "012345" };
+    const originalDocument = globalThis.document;
+    const originalFetch = globalThis.fetch;
+    const requests = [];
+    let verificationStatus = 403;
+    globalThis.document = { getElementById: () => code };
+    globalThis.fetch = async (path, options) => {
+        if (path.endsWith("/csrf")) return Response.json({ token: "fixture" });
+        requests.push({ path, options });
+        return new Response(null, { status: path.endsWith("/step-up") ? verificationStatus : 204 });
+    };
+    try {
+        const change = { operation: "USER_RESET_MFA" };
+        assert.equal((await adminApi.changeSecurity("7", change, '"fixture"', true)).status, 403);
+        assert.equal(code.value, "");
+        assert.equal(requests.length, 1);
+        code.value = "012345";
+        verificationStatus = 204;
+        assert.equal((await adminApi.changeSecurity("7", change, '"fixture"', true)).status, 204);
+        assert.equal(requests[1].options.headers["If-Match"], '"fixture"');
+        assert.deepEqual(JSON.parse(requests[1].options.body), { change, code: "012345" });
+        assert.equal(requests[2].path, "/api/admin/users/7/security");
+        assert.equal(requests[2].options.method, "PUT");
+        assert.equal(requests[2].options.headers["If-Match"], '"fixture"');
+        assert.deepEqual(JSON.parse(requests[2].options.body), change);
+    } finally {
+        globalThis.document = originalDocument;
+        globalThis.fetch = originalFetch;
+    }
+});
 
 class Form {
     constructor(code) {

@@ -7,7 +7,7 @@ namespace ImagingAI.Web.Services.Auth;
 
 public static class DevAuthPagePolicy
 {
-    public enum PageKind { Unknown, Login, Identity, Reviewer, Admin, Closed }
+    public enum PageKind { Unknown, Login, Identity, Reviewer, Admin, Closed, Initialization }
     public enum Decision { Allow, NotFound, LoginRequired, Forbidden, Unavailable }
 
     public readonly record struct Target(string Path, PageKind Kind, string? Role, bool IsOpen);
@@ -22,6 +22,7 @@ public static class DevAuthPagePolicy
     {
         var routes = new Dictionary<string, Target>(StringComparer.OrdinalIgnoreCase);
         Add(PageKind.Login, null, true, "/", "/login");
+        Add(PageKind.Initialization, null, true, "/initialize-account");
         Add(PageKind.Reviewer, Reviewer, true, "/reviewer");
         Add(PageKind.Reviewer, Reviewer, false, "/reviewer/upload", "/reviewer/review",
             "/reviewer/exceptions", "/reviewer/structured-data", "/reviewer/history", "/reviewer/audit");
@@ -104,7 +105,7 @@ public static class DevAuthPagePolicy
         if (!target.IsOpen)
             return Decision.NotFound;
 
-        if (target.Kind is PageKind.Login or PageKind.Identity)
+        if (target.Kind is PageKind.Login or PageKind.Identity or PageKind.Initialization)
             return Decision.Allow;
 
         if (target.Kind is not (PageKind.Reviewer or PageKind.Admin) || target.Role is null)
