@@ -36,6 +36,7 @@ builder.Services.AddControllers()
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddScoped<ReviewService>();
 builder.Services.AddScoped<DashboardService>();
+builder.Services.AddScoped<AuditService>();
 
 // Swagger 設定（保留原本設定）
 builder.Services.AddSwaggerGen(options =>
