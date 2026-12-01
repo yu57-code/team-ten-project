@@ -80,12 +80,19 @@ builder.Services.AddHttpClient<
             ?? "http://localhost:5089/");
     });
 
+// 個人處理紀錄與稽核軌跡 API（取代原本 MockAuditService 作為 IAuditService 實作）
+builder.Services.AddHttpClient<
+    IAuditService, ApiAuditService>(
+    client =>
+    {
+        client.BaseAddress = new Uri(
+            builder.Configuration["ApiSettings:BaseUrl"]
+            ?? "http://localhost:5089/");
+    });
+
 // ==========================================
 // 4. 其他 Mock 服務
 // ==========================================
-
-builder.Services.AddSingleton<
-    IAuditService, MockAuditService>();
 
 builder.Services.AddSingleton<
     ISystemMonitorService, MockSystemMonitorService>();
