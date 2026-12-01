@@ -28,6 +28,8 @@ public sealed class UploadJob
 
     public int Progress { get; set; }
 
+    public CaseRecord? CaseProgress { get; set; }
+
     public string? DuplicateOf { get; set; }
 
     /// <summary>若判定為重複病例，記錄原案件先前分析出的病例／報告類型。</summary>

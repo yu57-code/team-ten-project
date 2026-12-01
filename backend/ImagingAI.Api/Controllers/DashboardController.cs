@@ -23,4 +23,12 @@ public sealed class DashboardController(DashboardService dashboardService) : Con
         var cases = await dashboardService.GetCasesAsync(token);
         return Ok(cases);
     }
+
+    [HttpGet("cases/{caseId:long}")]
+    public async Task<ActionResult<CaseOverviewItemDto>> GetCase(long caseId, CancellationToken token)
+    {
+        var cases = await dashboardService.GetCasesAsync(token, caseId);
+        var item = cases.SingleOrDefault();
+        return item is null ? NotFound() : Ok(item);
+    }
 }

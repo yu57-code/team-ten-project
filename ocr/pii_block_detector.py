@@ -20,6 +20,8 @@ from statistics import median
 
 from deid_diagnostics import diagnostics, failure, location
 from deid_rules import (
+    CLINICAL_TABLE,
+    CLINICAL_WEAK_ENTITIES,
     CRITICAL_LABEL_ENTITIES,
     INLINE_PII_FIELD_RE,
     KEEP_ENTITIES,
@@ -29,7 +31,9 @@ from deid_rules import (
     PATIENT_SECTION_RE,
     POLICY_PENDING_ENTITIES,
     SECTION_TITLE_RE,
+    clinical_field,
     find_medical_terms,
+    is_clinical_value,
     is_mrn_placeholder,
     is_mrn_value,
     is_name_initial,
@@ -225,6 +229,90 @@ class Layout:
         }
 
         self.headers = self._find_section_headers()
+        self.clinical_spans = self._find_clinical_spans()
+
+    def _find_clinical_spans(self):
+        spans = {}
+        columns = []
+        in_table = False
+        previous_row_bottom = None
+        for line in self.lines:
+            row = sorted(line["blocks"], key=lambda block: block["bbox"][0])
+            labels = [(block, clinical_field(block["text"])) for block in row]
+            for index, (block, label) in enumerate(labels):
+                if label is None or (self.labels[block["block_id"]] or (None, None))[1] is not None:
+                    continue
+                field, end = label
+                tail = block["text"][end:]
+                if is_clinical_value(field, tail):
+                    spans[block["block_id"]] = (end, len(block["text"]))
+                elif not tail and index + 1 < len(row) and not in_table:
+                    value = row[index + 1]
+                    gap = value["bbox"][0] - block["bbox"][2]
+                    if (0 <= gap <= 3 * max(block["height"], value["height"])
+                            and vertical_overlap(block, value) >= 0.5
+                            and (self.labels[value["block_id"]] or (None, None))[1] is None
+                            and is_clinical_value(field, value["text"])):
+                        spans[value["block_id"]] = (0, len(value["text"]))
+
+            if len(row) == 1 and CLINICAL_TABLE.fullmatch(row[0]["text"]):
+                in_table, columns = True, []
+                previous_row_bottom = row[0]["bbox"][3]
+                continue
+            if not in_table:
+                continue
+            if (any((self.labels[block["block_id"]] or (None, None))[1] is not None for block in row)
+                    or min(block["bbox"][1] for block in row) - previous_row_bottom > 4 * self.median_height):
+                in_table, columns = False, []
+                continue
+            previous_row_bottom = max(block["bbox"][3] for block in row)
+            headings = [
+                (block, label[0]) for block, label in labels
+                if label is not None and not block["text"][label[1]:].strip()
+            ]
+            if len(headings) >= 2 and (len(headings) == len(row) or
+                                       (len(headings) == len(row) - 1 and row[0] is not headings[0][0])):
+                columns = headings
+                continue
+            if not columns:
+                in_table = False
+                continue
+
+            centers = [(b["bbox"][0] + b["bbox"][2]) / 2 for b, _ in columns]
+            matches = {}
+            for block in row:
+                x1, _, x2, _ = block["bbox"]
+                center = (x1 + x2) / 2
+                for i, (header, field) in enumerate(columns):
+                    left = (centers[i - 1] + centers[i]) / 2 if i else centers[0] - (centers[1] - centers[0]) / 2
+                    right = (centers[i] + centers[i + 1]) / 2 if i + 1 < len(columns) else (
+                        centers[-1] + (centers[-1] - centers[-2]) / 2)
+                    if (left <= center < right and left <= x1 and x2 <= right
+                            and vertical_overlap(header, block) == 0
+                            and block["bbox"][1] >= header["bbox"][3]
+                            and is_clinical_value(field, block["text"])):
+                        matches.setdefault(i, []).append(block)
+            cells = [values[0] for values in matches.values() if len(values) == 1]
+            if len(cells) >= 2 and len(cells) >= len(row) - 1:
+                for block in cells:
+                    spans[block["block_id"]] = (0, len(block["text"]))
+            else:
+                in_table, columns = False, []
+        return spans
+
+    def is_clinical_span(self, block_id, start, end):
+        span = self.clinical_spans.get(block_id)
+        return span is not None and span[0] <= start < end <= span[1]
+
+    def clinical_scan_text(self, block, detections=()):
+        text = block["text"]
+        block_id = block["block_id"]
+        span = self.clinical_spans.get(block_id)
+        if span is None or any(item["block_id"] == block_id and
+                               item["start"] < span[1] and span[0] < item["end"] for item in detections):
+            return text
+        start, end = span
+        return text[:start] + "\u03a9" * (end - start) + text[end:]
 
     def is_label(self, block):
 
@@ -938,6 +1026,13 @@ class Detector:
                     and item["entity_type"] == "PATIENT_NAME"
                     and item["label_block_id"] in located_name_labels)
         ]
+        detections = [
+            item for item in detections
+            if item["entity_type"] not in CLINICAL_WEAK_ENTITIES
+            or item["label_block_id"] is not None
+            or not all(layout.is_clinical_span(span["block_id"], span["start"], span["end"])
+                       for span in item["source_spans"])
+        ]
         return layout, detections, review_items, halt_reasons
 
     def _detection(
@@ -1126,6 +1221,9 @@ def find_document_known_values(detector, layout, blocks, detections, known_value
         for block in blocks:
 
             for match in pattern.finditer(block["text"]):
+                if (item["entity_type"] in CLINICAL_WEAK_ENTITIES
+                        and layout.is_clinical_span(block["block_id"], match.start(), match.end())):
+                    continue
 
                 ranges = covered.setdefault(block["block_id"], [])
 
@@ -1249,6 +1347,13 @@ def build_mask_plan(blocks, service, source_ocr_json=None, document_known_values
     number_spans_by_block = {}
     for block in blocks:
         block_id = block["block_id"]
+        clinical = layout.clinical_spans.get(block_id)
+        if clinical and not any(item["start"] < clinical[1] and clinical[0] < item["end"]
+                                for item in detections_by_block.get(block_id, [])):
+            start, end = clinical
+            region = value_bbox(block, start, end, margin=0)
+            protected_number_regions.append(region)
+            number_spans_by_block.setdefault(block_id, []).append((start, end, region))
         for start, end, is_number in field_segments(block["text"]):
             if not is_number:
                 continue

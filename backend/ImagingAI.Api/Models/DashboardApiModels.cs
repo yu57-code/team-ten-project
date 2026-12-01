@@ -19,4 +19,6 @@ public sealed record CaseOverviewItemDto(
     string StatusLabel,
     int StageIndex,
     string StageState,
-    Dictionary<int, string> StageNotes);
+    Dictionary<int, string> StageNotes,
+    string? ExceptionId = null,
+    string? ExceptionReason = null);

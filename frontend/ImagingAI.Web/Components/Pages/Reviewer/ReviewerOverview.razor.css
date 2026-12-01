@@ -43,6 +43,29 @@
     padding: 16px 20px;
 }
 
+.cases-table-scroll {
+    max-height: max(12rem, calc(100vh - 300px));
+    max-height: max(12rem, calc(100dvh - 300px));
+    overflow-y: auto;
+}
+
+.cases-table-scroll:focus-visible {
+    outline: 2px solid #1E3A8A;
+    outline-offset: -2px;
+}
+
+.cases-table-scroll .ia-table {
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.cases-table-scroll thead {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--ia-surface-2, #F5F7FA);
+}
+
 .stage {
     font-size: 13px;
     color: #3A4556;

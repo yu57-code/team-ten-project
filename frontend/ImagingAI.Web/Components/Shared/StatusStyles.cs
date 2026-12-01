@@ -117,8 +117,8 @@ public static class StatusStyles
         {
             CaseStatus.Duplicate => "SHA-256 重複，回傳既有結果",
             CaseStatus.Closed => "已結案，不寫入 FHIR",
-            _ when c.StageIndex >= total => $"{total}／{total} 已寫入 FHIR",
-            _ => $"{c.StageIndex + 1}／{total} {Pipeline.Stages[c.StageIndex].Title}",
+            _ when c.StageIndex >= total => "覆核完成，已產生 FHIR Bundle",
+            _ => $"{c.StageIndex + 1}／{total} {Pipeline.Stages[c.StageIndex].DisplayTitle}",
         };
     }
 }

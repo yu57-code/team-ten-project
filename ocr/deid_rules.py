@@ -1,4 +1,61 @@
 import re
+import unicodedata
+
+
+CLINICAL_FIELDS = {
+    "height": "Height|身高", "weight": "Weight|體重|体重", "bsa": "BSA|Body Surface Area|體表面積|体表面积",
+    "spo2": "SpO2|Oxygen Saturation|血氧飽和度|血氧饱和度|血氧",
+    "hr": "HR|Heart Rate|Pulse|心率|心跳|脈搏|脉搏", "bp": "BP|Blood Pressure|血壓|血压",
+    "rr": "RR|Respiratory Rate|呼吸頻率|呼吸频率|呼吸速率", "temp": "Temp(?:erature)?|體溫|体温",
+    "time": "Time|時間|时间", "sys": "Sys(?:tolic)?|收縮壓|收缩压", "dias": "Dias(?:tolic)?|舒張壓|舒张压",
+    "mean": "Mean|MAP|平均壓|平均压", "insp_co2": "Insp(?:ired)?\\s+CO2|吸氣二氧化碳|吸气二氧化碳",
+    "exp_co2": "Exp(?:ired)?\\s+CO2|呼氣二氧化碳|呼气二氧化碳",
+    "a_wave": "A\\s+Wave|A\\s*[波浪]", "v_wave": "V\\s+Wave|V\\s*[波浪]",
+    "max_dpdt": "Max\\s+dp\\s*/\\s*dt|最大壓力變化率|最大压力变化率",
+}
+CLINICAL_LABEL = re.compile(
+    r"^\s*(?:" + "|".join(f"(?P<{key}>{aliases})" for key, aliases in CLINICAL_FIELDS.items())
+    + r")(?!\w)\s*[:：]?\s*", re.I,
+)
+CLINICAL_TABLE = re.compile(r"\s*(?:Vital Signs|Pressure Summary|生命徵象|生命体征|壓力摘要|压力摘要)\s*[:：]?\s*", re.I)
+CLINICAL_WEAK_ENTITIES = {"PHONE_NUMBER", "MRN", "PERSON"}
+CLINICAL_UNITS = {
+    "height": r"cm|m|in|ft|公分|厘米|公尺",
+    "weight": r"kg|g|lb[s]?|公斤|千克",
+    "bsa": r"m\s*(?:\^?2)|平方公尺|平方米",
+    "spo2": r"%", "hr": r"bpm|beats?/min|次/分", "rr": r"rpm|breaths?/min|次/分",
+    "temp": r"°?\s*[CF]|℃|℉|度",
+    "sys": r"mmHg|kPa|毫米汞柱", "dias": r"mmHg|kPa|毫米汞柱",
+    "mean": r"mmHg|kPa|毫米汞柱", "insp_co2": r"mmHg|kPa|%", "exp_co2": r"mmHg|kPa|%",
+    "a_wave": r"mmHg|kPa", "v_wave": r"mmHg|kPa", "max_dpdt": r"mmHg\s*/\s*s(?:ec)?|kPa/s",
+}
+
+
+def clinical_field(text):
+    label = CLINICAL_LABEL.match(text)
+    if label is None:
+        return None
+    field, end = label.lastgroup, label.end()
+    if text[end:end + 1] in {"/", "／"}:
+        alias = CLINICAL_LABEL.match(text[end + 1:])
+        if alias is None or alias.lastgroup != field:
+            return None
+        end += alias.end() + 1
+    unit = re.match(r"\(\s*(" + CLINICAL_UNITS.get(field, r"(?!)") + r")\s*\)\s*",
+                    text[end:], re.I)
+    if unit:
+        end += unit.end()
+    return field, end
+
+
+def is_clinical_value(field, text):
+    value = unicodedata.normalize("NFKC", text).strip()
+    if field == "time":
+        return re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[AP]M)?", value, re.I) is not None
+    if field == "bp":
+        return re.fullmatch(r"\d{1,3}\s*/\s*\d{1,3}(?:\s*(?:mmHg|kPa|毫米汞柱))?", value, re.I) is not None
+    return re.fullmatch(r"[+-]?\d{1,4}(?:\.\d+)?(?:\s*(?:" +
+                        CLINICAL_UNITS[field] + r"))?", value, re.I) is not None
 
 
 NATIONAL_ID_LABEL = (

@@ -22,8 +22,11 @@ from pathlib import Path
 
 from deid_diagnostics import diagnostics, failure, location
 from expected_pii import load_expected_pii
-from deid_rules import MASK_ENTITIES, MEDICAL_MEASUREMENT, find_medical_terms, is_name_initial, normalize_for_compare
-from pii_block_detector import Detector, to_blocks
+from deid_rules import (
+    CLINICAL_WEAK_ENTITIES, MASK_ENTITIES, MEDICAL_MEASUREMENT,
+    find_medical_terms, is_name_initial, normalize_for_compare,
+)
+from pii_block_detector import Detector, Layout, to_blocks
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -159,7 +162,15 @@ def find_known_residue(texts, known_values, *, on_hit=None, serialized_json=Fals
         short_mrn = item["entity_type"] == "MRN" and value.isascii() and len(value) <= 4
         numeric = short_mrn and value.isdecimal()
         match_offsets = None
-        if len(value) == 1:
+        if (item["entity_type"] == "PHONE_NUMBER" and value.isdecimal() and len(value) <= 3
+                and isinstance(json_payload, dict) and json_payload.get("schema_version") == FINAL_SCHEMA
+                and isinstance(json_payload.get("blocks"), list)):
+            scope = "short_phone"
+            if scope not in filtered_json:
+                content = mrn_json_content(json_payload, numeric=False)
+                filtered_json[scope] = normalize_for_compare(json.dumps(content, ensure_ascii=False))
+            hit = value in filtered_json[scope]
+        elif len(value) == 1:
             values = json_string_values(json_payload) if serialized_json else texts
             hit = any(value in single_mrn_tokens(text) and not (
                 numeric and MEDICAL_MEASUREMENT.fullmatch(text)
@@ -215,7 +226,16 @@ def residue_positions(texts, positions, value, kind, normalized_text, match_offs
 
 
 def check_known_residue(texts, known_values, positions, name, stage, default_reason, failures,
-                        *, serialized_json=False):
+                        *, serialized_json=False, clinical_texts=None):
+    if clinical_texts is not None:
+        return check_known_residue(
+            texts, [item for item in known_values if item["entity_type"] not in CLINICAL_WEAK_ENTITIES],
+            positions, name, stage, default_reason, failures, serialized_json=serialized_json,
+        ) + check_known_residue(
+            clinical_texts, [item for item in known_values if item["entity_type"] in CLINICAL_WEAK_ENTITIES],
+            positions, name, stage, default_reason, failures, serialized_json=serialized_json,
+        )
+
     def record(item, value, normalized_text, match_offsets):
         if len(value) == 1 and positions is not None:
             groups = [[pos] for text, pos in zip(texts, positions)
@@ -246,6 +266,21 @@ def check_known_residue(texts, known_values, positions, name, stage, default_rea
             ))
 
     return find_known_residue(texts, known_values, on_hit=record, serialized_json=serialized_json)
+
+
+def clinical_page_texts(raw_blocks):
+    blocks = to_blocks(raw_blocks)
+    if len(blocks) != len(raw_blocks):
+        return [block["text"] for block in raw_blocks]
+    layout = Layout(blocks)
+    return [layout.clinical_scan_text(block) for block in blocks]
+
+
+def clinical_json_text(payload, texts):
+    return json.dumps({
+        **payload,
+        "blocks": [{**block, "text": text} for block, text in zip(payload["blocks"], texts, strict=True)],
+    }, ensure_ascii=False)
 
 
 # =====================================================
@@ -299,6 +334,10 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     ]
     positions = [location(block, page, "REOCR") for block in blocks]
     positions_by_id = {pos["block_id"]: pos for pos in positions}
+    layout, detections, review_items, _ = Detector(
+        service, page_number=page, stage="redacted_reocr"
+    ).detect(blocks)
+    clinical_texts = [layout.clinical_scan_text(block, detections) for block in blocks]
 
     checks = []
     failures = []
@@ -318,7 +357,7 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     # (2) 已知個資殘留
     residue = check_known_residue(
         texts, known_values, positions, "no_known_pii_in_reocr_text",
-        "PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures,
+        "PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
     )
 
     checks.append({
@@ -341,9 +380,6 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     })
 
     # (4) 以相同規則重新掃描
-    _, detections, review_items, _ = Detector(
-        service, page_number=page, stage="redacted_reocr"
-    ).detect(blocks)
     for detection in detections:
         method = detection["detection_method"]
         reason = "LABEL_FALLBACK_MATCH" if method == "label_fallback" else "PRESIDIO_RESCAN_MATCH"
@@ -401,6 +437,7 @@ def verify(plan, report, reocr, service, extra_known_values=None,
         final_residue = check_known_residue(
             [serialized], known_values, None, "no_known_pii_in_final_json",
             "PAGE_FINAL_JSON", "PAGE_FINAL_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
+            clinical_texts=[clinical_json_text(final, clinical_texts)],
         )
 
         checks.append({
@@ -597,11 +634,12 @@ def merge_pages(page_finals, plans, source_file, extra_known_values=None):
                      for item in (extra_known_values or [])]
     blocks = [block for final in page_finals for block in final["blocks"]]
     texts = [block["text"] for block in blocks]
+    clinical_texts = [text for final in page_finals for text in clinical_page_texts(final["blocks"])]
     positions = [location(block, block.get("page"), "REOCR") for block in blocks]
     failures = []
     residue = check_known_residue(
         texts, known_values, positions, "no_known_pii_across_pages",
-        "CROSS_PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures,
+        "CROSS_PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
     )
 
     checks = [
@@ -677,6 +715,7 @@ def merge_pages(page_finals, plans, source_file, extra_known_values=None):
             [json.dumps(merged, ensure_ascii=False)], known_values, None,
             "no_known_pii_in_merged_json", "MERGED_JSON",
             "MERGED_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
+            clinical_texts=[clinical_json_text(merged, clinical_texts)],
         )
 
         checks.append({

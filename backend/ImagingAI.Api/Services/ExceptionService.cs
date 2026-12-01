@@ -93,7 +93,7 @@ public sealed class ExceptionService(ImagingAiDbContext database)
         };
     }
 
-    private static string SafeDescription(string code) => code switch
+    internal static string SafeDescription(string code) => code switch
     {
         "MRN_MISSING" => "OCR 未辨識到病歷號碼，待確認。",
         "MRN_MISMATCH" => "上傳與 OCR 的病歷號碼不一致，待確認。",

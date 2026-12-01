@@ -8,6 +8,9 @@ public interface ICaseService
     /// <summary>所有病例（依上傳時間新到舊）。</summary>
     Task<IReadOnlyList<CaseRecord>> GetCasesAsync();
 
+    Task<CaseRecord?> GetCaseProgressAsync(string caseId, CancellationToken token) =>
+        Task.FromResult<CaseRecord?>(null);
+
     /// <summary>總覽頁上方的統計數字。</summary>
     Task<DashboardStats> GetDashboardStatsAsync(string currentUserName);
 
