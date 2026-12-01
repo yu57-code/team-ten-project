@@ -1,0 +1,27 @@
+<MudDialog>
+    <DialogContent>
+        <p><strong>病例 @CaseId</strong></p>
+        @if (!string.IsNullOrWhiteSpace(FileName))
+        {
+            <p>@FileName</p>
+        }
+        <MudAlert Severity="Severity.Error" Variant="Variant.Outlined">@Reason</MudAlert>
+    </DialogContent>
+    <DialogActions>
+        <MudButton OnClick="Dismiss">稍後再看</MudButton>
+        <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="OpenExceptions">
+            前往異常佇列
+        </MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = default!;
+    [Parameter, EditorRequired] public string CaseId { get; set; } = string.Empty;
+    [Parameter] public string FileName { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public string Reason { get; set; } = string.Empty;
+
+    private void Dismiss() => Dialog.Cancel();
+
+    private void OpenExceptions() => Dialog.Close(DialogResult.Ok(true));
+}

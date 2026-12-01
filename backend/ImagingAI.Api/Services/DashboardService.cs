@@ -102,6 +102,16 @@ public sealed class DashboardService(ImagingAiDbContext db)
                 notes[stageIndex] = latestErrorLog.ErrorMessage!;
             }
 
+            var issue = caseId.HasValue && status == "Exception"
+                ? await db.ExceptionQueues.AsNoTracking()
+                    .Where(e => e.ReportId == r.ReportId && e.Status != "RESOLVED" &&
+                        e.Status != "UNRESOLVABLE" && e.Status != "CLOSED")
+                    .OrderByDescending(e => e.CreatedAt)
+                    .ThenByDescending(e => e.ExceptionId)
+                    .Select(e => new { e.ExceptionId, e.ExceptionCategory })
+                    .FirstOrDefaultAsync(token)
+                : null;
+
             result.Add(new CaseOverviewItemDto(
                 CaseId: r.ReportId.ToString(CultureInfo.InvariantCulture),
                 MaskedMrn: MaskMrn(r.Patient?.Mrn),
@@ -111,7 +121,9 @@ public sealed class DashboardService(ImagingAiDbContext db)
                 StatusLabel: statusLabel,
                 StageIndex: stageIndex,
                 StageState: stageState,
-                StageNotes: notes));
+                StageNotes: notes,
+                ExceptionId: issue?.ExceptionId.ToString(CultureInfo.InvariantCulture),
+                ExceptionReason: issue is null ? null : ExceptionService.SafeDescription(issue.ExceptionCategory)));
         }
 
         return result;

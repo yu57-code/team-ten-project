@@ -6,6 +6,7 @@
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
+@inject IDialogService DialogService
 
 <PageTitle>上傳病例｜影像病例結構化平台</PageTitle>
 
@@ -276,11 +277,11 @@
                     </MudButton>
                 </div>
             }
-            else if (_tracked.CaseProgress is { Status: CaseStatus.Exception } failed)
+            else if (_tracked.CaseProgress is { } failed && IsFailed(failed))
             {
                 <div class="dup-banner">
-                    <span role="status">@failed.StatusLabel</span>
-                    <MudButton Href="@($"/reviewer/exceptions?case={_tracked.CaseId}")" Variant="Variant.Outlined"
+                    <span role="status">@FailureReason(failed)</span>
+                    <MudButton Href="@ExceptionUrl(failed)" Variant="Variant.Outlined"
                                Class="ia-btn ia-btn--sm">前往異常處理</MudButton>
                 </div>
             }
@@ -319,6 +320,9 @@
     private bool _disposed;
     private readonly CancellationTokenSource _progressCancellation = new();
     private Task? _progressLoop;
+    private readonly Queue<(UploadJob Job, CaseRecord Progress)> _pendingIssues = new();
+    private Task? _issueLoop;
+    private IDialogReference? _issueDialog;
 
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
 
@@ -348,20 +352,86 @@
         {
             while (await timer.WaitForNextTickAsync(token))
             {
-                var jobs = _jobs.Where(job => job.CaseProgress?.Status == CaseStatus.Processing).ToArray();
+                var jobs = _jobs.Where(job => job.CaseProgress is { } progress &&
+                    (progress.Status == CaseStatus.Processing || IsFailed(progress))).ToArray();
                 foreach (var job in jobs)
                 {
                     var progress = await CaseService.GetCaseProgressAsync(job.CaseId, token);
                     token.ThrowIfCancellationRequested();
                     if (progress is not null)
                     {
+                        var previous = job.CaseProgress;
                         job.CaseProgress = progress;
                         StateHasChanged();
+                        if (IsFailed(progress) && !IsSameFailure(previous, progress))
+                        {
+                            _pendingIssues.Enqueue(new(job, progress));
+                            if (_issueLoop is null || _issueLoop.IsCompleted)
+                                _issueLoop = ShowIssuesAsync(token);
+                        }
                     }
                 }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task ShowIssuesAsync(CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested && _pendingIssues.TryDequeue(out var issue))
+            {
+                if (!_jobs.Contains(issue.Job) || !IsSameFailure(issue.Progress, issue.Job.CaseProgress))
+                    continue;
+
+                var progress = issue.Job.CaseProgress!;
+                var parameters = new DialogParameters<UploadIssueDialog>
+                {
+                    { x => x.CaseId, issue.Job.CaseId },
+                    { x => x.FileName, issue.Job.FileName },
+                    { x => x.Reason, FailureReason(progress) }
+                };
+                var dialog = await DialogService.ShowAsync<UploadIssueDialog>("病例處理異常", parameters,
+                    new DialogOptions { MaxWidth = MaxWidth.Small, FullWidth = true, CloseButton = true });
+                if (token.IsCancellationRequested)
+                {
+                    dialog.Close();
+                    return;
+                }
+
+                _issueDialog = dialog;
+                var result = await dialog.Result.WaitAsync(token);
+                _issueDialog = null;
+                if (result is { Canceled: false } && !token.IsCancellationRequested)
+                {
+                    Navigation.NavigateTo(ExceptionUrl(progress));
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private static bool IsFailed(CaseRecord progress) =>
+        progress.Status != CaseStatus.Duplicate &&
+        (progress.Status == CaseStatus.Exception || progress.StageState == StageState.Failed);
+
+    private static bool IsSameFailure(CaseRecord? previous, CaseRecord? current) =>
+        previous is not null && current is not null && IsFailed(previous) && IsFailed(current) &&
+        previous.Status == current.Status && previous.StageIndex == current.StageIndex &&
+        previous.StageState == current.StageState && previous.StatusLabel == current.StatusLabel &&
+        (previous.ExceptionId is null || current.ExceptionId is null || previous.ExceptionId == current.ExceptionId);
+
+    private static string FailureReason(CaseRecord progress) =>
+        string.IsNullOrWhiteSpace(progress.ExceptionReason) ? progress.StatusLabel : progress.ExceptionReason;
+
+    private static string ExceptionUrl(CaseRecord progress)
+    {
+        var url = $"/reviewer/exceptions?case={Uri.EscapeDataString(progress.CaseId)}";
+        return progress.ExceptionId is { Length: > 0 } id
+            ? $"{url}&exception={Uri.EscapeDataString(id)}"
+            : url;
     }
 
     private async Task LoadReportTypesAsync()
@@ -579,6 +649,7 @@
         _disposed = true;
         UploadService.JobChanged -= OnJobChanged;
         await _progressCancellation.CancelAsync();
+        _issueDialog?.Close();
         if (_progressLoop is not null)
             await _progressLoop;
         _progressCancellation.Dispose();
