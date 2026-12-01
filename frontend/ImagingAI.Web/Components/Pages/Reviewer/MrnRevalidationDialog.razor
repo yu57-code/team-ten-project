@@ -1,0 +1,69 @@
+<MudDialog>
+    <DialogContent>
+        <MudAlert Severity="Severity.Success" Dense="true">人工修正已保存並寫入稽核紀錄。</MudAlert>
+        <dl>
+            <dt>病例 ID／異常 ID</dt>
+            <dd class="ia-mono">@CaseId ／ @ExceptionId</dd>
+            <dt>修正後病歷號</dt>
+            <dd class="ia-mono">@ConfirmedMrn</dd>
+            <dt>修正原因</dt>
+            <dd>@ReasonLabel</dd>
+        </dl>
+        @if (_validating)
+        {
+            <MudProgressLinear Indeterminate="true" aria-label="正在重新驗證" />
+            <p role="status">正在重新驗證…</p>
+        }
+        else if (_message is not null)
+        {
+            <MudAlert Severity="@(_passed ? Severity.Success : Severity.Warning)">@_message</MudAlert>
+        }
+    </DialogContent>
+    <DialogActions>
+        <MudButton OnClick="Close" Disabled="@_validating">@(_message is null ? "稍後再驗證" : "關閉")</MudButton>
+        @if (!_passed)
+        {
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="ValidateAsync" Disabled="@_validating">
+                立即重新驗證
+            </MudButton>
+        }
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = default!;
+    [Parameter, EditorRequired] public string CaseId { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public string ExceptionId { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public string ConfirmedMrn { get; set; } = string.Empty;
+    [Parameter, EditorRequired] public MrnCorrectionReason Reason { get; set; }
+    [Parameter, EditorRequired]
+    public Func<Task<(bool Passed, string Message)>> Revalidate { get; set; } = default!;
+
+    private bool _validating;
+    private bool _passed;
+    private string? _message;
+
+    private string ReasonLabel => Reason switch
+    {
+        MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR => "上傳 MRN 輸入錯誤",
+        MrnCorrectionReason.OCR_RECOGNITION_ERROR => "OCR 辨識錯誤",
+        MrnCorrectionReason.DOCUMENT_CASE_MISMATCH => "文件與病例不符",
+        _ => Reason.ToString()
+    };
+
+    private async Task ValidateAsync()
+    {
+        if (_validating || _passed) return;
+        _validating = true;
+        try
+        {
+            (_passed, _message) = await Revalidate();
+        }
+        finally
+        {
+            _validating = false;
+        }
+    }
+
+    private void Close() => Dialog.Close();
+}

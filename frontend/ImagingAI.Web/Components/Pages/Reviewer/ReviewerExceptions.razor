@@ -432,6 +432,7 @@ else
     private string? _revalidationError;
     private string? _progressError;
     private CancellationTokenSource? _progressPoll;
+    private bool _disposed;
     private bool IsMrnMismatch => _selected?.Code == "MRN_MISMATCH";
     private bool DraftLocked => !IsMrnMismatch || _busy || IsPendingRevalidation || _pendingCorrection is not null;
     private bool CanSaveMrnCorrection => IsMrnMismatch && !_busy && !_evidenceLoading &&
@@ -641,12 +642,15 @@ else
             _mrnEvidence.OcrAttemptId, _mrnEvidence.OriginalSha256, _mrnEvidence.CandidateSha256,
             _reason!.Value, _fixValue.Trim(),
             _confirmedSources.OrderBy(r => r.Page).ThenBy(r => r.BlockId, StringComparer.Ordinal).ToArray(), _note);
+        var request = _pendingCorrection;
+        var savedSuccessfully = false;
         _busy = true;
         try
         {
-            var result = await ExceptionService.SaveMrnCorrectionAsync(id, _pendingCorrection);
+            var result = await ExceptionService.SaveMrnCorrectionAsync(id, request);
             if (result.Response is { Success: true } saved)
             {
+                savedSuccessfully = true;
                 selected.Status = ExceptionStatus.FixedPendingRevalidation;
                 _pendingCorrection = null;
                 _fixValue = string.Empty;
@@ -692,11 +696,35 @@ else
         {
             _busy = false;
         }
+
+        if (savedSuccessfully && !_disposed && _selected?.Id == id)
+        {
+            var parameters = new DialogParameters<MrnRevalidationDialog>
+            {
+                { x => x.CaseId, selected.CaseId },
+                { x => x.ExceptionId, id },
+                { x => x.ConfirmedMrn, request.ConfirmedMrn },
+                { x => x.Reason, request.Reason },
+                { x => x.Revalidate, () => RevalidateWithResultAsync(id) }
+            };
+            await DialogService.ShowAsync<MrnRevalidationDialog>("重新驗證確認", parameters,
+                new DialogOptions
+                {
+                    MaxWidth = MaxWidth.Small,
+                    FullWidth = true,
+                    BackdropClick = false,
+                    CloseOnEscapeKey = false
+                });
+        }
     }
 
-    private async Task RevalidateAsync()
+    private async Task RevalidateAsync() => await RevalidateWithResultAsync();
+
+    private async Task<(bool Passed, string Message)> RevalidateWithResultAsync(string? expectedExceptionId = null)
     {
-        if (!CanRevalidateMrn || _selected is null) return;
+        if (_disposed || !CanRevalidateMrn || _selected is null ||
+            (expectedExceptionId is not null && _selected.Id != expectedExceptionId))
+            return (false, "此異常目前無法重新驗證，請回到異常佇列確認狀態。");
         var id = _selected.Id;
         _busy = true;
         _revalidationError = null;
@@ -713,7 +741,7 @@ else
                     evidenceResult.Evidence.LastCorrectionRequestId is null)
                 {
                     _revalidationError = evidenceResult.Error ?? "無法取得最新人工修正來源，請重新載入異常。";
-                    return;
+                    return (false, _revalidationError);
                 }
                 _mrnEvidence = evidenceResult.Evidence;
             }
@@ -731,21 +759,24 @@ else
                 _pendingRevalidation = null;
                 _retryRevalidationId = null;
                 SetReviewUri(id, null);
+                var message = response.Passed
+                    ? "重新驗證通過，原病歷號異常已解除，病例已排入背景去識別化。"
+                    : RevalidationFailureMessage(response.Code);
                 if (response.Passed)
                 {
                     _selected.Status = ExceptionStatus.Resolved;
                     _selected.CaseProcessingStatus = "MRN_REVALIDATED";
-                    Snackbar.Add("MRN 重新驗證通過，已排入背景恢復；去識別化尚未完成。", Severity.Success);
+                    Snackbar.Add(message, Severity.Success);
                     StartProgressPolling(id);
                 }
                 else
                 {
                     _selected.Status = ExceptionStatus.FixedPendingRevalidation;
                     _selected.CaseProcessingStatus = response.ProcessingStatus;
-                    _revalidationError = $"重新驗證未通過（{response.Code}），病例仍維持阻擋。";
+                    _revalidationError = message;
                     Snackbar.Add(_revalidationError, Severity.Warning);
                 }
-                await RefreshSelectedDetailAsync(id);
+                return (response.Passed, await RefreshAfterRevalidationAsync(id, message));
             }
             else
             {
@@ -756,8 +787,10 @@ else
                     _pendingRevalidation = null;
                     _retryRevalidationId = null;
                     SetReviewUri(id, null);
-                    if (result.StatusCode is 404 or 409) await RefreshSelectedDetailAsync(id);
+                    if (result.StatusCode is 404 or 409)
+                        return (false, await RefreshAfterRevalidationAsync(id, result.Message));
                 }
+                return (false, result.Message);
             }
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException)
@@ -765,10 +798,38 @@ else
             _revalidationError = "重新驗證結果尚未確認；請使用相同請求識別碼重試。";
             Snackbar.Add(_revalidationError, Severity.Error);
             if (_pendingRevalidation is not null) SetReviewUri(id, _pendingRevalidation.RequestId);
+            return (false, _revalidationError);
         }
         finally
         {
             _busy = false;
+            if (!_disposed) await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private static string RevalidationFailureMessage(string code) => code switch
+    {
+        "DOCUMENT_SOURCE_REQUIRED" => "文件與病例不符，仍須確認文件來源。病例維持阻擋。",
+        "OTHER_BLOCKING_EXCEPTIONS" => "此病例仍有其他阻擋異常，請先處理異常佇列中的相關項目。",
+        "PATIENT_LINK_CONFLICT" => "確認後的病歷號與已綁定的病患不符，病例維持阻擋。",
+        "MRN_RULE_INVALID" => "確認後的病歷號或來源未通過驗證，病例維持阻擋。",
+        "EVIDENCE_INTEGRITY_FAILED" or "SOURCE_CONFLICT" => "原檔或 OCR 證據有變更，請重新載入並確認來源。",
+        _ => $"重新驗證未通過（{code}），病例仍維持阻擋。"
+    };
+
+    private async Task<string> RefreshAfterRevalidationAsync(string id, string message)
+    {
+        try
+        {
+            await RefreshSelectedDetailAsync(id);
+            return message;
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or
+            InvalidOperationException or System.Text.Json.JsonException)
+        {
+            const string warning = "異常佇列更新失敗，請重新整理。";
+            Snackbar.Add(warning, Severity.Warning);
+            return $"{message}{warning}";
         }
     }
 
@@ -853,6 +914,7 @@ else
 
     public ValueTask DisposeAsync()
     {
+        _disposed = true;
         StopProgressPolling();
         return ValueTask.CompletedTask;
     }
