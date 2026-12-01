@@ -162,7 +162,7 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
             {
                 "APPROVED" => "Review",
                 "DRAFT_SAVED" => "Edit",
-                "RETURNED_TO_EXCEPTION" => "Exception",
+                "RETURNED_TO_EXCEPTION" or "MRN_CORRECTION_SAVED" => "Exception",
                 _ => null
             };
             if (action is null || coveredReportActions.Contains($"{rr.ReportId}:{action}")) continue;
@@ -172,6 +172,7 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
             {
                 "APPROVED" => $"完成人工覆核並轉換 TW Core FHIR（{typeLabel}）",
                 "DRAFT_SAVED" => $"暫存審核欄位修正（版本 v{rr.DataVersion}）",
+                "MRN_CORRECTION_SAVED" => $"儲存異常佇列病歷號修正（版本 v{rr.DataVersion}）",
                 _ => $"退回異常佇列：{rr.ReviewComment}"
             };
 
@@ -225,13 +226,20 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
         return configuredId > 0 ? configuredId : 1;
     }
 
+    /// <summary>僅對應臨床作業產出動作；資安機密檢視（VIEW_UNREDACTED_ORIGINAL）等純稽核動作不納入個人處理紀錄。</summary>
     private static string? MapHistoryAction(string? auditAction) => auditAction?.ToUpperInvariant() switch
     {
         "REPORT_UPLOADED" or "UPLOAD_REPORT" => "Upload",
         "REVIEW_APPROVED_FHIR_GENERATED" or "REVIEW_APPROVED" => "Review",
         "REVIEW_DRAFT_SAVED" or "FIELD_EDITED" => "Edit",
-        "REVIEW_RETURNED_TO_EXCEPTION" or "MRN_CORRECTED" or "MRN_REVALIDATED" or "EXCEPTION_RESOLVED" or "VIEW_UNREDACTED_ORIGINAL" => "Exception",
-        "EXCEPTION_UNRESOLVABLE" => "Unresolvable",
+        "REVIEW_RETURNED_TO_EXCEPTION"
+            or "MRN_CORRECTION_SAVED"
+            or "MRN_CORRECTED"
+            or "MRN_REVALIDATED"
+            or "MRN_REVALIDATION_PASSED"
+            or "MRN_RESUMED"
+            or "EXCEPTION_RESOLVED" => "Exception",
+        "EXCEPTION_UNRESOLVABLE" or "MRN_UNRESOLVABLE" => "Unresolvable",
         _ => null
     };
 
@@ -254,8 +262,10 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
             "REVIEW_APPROVED_FHIR_GENERATED" or "REVIEW_APPROVED" => $"送出覆核並寫入 TW Core FHIR Bundle（{typeText}）",
             "REVIEW_DRAFT_SAVED" => $"儲存覆核欄位修正草稿（版本 v{version ?? 1}）",
             "REVIEW_RETURNED_TO_EXCEPTION" => ExtractJsonText(afterJson, "Reason", "退回異常佇列處理"),
-            "VIEW_UNREDACTED_ORIGINAL" => "授權檢視未去識別化原始機密文件",
-            "MRN_CORRECTED" or "MRN_REVALIDATED" or "EXCEPTION_RESOLVED" => $"完成異常佇列修正與重新驗證（{typeText}）",
+            "MRN_CORRECTION_SAVED" => $"保存異常佇列病歷號修正（版本 v{version ?? 1}，{typeText}）",
+            "MRN_CORRECTED" or "MRN_REVALIDATED" or "MRN_REVALIDATION_PASSED" or "MRN_RESUMED" or "EXCEPTION_RESOLVED"
+                => $"完成異常佇列重新驗證與恢復處理（{typeText}）",
+            "EXCEPTION_UNRESOLVABLE" or "MRN_UNRESOLVABLE" => $"標記異常案件為無法處理（{typeText}）",
             _ => $"{action}（{typeText}）"
         };
     }
@@ -266,7 +276,17 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
         "OCR_PARSED" or "AI_PARSED" or "DEID_COMPLETED" => "AiParse",
         "REVIEW_APPROVED_FHIR_GENERATED" => "FhirWrite",
         "REVIEW_APPROVED" => "Review",
-        "REVIEW_DRAFT_SAVED" or "FIELD_EDITED" or "REVIEW_RETURNED_TO_EXCEPTION" or "MRN_CORRECTED" or "MRN_REVALIDATED" or "EXCEPTION_RESOLVED" => "Edit",
+        "REVIEW_DRAFT_SAVED"
+            or "FIELD_EDITED"
+            or "REVIEW_RETURNED_TO_EXCEPTION"
+            or "MRN_CORRECTION_SAVED"
+            or "MRN_CORRECTED"
+            or "MRN_REVALIDATED"
+            or "MRN_REVALIDATION_PASSED"
+            or "MRN_RESUMED"
+            or "EXCEPTION_RESOLVED"
+            or "EXCEPTION_UNRESOLVABLE"
+            or "MRN_UNRESOLVABLE" => "Edit",
         "ROLE_CHANGED" => "RoleChange",
         "USER_LOGIN" or "VIEW_UNREDACTED_ORIGINAL" => "Login",
         "SETTINGS_CHANGED" => "SettingsChange",
@@ -282,7 +302,10 @@ public sealed class AuditService(ImagingAiDbContext db, IConfiguration configura
             "REVIEW_DRAFT_SAVED" => $"{caseLabel} 儲存人工覆核草稿（v{version ?? 1}）",
             "REVIEW_RETURNED_TO_EXCEPTION" => $"{caseLabel} 退回異常佇列",
             "VIEW_UNREDACTED_ORIGINAL" => $"{caseLabel} 機密檢視未去識別化原檔",
-            "MRN_CORRECTED" or "MRN_REVALIDATED" => $"{caseLabel} 人工修正病歷號並重新驗證",
+            "MRN_CORRECTION_SAVED" => $"{caseLabel} 異常佇列保存病歷號人工修正（v{version ?? 1}）",
+            "MRN_CORRECTED" or "MRN_REVALIDATED" or "MRN_REVALIDATION_PASSED" or "MRN_RESUMED" or "EXCEPTION_RESOLVED"
+                => $"{caseLabel} 異常佇列重新驗證通過並恢復處理",
+            "EXCEPTION_UNRESOLVABLE" or "MRN_UNRESOLVABLE" => $"{caseLabel} 標記異常案件無法處理",
             _ => $"{caseLabel}：{action}{(string.IsNullOrWhiteSpace(reportType) ? "" : $"（{reportType}）")}"
         };
     }
