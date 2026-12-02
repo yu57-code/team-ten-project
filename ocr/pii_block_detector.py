@@ -86,7 +86,10 @@ STAFF_SECTION = re.compile(r"(?:staff|medical staff|physicians|醫療人員|醫�
 CHINESE_NAME_FRAGMENT = re.compile(r"[一-鿿](?:[ \t]*[一-鿿]){0,3}")
 ENGLISH_NAME_FRAGMENT = re.compile(
     r"(?:[A-Z][a-zA-Z'’]+(?:-[A-Z][a-zA-Z'’]+)*|[A-Z]\.)"
-    r"(?:[ \t,]+(?:[A-Z][a-zA-Z'’]+(?:-[A-Z][a-zA-Z'’]+)*|[A-Z]\.)){0,3},?"
+    r"(?:[ \t,]+(?:[A-Z][a-zA-Z'’]+(?:-[A-Z][a-zA-Z'’]+)*|[A-Z]\.|[A-Z]-[A-Z][a-z]+)){0,3},?"
+)
+BILINGUAL_NAME_FRAGMENT = re.compile(
+    rf"(?:{CHINESE_NAME_FRAGMENT.pattern})[ \t]+(?:{ENGLISH_NAME_FRAGMENT.pattern})"
 )
 
 
@@ -121,6 +124,8 @@ def name_fragment_kind(text):
         return "zh"
     if ENGLISH_NAME_FRAGMENT.fullmatch(text):
         return "en"
+    if BILINGUAL_NAME_FRAGMENT.fullmatch(text):
+        return "bilingual"
     return None
 
 
@@ -230,6 +235,33 @@ class Layout:
 
         self.headers = self._find_section_headers()
         self.clinical_spans = self._find_clinical_spans()
+        self.supply_decimal_ids = self._find_supply_decimals()
+
+    def _find_supply_decimals(self):
+        # The optional Comment cell is free text. Only standalone decimals in an
+        # aligned device row qualify for the single-digit MRN check.
+        headers = ("time", "size", "manufacturer", "item name", "comment")
+        state = None
+        decimals = set()
+        for line in self.lines:
+            row = sorted(line["blocks"], key=lambda block: block["bbox"][0])
+            texts = tuple(block["text"].strip().casefold() for block in row)
+            if texts == ("supplies summary",):
+                state = []
+            elif state == [] and texts == headers:
+                state = row
+            elif state and texts == ("(model)",):
+                continue
+            elif (state and len(row) in (4, 5)
+                    and is_clinical_value("time", texts[0])
+                    and all(horizontal_overlap(cell, heading) >= 0.5 for cell, heading in zip(row, state))
+                    and all((self.labels[cell["block_id"]] or (None, None))[1] is None for cell in row)):
+                if (len(row) == 5 and re.fullmatch(r"\d+(?:\.\d+)?\s*f(?:r)?(?:\s+\d+\s*cm)?", texts[1])
+                        and re.fullmatch(r"\d+\.\d+", texts[-1])):
+                    decimals.add(row[-1]["block_id"])
+            else:
+                state = None
+        return decimals
 
     def _find_clinical_spans(self):
         spans = {}
@@ -842,7 +874,8 @@ class Detector:
                         result=result, source_spans=source_spans,
                     ))
 
-            if confirmed_chain and len(parts) > 2:
+            if confirmed_chain and (len(parts) > 2 or any(
+                    name_fragment_kind(part.strip()) == "bilingual" for _, part, _ in parts[1:])):
                 fragments = []
                 for source_id, part, offset in parts[1:]:
                     left = offset + len(part) - len(part.lstrip())

@@ -121,13 +121,21 @@ else
                     <div class="reason" role="status">
                         <b>病例處理進度：</b>@ExceptionText.CaseProcessingLabel(_selected.CaseProcessingStatus)
                     </div>
+                    @if (IsPendingRevalidation)
+                    {
+                        <div class="reason">
+                            <p>人工修正已保存，等待重新驗證。</p>
+                            <MudButton OnClick="OpenSelectedRevalidationDialogAsync"
+                                       Disabled="@(!CanRevalidateMrn || _revalidationDialogOpen)"
+                                       Variant="Variant.Outlined"
+                                       Color="Color.Primary">
+                                開啟重新驗證確認視窗
+                            </MudButton>
+                        </div>
+                    }
                     @if (_progressError is not null)
                     {
                         <p role="alert">@_progressError</p>
-                    }
-                    @if (_revalidationError is not null)
-                    {
-                        <p role="alert">@_revalidationError</p>
                     }
                     @if (_evidenceError is not null)
                     {
@@ -372,18 +380,7 @@ else
                                 標記為無法處理
                             </MudButton>
 
-                            @if (IsPendingRevalidation)
-                            {
-                                <MudButton Variant="Variant.Filled"
-                                           Color="Color.Primary"
-                                           DropShadow="false"
-                                           Class="ia-btn"
-                                           Disabled="@(!CanRevalidateMrn)"
-                                           OnClick="RevalidateAsync">
-                                    @(_busy ? "驗證中…" : _pendingRevalidation is null ? "重新驗證" : "重試重新驗證")
-                                </MudButton>
-                            }
-                            else if (_selected.Status == ExceptionStatus.Pending)
+                            @if (_selected.Status == ExceptionStatus.Pending)
                             {
                                 <MudButton Variant="Variant.Filled"
                                            Color="Color.Tertiary"
@@ -433,6 +430,9 @@ else
     private string? _progressError;
     private CancellationTokenSource? _progressPoll;
     private bool _disposed;
+    private bool _revalidationDialogOpen;
+    private IDialogReference? _revalidationDialog;
+    private readonly Dictionary<string, (string Mrn, MrnCorrectionReason Reason, Guid RequestId)> _savedCorrectionSummaries = new();
     private bool IsMrnMismatch => _selected?.Code == "MRN_MISMATCH";
     private bool DraftLocked => !IsMrnMismatch || _busy || IsPendingRevalidation || _pendingCorrection is not null;
     private bool CanSaveMrnCorrection => IsMrnMismatch && !_busy && !_evidenceLoading &&
@@ -652,6 +652,9 @@ else
             {
                 savedSuccessfully = true;
                 selected.Status = ExceptionStatus.FixedPendingRevalidation;
+                var row = _items?.FirstOrDefault(item => item.Id == id);
+                if (row is not null) row.Status = ExceptionStatus.FixedPendingRevalidation;
+                _savedCorrectionSummaries[id] = (request.ConfirmedMrn, request.Reason, saved.RequestId);
                 _pendingCorrection = null;
                 _fixValue = string.Empty;
                 _note = string.Empty;
@@ -662,19 +665,6 @@ else
                 Snackbar.Add("人工修正已保存，等待重新驗證", Severity.Success);
                 if (saved.SourceConfirmationRequired)
                     Snackbar.Add("文件與病例不符，仍需確認來源，不會恢復處理。", Severity.Warning);
-                try
-                {
-                    var refreshed = await ExceptionService.GetOpenExceptionsAsync();
-                    var current = refreshed.FirstOrDefault(item => item.Id == id);
-                    if (current?.Status != ExceptionStatus.FixedPendingRevalidation)
-                        throw new InvalidOperationException();
-                    _items = refreshed;
-                    await SelectAsync(current);
-                }
-                catch
-                {
-                    Snackbar.Add("保存成功，但異常清單更新失敗，請稍後重新整理。", Severity.Warning);
-                }
             }
             else
             {
@@ -697,33 +687,61 @@ else
             _busy = false;
         }
 
-        if (savedSuccessfully && !_disposed && _selected?.Id == id)
+        if (savedSuccessfully)
+            await OpenRevalidationDialogAsync(selected);
+    }
+
+    private Task OpenSelectedRevalidationDialogAsync() =>
+        CanRevalidateMrn && _selected is { } item ? OpenRevalidationDialogAsync(item) : Task.CompletedTask;
+
+    private async Task OpenRevalidationDialogAsync(ExceptionItem item)
+    {
+        if (_disposed || _revalidationDialogOpen || item.Status != ExceptionStatus.FixedPendingRevalidation)
+            return;
+
+        _revalidationDialogOpen = true;
+        StateHasChanged();
+        try
         {
+            var id = item.Id;
+            var hasSummary = _savedCorrectionSummaries.TryGetValue(id, out var summary) &&
+                (_mrnEvidence?.ExceptionId != id || _mrnEvidence.LastCorrectionRequestId is not { } latest ||
+                    latest == summary.RequestId);
             var parameters = new DialogParameters<MrnRevalidationDialog>
             {
-                { x => x.CaseId, selected.CaseId },
+                { x => x.CaseId, item.CaseId },
                 { x => x.ExceptionId, id },
-                { x => x.ConfirmedMrn, request.ConfirmedMrn },
-                { x => x.Reason, request.Reason },
+                { x => x.ConfirmedMrn, hasSummary ? summary.Mrn : null },
+                { x => x.Reason, hasSummary ? summary.Reason : null },
                 { x => x.Revalidate, () => RevalidateWithResultAsync(id) }
             };
-            await DialogService.ShowAsync<MrnRevalidationDialog>("重新驗證確認", parameters,
+            var dialog = await DialogService.ShowAsync<MrnRevalidationDialog>("重新驗證確認", parameters,
                 new DialogOptions
                 {
+                    Position = DialogPosition.Center,
                     MaxWidth = MaxWidth.Small,
                     FullWidth = true,
                     BackdropClick = false,
                     CloseOnEscapeKey = false
                 });
+            if (_disposed) dialog.Close();
+            else
+            {
+                _revalidationDialog = dialog;
+                await dialog.Result;
+            }
+        }
+        finally
+        {
+            _revalidationDialogOpen = false;
+            _revalidationDialog = null;
         }
     }
 
-    private async Task RevalidateAsync() => await RevalidateWithResultAsync();
-
-    private async Task<(bool Passed, string Message)> RevalidateWithResultAsync(string? expectedExceptionId = null)
+    private async Task<(bool Passed, string Message)> RevalidateWithResultAsync(string expectedExceptionId)
     {
         if (_disposed || !CanRevalidateMrn || _selected is null ||
-            (expectedExceptionId is not null && _selected.Id != expectedExceptionId))
+            _selected.Id != expectedExceptionId)
             return (false, "此異常目前無法重新驗證，請回到異常佇列確認狀態。");
         var id = _selected.Id;
         _busy = true;
@@ -764,9 +782,9 @@ else
                     : RevalidationFailureMessage(response.Code);
                 if (response.Passed)
                 {
+                    _savedCorrectionSummaries.Remove(id);
                     _selected.Status = ExceptionStatus.Resolved;
                     _selected.CaseProcessingStatus = "MRN_REVALIDATED";
-                    Snackbar.Add(message, Severity.Success);
                     StartProgressPolling(id);
                 }
                 else
@@ -774,14 +792,12 @@ else
                     _selected.Status = ExceptionStatus.FixedPendingRevalidation;
                     _selected.CaseProcessingStatus = response.ProcessingStatus;
                     _revalidationError = message;
-                    Snackbar.Add(_revalidationError, Severity.Warning);
                 }
                 return (response.Passed, await RefreshAfterRevalidationAsync(id, message));
             }
             else
             {
                 _revalidationError = result.Message;
-                Snackbar.Add(result.Message, Severity.Error);
                 if (!result.OutcomeUnknown)
                 {
                     _pendingRevalidation = null;
@@ -796,7 +812,6 @@ else
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException)
         {
             _revalidationError = "重新驗證結果尚未確認；請使用相同請求識別碼重試。";
-            Snackbar.Add(_revalidationError, Severity.Error);
             if (_pendingRevalidation is not null) SetReviewUri(id, _pendingRevalidation.RequestId);
             return (false, _revalidationError);
         }
@@ -828,7 +843,6 @@ else
             InvalidOperationException or System.Text.Json.JsonException)
         {
             const string warning = "異常佇列更新失敗，請重新整理。";
-            Snackbar.Add(warning, Severity.Warning);
             return $"{message}{warning}";
         }
     }
@@ -915,6 +929,8 @@ else
     public ValueTask DisposeAsync()
     {
         _disposed = true;
+        _revalidationDialog?.Close();
+        _savedCorrectionSummaries.Clear();
         StopProgressPolling();
         return ValueTask.CompletedTask;
     }

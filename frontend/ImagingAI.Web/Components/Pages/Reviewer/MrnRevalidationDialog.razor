@@ -5,7 +5,7 @@
             <dt>病例 ID／異常 ID</dt>
             <dd class="ia-mono">@CaseId ／ @ExceptionId</dd>
             <dt>修正後病歷號</dt>
-            <dd class="ia-mono">@ConfirmedMrn</dd>
+            <dd class="ia-mono">@(ConfirmedMrn ?? "本頁無已保存的修正摘要")</dd>
             <dt>修正原因</dt>
             <dd>@ReasonLabel</dd>
         </dl>
@@ -34,8 +34,8 @@
     [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = default!;
     [Parameter, EditorRequired] public string CaseId { get; set; } = string.Empty;
     [Parameter, EditorRequired] public string ExceptionId { get; set; } = string.Empty;
-    [Parameter, EditorRequired] public string ConfirmedMrn { get; set; } = string.Empty;
-    [Parameter, EditorRequired] public MrnCorrectionReason Reason { get; set; }
+    [Parameter] public string? ConfirmedMrn { get; set; }
+    [Parameter] public MrnCorrectionReason? Reason { get; set; }
     [Parameter, EditorRequired]
     public Func<Task<(bool Passed, string Message)>> Revalidate { get; set; } = default!;
 
@@ -48,7 +48,7 @@
         MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR => "上傳 MRN 輸入錯誤",
         MrnCorrectionReason.OCR_RECOGNITION_ERROR => "OCR 辨識錯誤",
         MrnCorrectionReason.DOCUMENT_CASE_MISMATCH => "文件與病例不符",
-        _ => Reason.ToString()
+        _ => "本頁無已保存的修正摘要"
     };
 
     private async Task ValidateAsync()

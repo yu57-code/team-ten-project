@@ -8,6 +8,39 @@ from verify_deid import merge_pages, verify
 
 
 class ClinicalMeasurementTest(DetectorTestBase):
+    def test_bilingual_patient_name_in_one_value_block_is_fully_masked(self):
+        value = "王測試 Chen, K-Lin"
+        plan = self.plan_for([
+            ("Patient Name", 10, 10, 130, 30), (value, 180, 10, 340, 30),
+            ("Age", 360, 10, 395, 30), ("64", 420, 10, 450, 30),
+        ])
+        self.assertEqual(plan["status"], "READY")
+        self.assertEqual(set(self.masked(plan)), {"block_0002"})
+        self.assertTrue(any(d["entity_type"] == "PATIENT_NAME" and d["value"] == value
+                            for d in plan["detections"]))
+        missing = self.plan_for([("Patient Name", 10, 10, 130, 30), ("Age", 360, 10, 395, 30)])
+        self.assertEqual(missing["status"], "HALTED")
+
+    def test_supply_decimal_only_exempts_one_digit_mrn_in_confirmed_row(self):
+        def row(values, y):
+            return [(value, x, y, x + 85, y + 12)
+                    for value, x in zip(values, (20, 120, 220, 320, 420))]
+
+        header = row(("Time", "Size", "Manufacturer", "Item Name", "Comment"), 25)
+        items = [("Supplies Summary", 20, 8, 165, 20), *header,
+                 *row(("10:04", "6 Fr", "Acme", "Device", "2.7"), 45)]
+        report = {"checks": [{"passed": True}], "masks": []}
+        for blocks, value, passed in ((items, "7", True), (items, "2.7", False),
+                                      (items[1:], "7", False), ([*items, ("MRN: 7", 20, 70, 120, 84)], "7", False)):
+            with self.subTest(value=value, passed=passed):
+                plan = {"known_values": [known(value, "MRN")], "masks": [], "review_items": []}
+                raw = {"source_image": "synthetic.png", "image_size": {"width": 520, "height": 100},
+                       "blocks": make_blocks(blocks)}
+                result = verify(plan, report, raw, self.service)
+                self.assertEqual(result["passed_automated_checks"], passed, result["diagnostics"]["failures"])
+                if passed:
+                    self.assertIsNotNone(merge_pages([result["final"]], [plan], "synthetic.pdf")["final"])
+
     def test_inline_clinical_aliases_and_units(self):
         from deid_rules import clinical_field, is_clinical_value
 

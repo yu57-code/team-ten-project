@@ -226,7 +226,19 @@ def residue_positions(texts, positions, value, kind, normalized_text, match_offs
 
 
 def check_known_residue(texts, known_values, positions, name, stage, default_reason, failures,
-                        *, serialized_json=False, clinical_texts=None):
+                        *, serialized_json=False, clinical_texts=None, single_mrn_texts=None):
+    if single_mrn_texts is not None:
+        single = [item for item in known_values if item["entity_type"] == "MRN"
+                  and re.fullmatch(r"[0-9]", normalize_for_compare(item["value"]))]
+        return check_known_residue(
+            texts, [item for item in known_values if item not in single],
+            positions, name, stage, default_reason, failures, serialized_json=serialized_json,
+            clinical_texts=clinical_texts,
+        ) + check_known_residue(
+            single_mrn_texts, single, positions, name, stage, default_reason, failures,
+            serialized_json=serialized_json,
+        )
+
     if clinical_texts is not None:
         return check_known_residue(
             texts, [item for item in known_values if item["entity_type"] not in CLINICAL_WEAK_ENTITIES],
@@ -268,12 +280,23 @@ def check_known_residue(texts, known_values, positions, name, stage, default_rea
     return find_known_residue(texts, known_values, on_hit=record, serialized_json=serialized_json)
 
 
+def supply_scan_texts(layout, blocks, texts, detections=()):
+    detected_ids = {item["block_id"] for item in detections}
+    return [
+        "\u03a9" * len(text) if block["block_id"] in layout.supply_decimal_ids
+        and block["block_id"] not in detected_ids else text
+        for block, text in zip(blocks, texts, strict=True)
+    ]
+
+
 def clinical_page_texts(raw_blocks):
     blocks = to_blocks(raw_blocks)
     if len(blocks) != len(raw_blocks):
-        return [block["text"] for block in raw_blocks]
+        texts = [block["text"] for block in raw_blocks]
+        return texts, texts
     layout = Layout(blocks)
-    return [layout.clinical_scan_text(block) for block in blocks]
+    texts = [layout.clinical_scan_text(block) for block in blocks]
+    return texts, supply_scan_texts(layout, blocks, texts)
 
 
 def clinical_json_text(payload, texts):
@@ -338,6 +361,7 @@ def verify(plan, report, reocr, service, extra_known_values=None,
         service, page_number=page, stage="redacted_reocr"
     ).detect(blocks)
     clinical_texts = [layout.clinical_scan_text(block, detections) for block in blocks]
+    single_mrn_texts = supply_scan_texts(layout, blocks, clinical_texts, detections)
 
     checks = []
     failures = []
@@ -358,6 +382,7 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     residue = check_known_residue(
         texts, known_values, positions, "no_known_pii_in_reocr_text",
         "PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
+        single_mrn_texts=single_mrn_texts,
     )
 
     checks.append({
@@ -438,6 +463,7 @@ def verify(plan, report, reocr, service, extra_known_values=None,
             [serialized], known_values, None, "no_known_pii_in_final_json",
             "PAGE_FINAL_JSON", "PAGE_FINAL_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
             clinical_texts=[clinical_json_text(final, clinical_texts)],
+            single_mrn_texts=[clinical_json_text(final, single_mrn_texts)],
         )
 
         checks.append({
@@ -634,12 +660,15 @@ def merge_pages(page_finals, plans, source_file, extra_known_values=None):
                      for item in (extra_known_values or [])]
     blocks = [block for final in page_finals for block in final["blocks"]]
     texts = [block["text"] for block in blocks]
-    clinical_texts = [text for final in page_finals for text in clinical_page_texts(final["blocks"])]
+    page_texts = [clinical_page_texts(final["blocks"]) for final in page_finals]
+    clinical_texts = [text for clinical, _ in page_texts for text in clinical]
+    single_mrn_texts = [text for _, single in page_texts for text in single]
     positions = [location(block, block.get("page"), "REOCR") for block in blocks]
     failures = []
     residue = check_known_residue(
         texts, known_values, positions, "no_known_pii_across_pages",
         "CROSS_PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
+        single_mrn_texts=single_mrn_texts,
     )
 
     checks = [
@@ -716,6 +745,7 @@ def merge_pages(page_finals, plans, source_file, extra_known_values=None):
             "no_known_pii_in_merged_json", "MERGED_JSON",
             "MERGED_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
             clinical_texts=[clinical_json_text(merged, clinical_texts)],
+            single_mrn_texts=[clinical_json_text(merged, single_mrn_texts)],
         )
 
         checks.append({
