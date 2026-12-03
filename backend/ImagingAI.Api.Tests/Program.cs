@@ -118,7 +118,14 @@ Test("Wrong_report_stage_cannot_be_changed", async () =>
 Test("Invalid_MRN_is_rejected", async () =>
 {
     await using var f = new Fixture();
-    await Reject(400, () => f.Save(f.Request with { ConfirmedMrn = "invalid value" }));
+    foreach (var invalid in new[] { "invalid value", "#001", "AB#001", new string('A', 51) })
+        await Reject(400, () => f.Save(f.Request with { ConfirmedMrn = invalid }));
+});
+Test("Correction_trims_MRN_before_evidence_comparison", async () =>
+{
+    await using var f = new Fixture();
+    var result = await f.Save(f.Request with { ConfirmedMrn = $"  {f.Request.ConfirmedMrn}\t" });
+    Check(result.Success);
 });
 Test("Reason_must_match_source", async () =>
 {
@@ -242,13 +249,154 @@ Test("Missing_reason_is_not_silently_defaulted", () =>
     return Task.CompletedTask;
 });
 
+Test("Expected_pii_preserves_distinct_sources_and_original_references", () =>
+{
+    var attempt = Guid.NewGuid();
+    var build = typeof(PdfOcrWorker).GetMethod("BuildExpectedPii",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+    foreach (var (status, uploaded, confirmed, reason) in new[]
+    {
+        ("MATCH", (string?)null, (string?)null, MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR),
+        ("MRN_MISMATCH", "OLD007", "0007", MrnCorrectionReason.UPLOAD_MRN_INPUT_ERROR),
+        ("MRN_MISMATCH", "FIX007", "FIX007", MrnCorrectionReason.OCR_RECOGNITION_ERROR),
+    })
+    {
+        object Field(string value, string block) => new { candidates = new[] {
+            new { value, page = 1, block_id = block, bbox = new[] { 1, 2, 30, 40 },
+                  confidence = 0.9, review_status = "UNVERIFIED" }
+        }};
+        var extraction = JsonSerializer.SerializeToElement(new
+        {
+            ocr_attempt_id = attempt.ToString("N"), mrn_validation = status,
+            fields = new { mrn = Field("0007", "block_0001"), patient_name = Field("Synthetic Person", "block_0002") }
+        });
+        var request = confirmed is null ? null : new MrnCorrectionRequest(Guid.NewGuid(), 1, attempt, "", "",
+            reason, confirmed, [new(1, "block_0001")], "synthetic note excluded");
+        var correction = request is null ? null : new ProtectedMrnCorrection(1, 2, 3, 4, DateTimeOffset.UtcNow, request);
+        var result = JsonSerializer.SerializeToElement(build.Invoke(null, [extraction, uploaded, correction]));
+        Check(result.GetProperty("schema_version").GetString() == "expected_pii/v1");
+        Check(result.GetProperty("ocr_attempt_id").GetString() == attempt.ToString("N"));
+        var evidence = result.GetProperty("evidence").EnumerateArray().ToDictionary(e => e.GetProperty("source").GetString()!);
+        Check(evidence["UPLOAD_MRN"].GetProperty("value").GetString() == (uploaded ?? "0007"));
+        Check(evidence["OCR_MRN_CANDIDATE"].GetProperty("review_status").GetString() == "UNVERIFIED");
+        Check(evidence["OCR_PATIENT_NAME_CANDIDATE"].GetProperty("bbox").GetArrayLength() == 4);
+        Check(result.GetProperty("known_values").EnumerateArray().Count(e => e.GetProperty("value").GetString() == "0007") == 1);
+        if (request is not null)
+        {
+            var human = evidence["MANUAL_CONFIRMED_MRN"];
+            Check(human.GetProperty("references")[0].GetProperty("block_id").GetString() == "block_0001");
+            Check(human.GetProperty("correction_request_id").GetGuid() == request.RequestId);
+            Check(!human.TryGetProperty("bbox", out _) && !human.TryGetProperty("note", out _));
+        }
+    }
+    return Task.CompletedTask;
+});
+
+Test("Expected_pii_temporary_file_is_removed_on_success_failure_and_cancellation", async () =>
+{
+    var run = typeof(PdfOcrWorker).GetMethod("WithExpectedPiiAsync",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+    var directory = Directory.CreateTempSubdirectory("expected-pii-fixture-");
+    try
+    {
+        foreach (var outcome in new[] { 0, 2, -1 })
+        {
+            Task<int> Execute(string path)
+            {
+                Check(File.Exists(path));
+                return outcome < 0 ? Task.FromCanceled<int>(new CancellationToken(true)) : Task.FromResult(outcome);
+            }
+            var task = (Task<int>)run.Invoke(null, [directory.FullName, new { known_values = Array.Empty<object>() },
+                (Func<string, Task<int>>)Execute, (Action)(() => Check(false)), CancellationToken.None])!;
+            if (outcome < 0)
+            {
+                try { await task; Check(false); } catch (OperationCanceledException) { }
+            }
+            else Check(await task == outcome);
+            Check(!File.Exists(Path.Combine(directory.FullName, "expected_pii.json")));
+        }
+    }
+    finally { directory.Delete(); }
+});
+
+if (args.Contains("--isolated-postgres", StringComparer.Ordinal))
+{
+    const string fixture = "Host=127.0.0.1;Port=55484;Database=postgres;Username=isolated_mrn;Pooling=false;Timeout=5";
+
+    Test("postgres_legacy_oid_cast_returns_42846", async () =>
+    {
+        await using var connection = new Npgsql.NpgsqlConnection(fixture);
+        await connection.OpenAsync();
+        await using var command = new Npgsql.NpgsqlCommand("SELECT classid::numeric FROM pg_locks", connection);
+        try { await command.ExecuteScalarAsync(); }
+        catch (Npgsql.PostgresException error) when (error.SqlState == "42846") { return; }
+        throw new Exception("Expected oid conversion error");
+    });
+
+    foreach (var key in new[] { long.MinValue, -1L, 1L, long.MaxValue })
+    {
+        Test($"postgres_lock_round_trip_{key}", async () =>
+        {
+            await using var first = new Npgsql.NpgsqlConnection(fixture);
+            await using var second = new Npgsql.NpgsqlConnection(fixture);
+            await first.OpenAsync();
+            await second.OpenAsync();
+            async Task<bool> Advisory(Npgsql.NpgsqlConnection connection, string sql)
+            {
+                await using var command = new Npgsql.NpgsqlCommand(sql, connection);
+                command.Parameters.AddWithValue("key", key);
+                return await command.ExecuteScalarAsync() is true;
+            }
+            Check(await Advisory(first, "SELECT pg_try_advisory_lock(@key)"));
+            Check(!await Advisory(second, "SELECT pg_try_advisory_lock(@key)"));
+            await using (var transaction = await first.BeginTransactionAsync())
+            {
+                await PdfOcrWorker.CheckResumeLeaseAsync(first, key, null, default);
+                await transaction.CommitAsync();
+            }
+            for (var i = 0; i < 3; i++)
+                await PdfOcrWorker.CheckResumeLeaseAsync(first, key, null, default);
+            Check(await Advisory(first, "SELECT pg_advisory_unlock(@key)"));
+            await ExpectLeaseFailure(first, key, "LockMissing");
+            Check(await Advisory(second, "SELECT pg_try_advisory_lock(@key)"));
+            await second.CloseAsync();
+            await ExpectLeaseFailure(second, key, "ConnectionError");
+            Check(await Advisory(first, "SELECT pg_try_advisory_lock(@key)"));
+        });
+    }
+
+    Test("postgres_lease_sql_error_reports_sqlstate", async () =>
+    {
+        await using var connection = new Npgsql.NpgsqlConnection(fixture);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var command = new Npgsql.NpgsqlCommand("SELECT 1/0", connection, transaction);
+        try { await command.ExecuteScalarAsync(); }
+        catch (Npgsql.PostgresException error) when (error.SqlState == "22012") { }
+        await ExpectLeaseFailure(connection, 1, "SqlError", "25P02");
+        await transaction.RollbackAsync();
+    });
+
+    static async Task ExpectLeaseFailure(Npgsql.NpgsqlConnection connection, long key, string kind, string? state = null)
+    {
+        var runId = Guid.NewGuid();
+        try { await PdfOcrWorker.CheckResumeLeaseAsync(connection, key, runId, default); }
+        catch (MrnResumeLeaseLostException error) when (error.Kind == kind && error.RunId == runId && error.SqlState == state)
+        { return; }
+        throw new Exception("Expected classified lease failure");
+    }
+}
+
 var failures=0;
 foreach(var test in tests)
 {
     try {await test.Run();Console.WriteLine($"PASS {test.Name}");}
     catch(Exception error){failures++;Console.WriteLine($"FAIL {test.Name} ({error.GetType().Name})");}
 }
-Console.WriteLine($"Tests={tests.Count} Passed={tests.Count-failures} Failed={failures}; LiveDatabaseWrites=0");
+var workflowTests = await MrnWorkflowIsolationTests.RunAsync();
+failures += workflowTests.Failed;
+var totalTests = tests.Count + workflowTests.Total;
+Console.WriteLine($"Tests={totalTests} Passed={totalTests-failures} Failed={failures}; LiveDatabaseWrites=0");
 return failures==0?0:1;
 
 sealed class Fixture : IAsyncDisposable

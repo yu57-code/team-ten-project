@@ -17,10 +17,16 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
-from deid_rules import find_medical_terms, normalize_for_compare
-from pii_block_detector import Detector, to_blocks
+from deid_diagnostics import diagnostics, failure, location
+from expected_pii import load_expected_pii
+from deid_rules import (
+    CLINICAL_WEAK_ENTITIES, MASK_ENTITIES, MEDICAL_MEASUREMENT,
+    find_medical_terms, is_name_initial, normalize_for_compare,
+)
+from pii_block_detector import Detector, Layout, to_blocks
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -34,12 +40,105 @@ FINAL_SCHEMA = "deid_ocr/v1"
 # 1. 已知個資殘留檢查
 # =====================================================
 
-def find_known_residue(texts, known_values):
+def json_string_values(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from json_string_values(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from json_string_values(child)
+
+
+def single_mrn_tokens(text):
+    return re.findall(r"\w+", unicodedata.normalize("NFKC", text).lower())
+
+
+GENERATED_JSON_KEYS = frozenset("""
+    schema_version source_type source_file page_count image_size width height
+    deid_method deid_status review_status cloud_upload_allowed verification
+    passed_automated_checks checks name passed redacted_region_count redacted_entity_counts
+    medical_retention expected_terms retained_terms original_block_count reocr_block_count
+    pages page image_file blocks block_id text bbox confidence review_items
+    mask_id region type reasons entity_types terms
+""".split())
+GENERATED_JSON_NUMBERS = frozenset("""
+    page page_count width height confidence redacted_region_count expected_terms
+    retained_terms original_block_count reocr_block_count
+""".split())
+GENERATED_JSON_CHECK_NAMES = frozenset("""
+    image_redaction_checks no_known_pii_in_reocr_text no_text_inside_masked_regions
+    no_pii_detected_on_rescan no_known_pii_in_final_json all_pages_passed_automated_checks
+    no_known_pii_across_pages no_known_pii_in_merged_json
+""".split())
+
+
+def mrn_json_content(value, *, numeric, key=None):
+    """Remove only known schema material. Keep user-derived strings and filenames searchable."""
+    marker = "\u03a9"
+    if isinstance(value, dict):
+        if key == "redacted_entity_counts" and all(
+            name in MASK_ENTITIES and type(count) is int and count >= 0 for name, count in value.items()
+        ):
+            return marker
+        return [
+            [marker if name in GENERATED_JSON_KEYS else name,
+             mrn_json_content(child, numeric=numeric, key=name)]
+            for name, child in value.items()
+        ]
+    if isinstance(value, list):
+        if key in {"bbox", "region"} and len(value) == 4 and all(type(n) is int for n in value):
+            return marker
+        return [mrn_json_content(child, numeric=numeric, key=key) for child in value]
+    if type(value) in (int, float) and key in GENERATED_JSON_NUMBERS:
+        return marker
+    if type(value) is bool and key in {"passed", "passed_automated_checks", "cloud_upload_allowed"}:
+        return marker
+    if isinstance(value, str):
+        if key == "name" and value in GENERATED_JSON_CHECK_NAMES:
+            return marker
+        if key == "block_id" and re.fullmatch(r"(?:p[0-9]+_)?block_[0-9]+", value):
+            return marker
+        if key == "mask_id" and re.fullmatch(r"mask_[0-9]+", value):
+            return marker
+        if (key, value) in {
+            ("schema_version", "deid_ocr/v1"), ("source_type", "pdf"), ("source_type", "image"),
+            ("deid_method", "presidio_ocr_bbox_opaque_black_box"),
+            ("deid_status", "AUTO_REDACTED_PENDING_REVIEW"), ("review_status", "PENDING_REVIEW"),
+        }:
+            return marker
+        if numeric and key == "text" and MEDICAL_MEASUREMENT.fullmatch(value):
+            return marker
+    return value
+
+
+def numeric_mrn_matches(value, texts, normalized_text):
+    """A match is excluded only when contained in one complete labeled measurement."""
+    chunks = [normalize_for_compare(text) for text in texts]
+    excluded = []
+    if "".join(chunks) == normalized_text:
+        offset = 0
+        for raw, chunk in zip(texts, chunks):
+            end = offset + len(chunk)
+            if MEDICAL_MEASUREMENT.fullmatch(raw):
+                excluded.append((offset, end))
+            offset = end
+    return [
+        match.start() for match in re.finditer(r"(?=" + re.escape(value) + r")", normalized_text)
+        if not any(left <= match.start() and match.start() + len(value) <= right
+                   for left, right in excluded)
+    ]
+
+
+def find_known_residue(texts, known_values, *, on_hit=None, serialized_json=False):
     """
     回傳殘留的 (個資類型, 比對方式)，不回傳個資內容。
     """
 
     normalized_text = normalize_for_compare("".join(texts))
+    json_payload = json.loads(texts[0]) if serialized_json else None
+    filtered_json = {}
 
     words = {
         normalize_for_compare(word)
@@ -51,12 +150,40 @@ def find_known_residue(texts, known_values):
 
     for item in known_values:
 
-        value = normalize_for_compare(item["value"])
-
-        if len(value) < 2:
+        if item["entity_type"] == "STUDY_ID":
             continue
 
-        if item["kind"] == "name_part" and value.isascii():
+        value = normalize_for_compare(item["value"])
+
+        initial = item["entity_type"] == "PATIENT_NAME" and is_name_initial(item["value"])
+        if not value or (len(value) == 1 and item["entity_type"] != "MRN" and not initial):
+            continue
+
+        short_mrn = item["entity_type"] == "MRN" and value.isascii() and len(value) <= 4
+        numeric = short_mrn and value.isdecimal()
+        match_offsets = None
+        if (item["entity_type"] == "PHONE_NUMBER" and value.isdecimal() and len(value) <= 3
+                and isinstance(json_payload, dict) and json_payload.get("schema_version") == FINAL_SCHEMA
+                and isinstance(json_payload.get("blocks"), list)):
+            scope = "short_phone"
+            if scope not in filtered_json:
+                content = mrn_json_content(json_payload, numeric=False)
+                filtered_json[scope] = normalize_for_compare(json.dumps(content, ensure_ascii=False))
+            hit = value in filtered_json[scope]
+        elif len(value) == 1:
+            values = json_string_values(json_payload) if serialized_json else texts
+            hit = any(value in single_mrn_tokens(text) and not (
+                numeric and MEDICAL_MEASUREMENT.fullmatch(text)
+            ) for text in values)
+        elif short_mrn and isinstance(json_payload, dict) and json_payload.get("schema_version") == FINAL_SCHEMA:
+            if numeric not in filtered_json:
+                filtered = mrn_json_content(json_payload, numeric=numeric)
+                filtered_json[numeric] = normalize_for_compare(json.dumps(filtered, ensure_ascii=False))
+            hit = value in filtered_json[numeric]
+        elif numeric:
+            match_offsets = numeric_mrn_matches(value, texts, normalized_text)
+            hit = bool(match_offsets)
+        elif item["kind"] == "name_part" and value.isascii():
             # 英文姓名片段需比對完整單字，避免 Lee ⊂ Sleep 誤判
             hit = value in words
         else:
@@ -67,8 +194,93 @@ def find_known_residue(texts, known_values):
                 "entity_type": item["entity_type"],
                 "kind": item["kind"],
             })
+            if on_hit is not None:
+                on_hit(item, value, normalized_text, match_offsets)
 
     return residue
+
+
+def residue_positions(texts, positions, value, kind, normalized_text, match_offsets=None):
+    if positions is None:
+        return []
+    if kind == "name_part" and value.isascii():
+        return [[pos] for text, pos in zip(texts, positions)
+                if any(normalize_for_compare(word) == value for word in re.findall(r"[A-Za-z]+", text))]
+
+    chunks = [normalize_for_compare(text) for text in texts]
+    # Whole-string NFKC can compose across block boundaries. Keep such hits
+    # without coordinates rather than infer an incorrect character mapping.
+    if "".join(chunks) != normalized_text:
+        return []
+    spans = []
+    offset = 0
+    for chunk, pos in zip(chunks, positions):
+        if chunk:
+            spans.append((offset, offset + len(chunk), pos))
+        offset += len(chunk)
+    if match_offsets is None:
+        match_offsets = (match.start() for match in re.finditer(r"(?=" + re.escape(value) + r")", normalized_text))
+    return [[pos for start, end, pos in spans
+             if end > offset and start < offset + len(value)]
+            for offset in match_offsets]
+
+
+def check_known_residue(texts, known_values, positions, name, stage, default_reason, failures,
+                        *, serialized_json=False, clinical_texts=None):
+    if clinical_texts is not None:
+        return check_known_residue(
+            texts, [item for item in known_values if item["entity_type"] not in CLINICAL_WEAK_ENTITIES],
+            positions, name, stage, default_reason, failures, serialized_json=serialized_json,
+        ) + check_known_residue(
+            clinical_texts, [item for item in known_values if item["entity_type"] in CLINICAL_WEAK_ENTITIES],
+            positions, name, stage, default_reason, failures, serialized_json=serialized_json,
+        )
+
+    def record(item, value, normalized_text, match_offsets):
+        if len(value) == 1 and positions is not None:
+            groups = [[pos] for text, pos in zip(texts, positions)
+                      if value in single_mrn_tokens(text)
+                      and not (value.isascii() and value.isdecimal() and MEDICAL_MEASUREMENT.fullmatch(text))]
+        else:
+            groups = residue_positions(texts, positions, value, item["kind"], normalized_text, match_offsets)
+        for group in groups or [[]]:
+            reason = default_reason
+            scope = "SERIALIZED_JSON" if serialized_json else "UNKNOWN"
+            if group:
+                scope = "SINGLE_BLOCK"
+                if len(group) > 1:
+                    pages = {pos["page_number"] for pos in group} - {None}
+                    cross_page = len(pages) > 1
+                    scope = "CROSS_PAGE" if cross_page else "CROSS_BLOCK"
+                    reason = f"KNOWN_VALUE_{scope}_MATCH"
+            first = group[0] if len(group) == 1 else location(
+                {}, None, "REOCR" if group else "UNKNOWN"
+            )
+            failures.append(failure(
+                stage, reason, f"verification.{name}",
+                **first, entity_type=item["entity_type"], match_scope=scope,
+                known_value_source=item.get("known_value_source", "UNKNOWN"),
+                expected_pii_sources=item.get("sources", []),
+                normalized_length=len(value), numeric_only=value.isdecimal(),
+                source_spans=group,
+            ))
+
+    return find_known_residue(texts, known_values, on_hit=record, serialized_json=serialized_json)
+
+
+def clinical_page_texts(raw_blocks):
+    blocks = to_blocks(raw_blocks)
+    if len(blocks) != len(raw_blocks):
+        return [block["text"] for block in raw_blocks]
+    layout = Layout(blocks)
+    return [layout.clinical_scan_text(block) for block in blocks]
+
+
+def clinical_json_text(payload, texts):
+    return json.dumps({
+        **payload,
+        "blocks": [{**block, "text": text} for block, text in zip(payload["blocks"], texts, strict=True)],
+    }, ensure_ascii=False)
 
 
 # =====================================================
@@ -115,18 +327,38 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     blocks = to_blocks(reocr["blocks"])
     texts = [block["text"] for block in blocks]
 
-    known_values = list(plan["known_values"]) + list(extra_known_values or [])
+    known_values = [
+        {**item, "known_value_source": source}
+        for items, source in ((plan["known_values"], "MASK_PLAN"), (extra_known_values or [], "EXPECTED_PII"))
+        for item in items
+    ]
+    positions = [location(block, page, "REOCR") for block in blocks]
+    positions_by_id = {pos["block_id"]: pos for pos in positions}
+    layout, detections, review_items, _ = Detector(
+        service, page_number=page, stage="redacted_reocr"
+    ).detect(blocks)
+    clinical_texts = [layout.clinical_scan_text(block, detections) for block in blocks]
 
     checks = []
+    failures = []
 
     # (1) 圖片遮蔽
     checks.append({
         "name": "image_redaction_checks",
         "passed": bool(report["checks"]) and all(c["passed"] for c in report["checks"]),
     })
+    if not checks[-1]["passed"]:
+        image_failures = report.get("diagnostics", {}).get("failures")
+        failures.extend(image_failures or [failure(
+            "IMAGE_REDACTION", "IMAGE_REDACTION_CHECK_FAILED", "verification.image_redaction_checks",
+            page_number=page,
+        )])
 
     # (2) 已知個資殘留
-    residue = find_known_residue(texts, known_values)
+    residue = check_known_residue(
+        texts, known_values, positions, "no_known_pii_in_reocr_text",
+        "PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
+    )
 
     checks.append({
         "name": "no_known_pii_in_reocr_text",
@@ -136,6 +368,10 @@ def verify(plan, report, reocr, service, extra_known_values=None,
 
     # (3) 遮蔽區域內不應有文字
     inside = text_inside_masks(blocks, report["masks"])
+    failures.extend(failure(
+        "PAGE_VERIFICATION", "TEXT_INSIDE_MASK", "verification.no_text_inside_masked_regions",
+        **positions_by_id[item["block_id"]], mask_id=item["mask_id"],
+    ) for item in inside)
 
     checks.append({
         "name": "no_text_inside_masked_regions",
@@ -144,7 +380,17 @@ def verify(plan, report, reocr, service, extra_known_values=None,
     })
 
     # (4) 以相同規則重新掃描
-    _, detections, review_items, _ = Detector(service).detect(blocks)
+    for detection in detections:
+        method = detection["detection_method"]
+        reason = "LABEL_FALLBACK_MATCH" if method == "label_fallback" else "PRESIDIO_RESCAN_MATCH"
+        failures.append(failure(
+            "PAGE_VERIFICATION", reason, detection["rule_id"],
+            **{key: detection[key] for key in (
+                "page_number", "block_id", "bbox", "coordinate_source", "entity_type",
+                "ocr_confidence", "score", "score_source", "detection_method",
+                "recognizer_name", "source_spans",
+            )},
+        ))
 
     rescan = sorted({
         (detection["block_id"], detection["entity_type"])
@@ -188,7 +434,11 @@ def verify(plan, report, reocr, service, extra_known_values=None,
         # (6) 最終 JSON 序列化後再檢查一次
         serialized = json.dumps(final, ensure_ascii=False)
 
-        final_residue = find_known_residue([serialized], known_values)
+        final_residue = check_known_residue(
+            [serialized], known_values, None, "no_known_pii_in_final_json",
+            "PAGE_FINAL_JSON", "PAGE_FINAL_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
+            clinical_texts=[clinical_json_text(final, clinical_texts)],
+        )
 
         checks.append({
             "name": "no_known_pii_in_final_json",
@@ -206,6 +456,13 @@ def verify(plan, report, reocr, service, extra_known_values=None,
         "checks": checks,
         "medical_retention": medical,
         "review_items": review,
+        # Private diagnostics: keep detected text out of checks and the published JSON.
+        "rescan_detections": detections,
+        "page_number": page,
+        "image_size": reocr.get("image_size"),
+        "diagnostics": diagnostics(
+            checks, failures, not_run=() if privacy_passed else ("no_known_pii_in_final_json",)
+        ),
         "final": final,
     }
 
@@ -217,11 +474,12 @@ def build_review_items(plan, report, rescan_review_items, missing_terms):
 
     items = []
 
-    masks_by_block = {mask["block_id"]: mask for mask in report["masks"]}
-
     for mask in plan["masks"]:
         if mask["needs_review"]:
-            rect = masks_by_block.get(mask["block_id"], {}).get("rect", mask["bbox"])
+            applied = [item["rect"] for item in report["masks"]
+                       if item.get("mask_id") == mask["mask_id"] and item.get("block_id") == mask["block_id"]
+                       and item.get("bbox", mask["bbox"]) == mask["bbox"] and "rect" in item]
+            rect = applied[0] if len(applied) == 1 else mask["bbox"]
             items.append({
                 "type": "MASKED_REGION",
                 "mask_id": mask["mask_id"],
@@ -323,7 +581,8 @@ def build_final_json(plan, report, reocr, blocks, checks, review, medical,
 # 4. 本機私密紀錄整併
 # =====================================================
 
-def write_private_record(record_path, source_file, pages, remove_paths, merge_checks=None):
+def write_private_record(record_path, source_file, pages, remove_paths, merge_checks=None,
+                         merge_diagnostics=None):
     """
     驗證通過後，將遮蔽計畫（含原始個資）、遮蔽報告與驗證報告整併為一份本機紀錄，
     並刪除流程暫存檔（重新 OCR 原始結果、單頁最終 JSON 等，內容已在最終 JSON 中）。
@@ -340,6 +599,7 @@ def write_private_record(record_path, source_file, pages, remove_paths, merge_ch
 
     if merge_checks is not None:
         record["cross_page_checks"] = merge_checks
+        record["cross_page_diagnostics"] = merge_diagnostics
 
     record_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -353,14 +613,14 @@ def write_private_record(record_path, source_file, pages, remove_paths, merge_ch
             path.unlink()
             removed += 1
 
-    print(f"本機私密紀錄（已整併 {removed} 個暫存檔）：{record_path}")
+    print(f"本機私密紀錄已保存（已整併 {removed} 個暫存檔）")
 
 
 # =====================================================
 # 5. 多頁 PDF：合併各頁結果並跨頁檢查
 # =====================================================
 
-def merge_pages(page_finals, plans, source_file):
+def merge_pages(page_finals, plans, source_file, extra_known_values=None):
     """
     page_finals / plans：各頁驗證通過的最終 JSON 與遮蔽計畫（依頁碼排序）。
 
@@ -368,11 +628,19 @@ def merge_pages(page_finals, plans, source_file):
     因此以所有頁的已知個資，再檢查一次全部頁面的文字。
     """
 
-    known_values = [item for plan in plans for item in plan["known_values"]]
-
-    texts = [block["text"] for final in page_finals for block in final["blocks"]]
-
-    residue = find_known_residue(texts, known_values)
+    known_values = [{**item, "known_value_source": "MASK_PLAN"}
+                    for plan in plans for item in plan["known_values"]]
+    known_values += [{**item, "known_value_source": "EXPECTED_PII"}
+                     for item in (extra_known_values or [])]
+    blocks = [block for final in page_finals for block in final["blocks"]]
+    texts = [block["text"] for block in blocks]
+    clinical_texts = [text for final in page_finals for text in clinical_page_texts(final["blocks"])]
+    positions = [location(block, block.get("page"), "REOCR") for block in blocks]
+    failures = []
+    residue = check_known_residue(
+        texts, known_values, positions, "no_known_pii_across_pages",
+        "CROSS_PAGE_VERIFICATION", "KNOWN_VALUE_MATCH", failures, clinical_texts=clinical_texts,
+    )
 
     checks = [
         {
@@ -388,9 +656,15 @@ def merge_pages(page_finals, plans, source_file):
         },
     ]
 
-    merged = None
+    if not checks[0]["passed"]:
+        failures.append(failure(
+            "CROSS_PAGE_VERIFICATION", "PAGE_AUTOMATED_CHECKS_FAILED",
+            "verification.all_pages_passed_automated_checks",
+        ))
 
-    if all(check["passed"] for check in checks):
+    merged = None
+    merge_ready = all(check["passed"] for check in checks)
+    if merge_ready:
 
         entity_counts = {}
 
@@ -437,8 +711,11 @@ def merge_pages(page_finals, plans, source_file):
             ],
         }
 
-        final_residue = find_known_residue(
-            [json.dumps(merged, ensure_ascii=False)], known_values
+        final_residue = check_known_residue(
+            [json.dumps(merged, ensure_ascii=False)], known_values, None,
+            "no_known_pii_in_merged_json", "MERGED_JSON",
+            "MERGED_JSON_KNOWN_VALUE_MATCH", failures, serialized_json=True,
+            clinical_texts=[clinical_json_text(merged, clinical_texts)],
         )
 
         checks.append({
@@ -450,7 +727,17 @@ def merge_pages(page_finals, plans, source_file):
         if final_residue:
             merged = None
 
-    return {"checks": checks, "final": merged}
+    return {
+        "checks": checks,
+        "diagnostics": diagnostics(
+            checks, failures, not_run=() if merge_ready else ("no_known_pii_in_merged_json",)
+        ),
+        "page_image_sizes": [
+            {"page_number": index, "image_size": final.get("image_size")}
+            for index, final in enumerate(page_finals, start=1)
+        ],
+        "final": merged,
+    }
 
 
 def main_merge(args):
@@ -463,11 +750,9 @@ def main_merge(args):
         print("❌ --merge-pages 與 --merge-plans 數量不一致")
         sys.exit(2)
 
-    result = merge_pages(
-        [load(path) for path in args.merge_pages],
-        [load(path) for path in args.merge_plans],
-        args.source_file,
-    )
+    plans = [load(path) for path in args.merge_plans]
+    extra = expected_for_plans(getattr(args, "expected_pii", None), plans)
+    result = merge_pages([load(path) for path in args.merge_pages], plans, args.source_file, extra)
 
     print("\n========== 多頁合併驗證結果 ==========")
 
@@ -486,6 +771,19 @@ def main_merge(args):
             except (json.JSONDecodeError, OSError):
                 pass
 
+        private_dir = args.merge_plans[0].parent
+        if args.private_record:
+            private_dir = args.private_record.parent
+        elif private_dir.name != "private":
+            private_dir = args.output.parent / "private"
+        report_path = private_dir / f"{args.output.stem}_merge_verification_report.json"
+        try:
+            private_dir.mkdir(parents=True, exist_ok=True)
+            with report_path.open("w", encoding="utf-8") as file:
+                json.dump({key: value for key, value in result.items() if key != "final"},
+                          file, ensure_ascii=False, indent=2)
+        except OSError:
+            print("MERGE_DIAGNOSTIC_WRITE_FAILED")
         print("\n❌ 跨頁驗證未通過：不產生最終去識別化 JSON，請人工確認")
         sys.exit(2)
 
@@ -493,7 +791,6 @@ def main_merge(args):
         json.dump(result["final"], file, ensure_ascii=False, indent=2)
 
     print(f"\n✅ 共 {result['final']['page_count']} 頁合併完成（狀態仍為 PENDING_REVIEW）")
-    print(f"最終去識別化 JSON：{args.output}")
 
     if args.private_record:
 
@@ -517,12 +814,27 @@ def main_merge(args):
             list(args.merge_pages) + list(args.merge_plans) + list(reports)
             + list(verifications) + list(args.merge_reocr or []),
             merge_checks=result["checks"],
+            merge_diagnostics=result["diagnostics"],
         )
 
 
 # =====================================================
 # 6. 主程式
 # =====================================================
+
+def expected_for_plans(path, plans):
+    try:
+        expected = load_expected_pii(path)
+        if "ocr_attempt_id" in expected and any(
+            Path(plan.get("source_ocr_json") or "").parent.name != expected["ocr_attempt_id"]
+            for plan in plans
+        ):
+            raise ValueError("INVALID_EXPECTED_PII_CONTRACT")
+        return expected["known_values"]
+    except ValueError:
+        print("INVALID_EXPECTED_PII_CONTRACT")
+        sys.exit(2)
+
 
 def main():
 
@@ -573,7 +885,7 @@ def main():
     report = load(args.report)
     reocr = load(args.reocr_json)
 
-    extra = load(args.expected_pii)["known_values"] if args.expected_pii else None
+    extra = expected_for_plans(args.expected_pii, [plan])
 
     result = verify(
         plan, report, reocr, PresidioService(), extra, args.source_type, args.page
@@ -581,10 +893,16 @@ def main():
 
     private_report = {key: value for key, value in result.items() if key != "final"}
 
-    args.verification_report.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(args.verification_report, "w", encoding="utf-8") as file:
-        json.dump(private_report, file, ensure_ascii=False, indent=2)
+    report_saved = False
+    try:
+        args.verification_report.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.verification_report, "w", encoding="utf-8") as file:
+            json.dump(private_report, file, ensure_ascii=False, indent=2)
+        report_saved = True
+    except OSError:
+        print("PAGE_DIAGNOSTIC_WRITE_FAILED")
+        if result["final"] is not None:
+            sys.exit(1)
 
     print("\n========== 重新 OCR 驗證結果 ==========")
 
@@ -615,14 +933,14 @@ def main():
                 pass
 
         print("\n❌ 驗證未通過：不產生最終去識別化 JSON，請人工確認")
-        print(f"驗證報告（本機）：{args.verification_report}")
+        if report_saved:
+            print("驗證報告已保存於私有目錄")
         sys.exit(2)
 
     with open(args.output, "w", encoding="utf-8") as file:
         json.dump(result["final"], file, ensure_ascii=False, indent=2)
 
     print("\n✅ 自動驗證通過（狀態仍為 PENDING_REVIEW，需人工確認後才可使用）")
-    print(f"最終去識別化 JSON：{args.output}")
 
     if args.private_record:
         write_private_record(
@@ -637,7 +955,7 @@ def main():
             [args.plan, args.report, args.reocr_json, args.verification_report],
         )
     else:
-        print(f"驗證報告（本機）：{args.verification_report}")
+        print("驗證報告已保存於私有目錄")
 
 
 if __name__ == "__main__":

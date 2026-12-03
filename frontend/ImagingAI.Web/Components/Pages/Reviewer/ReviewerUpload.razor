@@ -1,10 +1,12 @@
 @page "/reviewer/upload"
-@implements IDisposable
+@implements IAsyncDisposable
 @using ImagingAI.Web.Services.Api
 @inject IUploadService UploadService
+@inject ICaseService CaseService
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
+@inject IDialogService DialogService
 
 <PageTitle>上傳病例｜影像病例結構化平台</PageTitle>
 
@@ -49,14 +51,41 @@
                            @bind="_mrn" @bind:event="oninput" />
                 </div>
                 <div class="field">
-                    <label class="ia-label" for="report-type">報告類型</label>
-                    <select id="report-type" class="ia-field" @bind="_reportType">
-                        <option value="自動辨識">自動辨識</option>
-                        <option value="心導管檢查報告">心導管檢查報告</option>
-                        <option value="心臟超音波報告">心臟超音波報告</option>
-                        <option value="電腦斷層（CT）檢查報告">電腦斷層（CT）檢查報告</option>
-                        <option value="胸部 X 光檢查報告">胸部 X 光檢查報告</option>
-                    </select>
+                    <label class="ia-label" for="report-type-btn">報告類型</label>
+                    <div class="rt-dropdown">
+                        <button id="report-type-btn"
+                                type="button"
+                                class="ia-field rt-trigger"
+                                aria-haspopup="listbox"
+                                aria-expanded="@_reportTypeOpen"
+                                @onclick="ToggleReportTypeMenu">
+                            <span class="rt-value">@_reportType</span>
+                            <MudIcon Icon="@(_reportTypeOpen ? Icons.Material.Outlined.ExpandLess : Icons.Material.Outlined.ExpandMore)"
+                                     Class="rt-arrow" />
+                        </button>
+
+                        @if (_reportTypeOpen)
+                        {
+                            <div class="rt-backdrop" @onclick="() => _reportTypeOpen = false"></div>
+                            <ul class="rt-menu" role="listbox" aria-label="報告類型選項">
+                                @foreach (var option in AllReportTypeOptions)
+                                {
+                                    var isSelected = string.Equals(option, _reportType, StringComparison.Ordinal);
+                                    <li role="option" aria-selected="@isSelected">
+                                        <button type="button"
+                                                class="@(isSelected ? "rt-option is-selected" : "rt-option")"
+                                                @onclick="() => SelectReportType(option)">
+                                            <span>@option</span>
+                                            @if (isSelected)
+                                            {
+                                                <MudIcon Icon="@Icons.Material.Outlined.Check" Class="rt-check" />
+                                            }
+                                        </button>
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    </div>
                 </div>
             </div>
 
@@ -184,6 +213,12 @@
                         @onclick="() => _tracked = job" aria-label="@($"查看 {job.CaseId} 的處理進度")">
                     <span class="ia-mono job-id">@job.CaseId</span>
                     <span class="job-name">@JobDescription(job)</span>
+                    @if (job.CaseProgress is { } progress)
+                    {
+                        <StatusBadge Tone="StatusStyles.Tone(progress.Status)" Text="@progress.StatusLabel" />
+                    }
+                    else
+                    {
                     @switch (job.State)
                     {
                         case UploadJobState.Running:
@@ -204,6 +239,7 @@
                         default:
                             <StatusBadge Tone="BadgeTone.Err" Text="失敗" />
                             break;
+                    }
                     }
                 </button>
             }
@@ -226,14 +262,27 @@
 
             <ProcessSteps Items="StepViewBuilder.ForUpload(_tracked)" />
 
-            @if (_tracked.State == UploadJobState.PendingReview)
+            @if (_tracked.CaseProgress is { Status: CaseStatus.Processing or CaseStatus.Completed or CaseStatus.Closed } progress)
+            {
+                <p class="muted small" role="status">@progress.StatusLabel</p>
+            }
+
+            @if (_tracked.CaseProgress?.Status == CaseStatus.PendingReview || _tracked.State == UploadJobState.PendingReview)
             {
                 <div class="done-banner">
-                    <span>全部完成，已進入「待覆核」</span>
+                    <span>已進入「待覆核」</span>
                     <MudButton Href="@($"/reviewer/review/{_tracked.CaseId}")" Variant="Variant.Filled" Color="Color.Primary"
                                DropShadow="false" Class="ia-btn ia-btn--sm">
                         前往覆核
                     </MudButton>
+                </div>
+            }
+            else if (_tracked.CaseProgress is { } failed && IsFailed(failed))
+            {
+                <div class="dup-banner">
+                    <span role="status">@FailureReason(failed)</span>
+                    <MudButton Href="@ExceptionUrl(failed)" Variant="Variant.Outlined"
+                               Class="ia-btn ia-btn--sm">前往異常處理</MudButton>
                 </div>
             }
             else if (_tracked.State == UploadJobState.Duplicate)
@@ -259,19 +308,31 @@
 
     private readonly List<UploadFile> _selectedFiles = [];
     private List<UploadJob> _jobs = [];
+    private List<string> _dynamicReportTypes = [];
     private UploadJob? _tracked;
     private UploadConflictInfo? _conflictInfo;
 
     private string _mrn = string.Empty;
     private string _reportType = "自動辨識";
+    private bool _reportTypeOpen;
     private bool _dragOver;
     private bool _submitting;
+    private bool _disposed;
+    private readonly CancellationTokenSource _progressCancellation = new();
+    private Task? _progressLoop;
+    private readonly Queue<(UploadJob Job, CaseRecord Progress)> _pendingIssues = new();
+    private Task? _issueLoop;
+    private IDialogReference? _issueDialog;
 
     private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+
+    private IEnumerable<string> AllReportTypeOptions =>
+        new[] { "自動辨識" }.Concat(_dynamicReportTypes).Distinct(StringComparer.Ordinal);
 
     protected override async Task OnInitializedAsync()
     {
         UploadService.JobChanged += OnJobChanged;
+        await LoadReportTypesAsync();
         await LoadJobsAsync();
         _tracked = _jobs.FirstOrDefault(j => j.State == UploadJobState.Running) ?? _jobs.FirstOrDefault();
 
@@ -279,6 +340,112 @@
         {
             await UploadService.ResumeAsync(job.CaseId);
         }
+
+        if (!_disposed)
+            _progressLoop = PollProgressAsync(_progressCancellation.Token);
+    }
+
+    private async Task PollProgressAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                var jobs = _jobs.Where(job => job.CaseProgress is { } progress &&
+                    (progress.Status == CaseStatus.Processing || IsFailed(progress))).ToArray();
+                foreach (var job in jobs)
+                {
+                    var progress = await CaseService.GetCaseProgressAsync(job.CaseId, token);
+                    token.ThrowIfCancellationRequested();
+                    if (progress is not null)
+                    {
+                        var previous = job.CaseProgress;
+                        job.CaseProgress = progress;
+                        StateHasChanged();
+                        if (IsFailed(progress) && !IsSameFailure(previous, progress))
+                        {
+                            _pendingIssues.Enqueue(new(job, progress));
+                            if (_issueLoop is null || _issueLoop.IsCompleted)
+                                _issueLoop = ShowIssuesAsync(token);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task ShowIssuesAsync(CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested && _pendingIssues.TryDequeue(out var issue))
+            {
+                if (!_jobs.Contains(issue.Job) || !IsSameFailure(issue.Progress, issue.Job.CaseProgress))
+                    continue;
+
+                var progress = issue.Job.CaseProgress!;
+                var parameters = new DialogParameters<UploadIssueDialog>
+                {
+                    { x => x.CaseId, issue.Job.CaseId },
+                    { x => x.FileName, issue.Job.FileName },
+                    { x => x.Reason, FailureReason(progress) }
+                };
+                var dialog = await DialogService.ShowAsync<UploadIssueDialog>("病例處理異常", parameters,
+                    new DialogOptions { MaxWidth = MaxWidth.Small, FullWidth = true, CloseButton = true });
+                if (token.IsCancellationRequested)
+                {
+                    dialog.Close();
+                    return;
+                }
+
+                _issueDialog = dialog;
+                var result = await dialog.Result.WaitAsync(token);
+                _issueDialog = null;
+                if (result is { Canceled: false } && !token.IsCancellationRequested)
+                {
+                    Navigation.NavigateTo(ExceptionUrl(progress));
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private static bool IsFailed(CaseRecord progress) =>
+        progress.Status != CaseStatus.Duplicate &&
+        (progress.Status == CaseStatus.Exception || progress.StageState == StageState.Failed);
+
+    private static bool IsSameFailure(CaseRecord? previous, CaseRecord? current) =>
+        previous is not null && current is not null && IsFailed(previous) && IsFailed(current) &&
+        previous.Status == current.Status && previous.StageIndex == current.StageIndex &&
+        previous.StageState == current.StageState && previous.StatusLabel == current.StatusLabel &&
+        (previous.ExceptionId is null || current.ExceptionId is null || previous.ExceptionId == current.ExceptionId);
+
+    private static string FailureReason(CaseRecord progress) =>
+        string.IsNullOrWhiteSpace(progress.ExceptionReason) ? progress.StatusLabel : progress.ExceptionReason;
+
+    private static string ExceptionUrl(CaseRecord progress)
+    {
+        var url = $"/reviewer/exceptions?case={Uri.EscapeDataString(progress.CaseId)}";
+        return progress.ExceptionId is { Length: > 0 } id
+            ? $"{url}&exception={Uri.EscapeDataString(id)}"
+            : url;
+    }
+
+    private async Task LoadReportTypesAsync()
+    {
+        var types = await CaseService.GetReportTypesAsync();
+        _dynamicReportTypes = types.ToList();
+    }
+
+    private void ToggleReportTypeMenu() => _reportTypeOpen = !_reportTypeOpen;
+
+    private void SelectReportType(string option)
+    {
+        _reportType = option;
+        _reportTypeOpen = false;
     }
 
     private async Task LoadJobsAsync() => _jobs = (await UploadService.GetRecentJobsAsync(UserName)).ToList();
@@ -353,7 +520,7 @@
             var normalizedMrn = _mrn.Trim();
             var created = await UploadService.StartAsync(
                 new UploadRequest(_selectedFiles.ToList(), normalizedMrn, _reportType, UserName));
-            await LoadJobsAsync();
+            if (_disposed) return;
             _jobs = created.Concat(_jobs).DistinctBy(job => job.CaseId).ToList();
             _tracked = created.FirstOrDefault(job => job.State == UploadJobState.Running)
                        ?? created.FirstOrDefault();
@@ -361,7 +528,6 @@
             var duplicateJob = created.FirstOrDefault(job => job.State == UploadJobState.Duplicate);
             if (duplicateJob is not null)
             {
-                // 若後端在病歷號一致時以 HTTP 200 回傳 Duplicate 狀態，同步顯示情境 A 卡片
                 _conflictInfo = new UploadConflictInfo(
                     UploadConflictType.ExactDuplicate,
                     duplicateJob.FileName,
@@ -375,6 +541,7 @@
                 _selectedFiles.Clear();
                 _mrn = string.Empty;
             }
+            await LoadReportTypesAsync();
         }
         catch (UploadConflictException conflict)
         {
@@ -447,10 +614,23 @@
 
     private void OnJobChanged(UploadJob job)
     {
-        if (_jobs.Any(j => j.CaseId == job.CaseId))
+        _ = InvokeAsync(async () =>
         {
-            _ = InvokeAsync(StateHasChanged);
-        }
+            if (_disposed) return;
+            if (job.CaseProgress is not null && _submitting && _jobs.All(j => j.CaseId != job.CaseId))
+            {
+                _jobs.Insert(0, job);
+                _tracked = job;
+            }
+            else if (_jobs.All(j => j.CaseId != job.CaseId))
+            {
+                return;
+            }
+
+            if (job.State == UploadJobState.PendingReview)
+                await LoadReportTypesAsync();
+            if (!_disposed) StateHasChanged();
+        });
     }
 
     private static string FormatCaseLabel(string? caseId) =>
@@ -464,7 +644,16 @@
         ? $"{bytes / 1024d / 1024d:0.0} MB"
         : $"{Math.Max(1, bytes / 1024)} KB";
 
-    public void Dispose() => UploadService.JobChanged -= OnJobChanged;
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        UploadService.JobChanged -= OnJobChanged;
+        await _progressCancellation.CancelAsync();
+        _issueDialog?.Close();
+        if (_progressLoop is not null)
+            await _progressLoop;
+        _progressCancellation.Dispose();
+    }
 
     private sealed record UploadConflictInfo(
         UploadConflictType ConflictType,

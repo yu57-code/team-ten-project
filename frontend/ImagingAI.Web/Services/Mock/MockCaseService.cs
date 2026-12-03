@@ -50,6 +50,68 @@ public sealed class MockCaseService(MockDataStore store) : ICaseService
         }
     }
 
+    public Task<IReadOnlyList<PendingReviewSummary>> GetPendingReviewSummariesAsync()
+    {
+        lock (store.Sync)
+        {
+            IReadOnlyList<PendingReviewSummary> list = store.Cases
+                .Where(c => c.Status == CaseStatus.PendingReview)
+                .OrderByDescending(c => c.UploadedAt)
+                .Select(c => new PendingReviewSummary(
+                    CaseId: c.CaseId,
+                    MaskedMrn: c.MaskedMrn,
+                    ReportType: c.ReportType,
+                    Specialty: null,
+                    UploadedAt: c.UploadedAt,
+                    ResultCount: 0,
+                    HasLowConfidence: false))
+                .ToList();
+            return Task.FromResult(list);
+        }
+    }
+
+    public Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
+    {
+        lock (store.Sync)
+        {
+            var completed = store.Cases
+                .Where(c => c.Status == CaseStatus.Completed)
+                .OrderByDescending(c => c.UploadedAt)
+                .Select(c =>
+                {
+                    store.Reviews.TryGetValue(c.CaseId, out var detail);
+                    var fields = detail?.RequiredFields
+                        .Select(f => new StructuredFieldItem(f.Label, f.Value, false))
+                        .ToList() ?? [];
+
+                    return new ArchivedCaseViewModel(
+                        CaseId: c.CaseId,
+                        MedicalRecordNumber: c.MaskedMrn,
+                        ReportType: c.ReportType,
+                        ArchivedAt: c.UploadedAt,
+                        ReviewedBy: "醫療/資料審核人員",
+                        IsFhirSynced: true,
+                        Fields: fields,
+                        FhirJson: "{}");
+                })
+                .ToList();
+
+            return Task.FromResult<IReadOnlyList<ArchivedCaseViewModel>>(completed);
+        }
+    }
+
+    public Task<IReadOnlyList<string>> GetReportTypesAsync()
+    {
+        lock (store.Sync)
+        {
+            IReadOnlyList<string> types = store.ReportTypes
+                .Where(r => r.IsActive)
+                .Select(r => r.NameZh)
+                .ToList();
+            return Task.FromResult(types);
+        }
+    }
+
     public Task<CaseReviewDetail?> GetReviewAsync(string? caseId)
     {
         lock (store.Sync)

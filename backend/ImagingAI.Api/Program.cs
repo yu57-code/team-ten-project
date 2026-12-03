@@ -10,6 +10,11 @@ using ImagingAI.Api.Services.AdminUsers;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddDataProtection();
+if (builder.Environment.IsDevelopment() && builder.Configuration.GetValue<bool>("Ocr:Enabled"))
+{
+    builder.Services.AddSingleton<IExtractedFieldsStore, PrivateJsonFieldsStore>();
+    builder.Services.AddHostedService<PdfOcrWorker>();
+}
 
 builder.Services.AddDbContext<ImagingAiDbContext>(options =>
     options.UseNpgsql(
@@ -76,6 +81,10 @@ builder.Services.AddScoped<IMrnCorrectionAccess>(services => services.GetRequire
 builder.Services.AddScoped<IMrnCorrectionRepository, NpgsqlMrnCorrectionRepository>();
 builder.Services.AddScoped<IProtectedMrnCorrectionStore, ProtectedMrnCorrectionStore>();
 builder.Services.AddScoped<MrnCorrectionService>();
+builder.Services.AddScoped<IMrnWorkflowRepository, MrnWorkflowRepository>();
+builder.Services.AddScoped<MrnSourceCheckpoint>();
+builder.Services.AddScoped<MrnRevalidationService>();
+builder.Services.AddScoped<MrnResumeService>();
 
 // ==========================================
 // 新增：待覆核 API 服務
@@ -83,6 +92,8 @@ builder.Services.AddScoped<MrnCorrectionService>();
 
 // Scoped：使用 EF Core DbContext 查詢 PostgreSQL
 builder.Services.AddScoped<ReviewService>();
+builder.Services.AddScoped<OcrReviewService>();
+builder.Services.AddScoped<DashboardService>();
 
 // ==========================================
 // 2. 建立應用程式

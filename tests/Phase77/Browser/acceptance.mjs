@@ -367,8 +367,16 @@ try {
    await fill("#admin-create-password",pass);await clickText("儲存");
    await wait(()=>otp!==null,"OTP delivered to the signed-in administrator fixture");
    await wait(()=>p.ev("!!document.querySelector('#admin-create-otp')"),"proxied Step-up OTP prompt");
+   await wait(()=>p.ev("[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='儲存' && !b.disabled)"),
+      "Step-up submit ready");
    await fill("#admin-create-otp",otp);await clickText("儲存");
-   await wait(()=>p.ev("document.body.innerText.includes('未能確認操作結果')"),"edit reaches unavailable isolated write store");
+   try {
+      await wait(()=>p.ev("document.body.innerText.includes('未能確認操作結果')"),"edit reaches unavailable isolated write store");
+   } catch (error) {
+      const statuses = await p.ev("window.adminWriteStatuses.filter(r=>r.url==='/api/admin/users/2/step-up' || r.url==='/api/admin/users/2/security')");
+      console.log("Management response statuses",JSON.stringify(statuses));
+      throw error;
+   }
    assert.deepEqual(await p.ev(`window.adminWriteStatuses.filter(r=>r.url==='/api/admin/users/2/step-up' ||
       r.url==='/api/admin/users/2/security').map(r=>[r.url,r.status])`),[
       ["/api/admin/users/2/step-up",403],["/api/admin/users/2/step-up",204],

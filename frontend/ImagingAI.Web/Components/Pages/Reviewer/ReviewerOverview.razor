@@ -1,5 +1,5 @@
 @page "/reviewer"
-@implements IDisposable
+@implements IAsyncDisposable
 @inject ICaseService CaseService
 @inject IUploadService UploadService
 @inject IAuthService Auth
@@ -25,13 +25,13 @@
 {
     <section class="ia-stats">
         <StatCard Label="待覆核" Value="@_stats.PendingReview.ToString()" ValueColor="#5B2BB5"
-                  Note="已通過結構化資料驗證" Href="/reviewer/review" />
+                  Note="等待人工覆核" Href="/reviewer/review" />
         <StatCard Label="異常佇列待處理" Value="@_stats.OpenExceptions.ToString()" ValueColor="#B91C1C"
                   Note="@($"{_stats.ExceptionCategoryCount} 類異常・{_stats.ExceptionsAssignedToMe} 件指派給我")" Href="/reviewer/exceptions" />
         <StatCard Label="處理中" Value="@_stats.Processing.ToString()" ValueColor="#1E40AF"
                   Note="@($"地端 OCR {_stats.ProcessingLocal}・雲端解析 {_stats.ProcessingCloud}")" />
-        <StatCard Label="今日已寫入 FHIR" Value="@_stats.WrittenToFhirToday.ToString()" ValueColor="#14653A"
-                  Note="TW Core 驗證通過後寫入" />
+        <StatCard Label="今日已產生 FHIR Bundle" Value="@_stats.WrittenToFhirToday.ToString()" ValueColor="#14653A"
+                  Note="FHIR 轉換與寫入（Server 寫入未啟用）" />
     </section>
 }
 
@@ -39,10 +39,10 @@
     @* ---------- 病例處理進度表 ---------- *@
     <section class="ia-card cases">
         <div class="cases-head">
-            <h2 class="ia-card-title">病例處理進度</h2>
+            <h2 id="overview-cases-title" class="ia-card-title">病例處理進度</h2>
             <FilterChips TValue="CaseFilter" Options="FilterOptions" @bind-Value="_filter" AriaLabel="依狀態篩選" />
         </div>
-        <div class="ia-table-wrap">
+        <div class="ia-table-wrap cases-table-scroll" role="region" aria-labelledby="overview-cases-title" tabindex="0">
             <table class="ia-table">
                 <thead>
                     <tr>
@@ -118,7 +118,7 @@
                 </MudButton>
             }
 
-            <p class="progress-note">結構化資料驗證完成後自動進入「待覆核」，任何階段失敗會轉入異常佇列。</p>
+            <p class="progress-note">地端處理完成後進入「待覆核」，處理異常可在異常佇列查看。</p>
         }
     </section>
 </div>
@@ -140,6 +140,9 @@
     private CaseRecord? _selected;
     private CaseFilter _filter = CaseFilter.All;
     private string _keyword = string.Empty;
+    private readonly CancellationTokenSource _lifetime = new();
+    private Task? _refreshLoop;
+    private bool _refreshing;
 
     private IEnumerable<CaseRecord> FilteredCases => (_cases ?? [])
         .Where(c => _filter switch
@@ -156,30 +159,64 @@
 
     protected override async Task OnInitializedAsync()
     {
-        await LoadAsync();
-        _selected = _cases?.FirstOrDefault(c => c.Status == CaseStatus.PendingReview) ?? _cases?.FirstOrDefault();
+        var token = _lifetime.Token;
+        await RefreshAsync(token);
+        if (token.IsCancellationRequested) return;
 
-        // 處理中的病例進度更新時，自動刷新畫面
         UploadService.JobChanged += OnJobChanged;
+        _refreshLoop = RefreshPeriodicallyAsync(token);
     }
 
-    private async Task LoadAsync()
+    private async Task LoadAsync(CancellationToken token)
     {
         var userName = Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
-        _cases = await CaseService.GetCasesAsync();
-        _stats = await CaseService.GetDashboardStatsAsync(userName);
+        var cases = await CaseService.GetCasesAsync().WaitAsync(token);
+        var stats = await CaseService.GetDashboardStatsAsync(userName).WaitAsync(token);
+        token.ThrowIfCancellationRequested();
 
-        if (_selected is not null)
+        _cases = cases;
+        _stats = stats;
+        _selected = cases.FirstOrDefault(c => c.CaseId == _selected?.CaseId)
+            ?? cases.FirstOrDefault(c => c.Status == CaseStatus.PendingReview)
+            ?? cases.FirstOrDefault();
+    }
+
+    private async Task RefreshPeriodicallyAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        try
         {
-            _selected = _cases.FirstOrDefault(c => c.CaseId == _selected.CaseId) ?? _selected;
+            while (await timer.WaitForNextTickAsync(token))
+                await RefreshAsync(token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task RefreshAsync(CancellationToken token)
+    {
+        if (_refreshing || token.IsCancellationRequested) return;
+        _refreshing = true;
+        try
+        {
+            await LoadAsync(token);
+            StateHasChanged();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            _refreshing = false;
         }
     }
 
-    private void OnJobChanged(UploadJob job) => _ = InvokeAsync(async () =>
-    {
-        await LoadAsync();
-        StateHasChanged();
-    });
+    private void OnJobChanged(UploadJob job) => _ = InvokeAsync(() =>
+        _lifetime.IsCancellationRequested ? Task.CompletedTask : RefreshAsync(_lifetime.Token));
 
-    public void Dispose() => UploadService.JobChanged -= OnJobChanged;
+    public async ValueTask DisposeAsync()
+    {
+        UploadService.JobChanged -= OnJobChanged;
+        await _lifetime.CancelAsync();
+        if (_refreshLoop is not null)
+            await _refreshLoop;
+        _lifetime.Dispose();
+    }
 }

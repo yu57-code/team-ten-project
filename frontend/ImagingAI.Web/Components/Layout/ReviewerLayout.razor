@@ -25,6 +25,7 @@
 @code {
     private IReadOnlyList<NavItem> _items = [];
     private DevAuthStateProvider? _trustedState;
+    private INavBadgeService? _badges;
     private bool _realMode;
     private bool _disposed;
 
@@ -50,8 +51,24 @@
             _trustedState.AuthenticationStateChanged += OnIdentityChanged;
         }
 
-        var counts = _realMode ? default : await Services.GetRequiredService<INavBadgeService>()
-            .GetReviewerCountsAsync();
+        if (!_realMode)
+        {
+            _badges = Services.GetRequiredService<INavBadgeService>();
+            _badges.OnChange += OnBadgesChanged;
+        }
+        await RefreshNavItemsAsync();
+    }
+
+    private void OnBadgesChanged() => _ = InvokeAsync(async () =>
+    {
+        if (_disposed) return;
+        await RefreshNavItemsAsync();
+        if (!_disposed) StateHasChanged();
+    });
+
+    private async Task RefreshNavItemsAsync()
+    {
+        var counts = _badges is null ? null : await _badges.GetReviewerCountsAsync();
 
         _items =
         [
@@ -78,5 +95,7 @@
         _disposed = true;
         if (_trustedState is not null)
             _trustedState.AuthenticationStateChanged -= OnIdentityChanged;
+        if (_badges is not null)
+            _badges.OnChange -= OnBadgesChanged;
     }
 }

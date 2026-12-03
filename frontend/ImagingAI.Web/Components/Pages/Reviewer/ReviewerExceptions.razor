@@ -1,8 +1,11 @@
 @page "/reviewer/exceptions"
+@implements IAsyncDisposable
 
 @inject IExceptionService ExceptionService
 @inject IAuthService Auth
 @inject ISnackbar Snackbar
+@inject NavigationManager Navigation
+@inject IDialogService DialogService
 
 <PageTitle>異常佇列｜影像病例結構化平台</PageTitle>
 
@@ -19,7 +22,7 @@
 {
     <MudProgressLinear Indeterminate="true" Color="Color.Primary" />
 }
-else if (_items.Count == 0)
+else if (_items.Count == 0 && _selected is null)
 {
     <div class="ia-card empty-card">
         <MudIcon Icon="@Icons.Material.Outlined.TaskAlt"
@@ -44,7 +47,7 @@ else
                 <button type="button"
                         disabled="@_busy"
                         class="@(item.Id == _selected?.Id ? "item is-on" : "item")"
-                        @onclick="() => Select(item)">
+                        @onclick="() => SelectAsync(item)">
 
                     <span class="item-top">
                         <span class="ia-mono muted">
@@ -102,7 +105,8 @@ else
                         </p>
                     </div>
 
-                    <MudButton Href="@($"/reviewer/review/{_selected.CaseId}")"
+                    <MudButton OnClick="OpenOriginalDocumentDialogAsync"
+                               Disabled="@(ExceptionService is not ImagingAI.Web.Services.Api.ApiExceptionService)"
                                Variant="Variant.Outlined"
                                Class="ia-btn">
                         檢視原始病歷與解析結果
@@ -115,26 +119,28 @@ else
 
                 @if (_selected.Code == "MRN_MISMATCH")
                 {
-                    <div class="reason">
-                        <MudButton OnClick="LoadMrnEvidenceAsync" Disabled="@(_evidenceLoading || _busy || _pendingCorrection is not null)" Variant="Variant.Outlined">
-                            @(_evidenceLoading ? "載入中…" : "查看 MRN 比對內容")
-                        </MudButton>
-                        @if (_evidenceError is not null)
-                        {
-                            <p role="alert">@_evidenceError</p>
-                        }
-                        @if (_mrnEvidence is not null)
-                        {
-                            <p><b>上傳 MRN：</b><span class="ia-mono">@_mrnEvidence.UploadedMrn</span></p>
-                            @foreach (var candidate in _mrnEvidence.Candidates)
-                            {
-                                <p><b>OCR MRN：</b><span class="ia-mono">@candidate.Value</span>
-                                    ｜第 @candidate.Page 頁｜信心分數 @candidate.Confidence.ToString("P1")
-                                    ｜區塊 @candidate.BlockId｜位置 @string.Join(", ", candidate.Bbox)</p>
-                            }
-                            <p class="muted small">OCR 候選尚未經人工確認；目前修正版本：@(_mrnEvidence.CurrentCorrectionVersion?.ToString() ?? "未提供")。</p>
-                        }
+                    <div class="reason" role="status">
+                        <b>病例處理進度：</b>@ExceptionText.CaseProcessingLabel(_selected.CaseProcessingStatus)
                     </div>
+                    @if (_progressError is not null)
+                    {
+                        <p role="alert">@_progressError</p>
+                    }
+                    @if (_revalidationError is not null)
+                    {
+                        <p role="alert">@_revalidationError</p>
+                    }
+                    @if (_evidenceError is not null)
+                    {
+                        <div class="reason">
+                            <p role="alert">@_evidenceError</p>
+                            <MudButton OnClick="LoadMrnEvidenceAsync"
+                                       Disabled="@(_evidenceLoading || _busy || _pendingCorrection is not null)"
+                                       Variant="Variant.Outlined">
+                                重新載入 MRN 比對內容
+                            </MudButton>
+                        </div>
+                    }
                 }
 
                 @* 驗證失敗位置 *@
@@ -198,7 +204,55 @@ else
                                     </td>
                                 </tr>
                             }
-                            @if (_selected.Comparisons.Count == 0)
+
+                            @if (_selected.Code == "MRN_MISMATCH" && _evidenceLoading)
+                            {
+                                <tr>
+                                    <td colspan="4" class="empty">正在載入 MRN 比對證據…</td>
+                                </tr>
+                            }
+                            else if (_selected.Code == "MRN_MISMATCH" && _mrnEvidence is not null)
+                            {
+                                @if (_mrnEvidence.Candidates.Count == 0)
+                                {
+                                    <tr>
+                                        <td class="strong">病歷號 (MRN)</td>
+                                        <td class="ia-mono muted">未擷取到候選值</td>
+                                        <td class="ia-mono">上傳輸入：@_mrnEvidence.UploadedMrn</td>
+                                        <td>
+                                            <StatusBadge Tone="BadgeTone.Err" Text="不一致" />
+                                        </td>
+                                    </tr>
+                                }
+                                else
+                                {
+                                    @foreach (var candidate in _mrnEvidence.Candidates)
+                                    {
+                                        <tr>
+                                            <td class="strong">病歷號 (MRN)</td>
+                                            <td class="ia-mono">
+                                                <div><b>@candidate.Value</b></div>
+                                                <div class="muted small">
+                                                    第 @candidate.Page 頁｜信心分數 @candidate.Confidence.ToString("P1")
+                                                </div>
+                                                @*<div class="muted small">
+                                                    位置 @string.Join(", ", candidate.Bbox)
+                                                </div>*@
+                                            </td>
+                                            <td class="ia-mono">
+                                                <div>上傳輸入：@_mrnEvidence.UploadedMrn</div>
+                                                <div class="muted small">
+                                                    修正版本：@(_mrnEvidence.CurrentCorrectionVersion?.ToString() ?? "未提供")
+                                                </div>
+                                            </td>
+                                            <td>
+                                                <StatusBadge Tone="BadgeTone.Err" Text="不一致 (MRN_MISMATCH)" />
+                                            </td>
+                                        </tr>
+                                    }
+                                }
+                            }
+                            else if (_selected.Comparisons.Count == 0)
                             {
                                 <tr>
                                     <td colspan="4" class="empty">尚無欄位比對明細</td>
@@ -249,9 +303,13 @@ else
                         </div>
                         <div class="fix-field">
                             <span class="ia-label">來源確認（請對照原始文件後勾選，不會自動填入 MRN）</span>
-                            @if (_mrnEvidence is null)
+                            @if (_evidenceLoading)
                             {
-                                <p class="muted small">請先查看 MRN 比對內容。</p>
+                                <p class="muted small">正在載入可核對的區塊來源…</p>
+                            }
+                            else if (_mrnEvidence is null)
+                            {
+                                <p class="muted small">尚未取得可核對的區塊來源。</p>
                             }
                             else
                             {
@@ -272,7 +330,7 @@ else
                         }
                         @if (_pendingCorrection is not null)
                         {
-                            <p role="alert">保存結果尚未確認；請按「儲存人工修正」重試原請求。切換病例會清除本頁草稿，切回後須先重新查看證據。</p>
+                            <p role="alert">保存結果尚未確認；請按「儲存人工修正」重試原請求。切換病例會清除本頁草稿。</p>
                         }
                     }
 
@@ -303,7 +361,7 @@ else
 
                     <div class="fix-actions">
                         <span class="muted small">
-                            目前僅開放 MRN 不一致的人工修正保存；重新驗證與無法處理尚未開放。
+                            目前僅開放 MRN 不一致的人工修正與重新驗證；無法處理尚未開放。
                         </span>
 
                         <div class="buttons">
@@ -321,12 +379,12 @@ else
                                            Color="Color.Primary"
                                            DropShadow="false"
                                            Class="ia-btn"
-                                           Disabled="true"
+                                           Disabled="@(!CanRevalidateMrn)"
                                            OnClick="RevalidateAsync">
-                                    重新驗證
+                                    @(_busy ? "驗證中…" : _pendingRevalidation is null ? "重新驗證" : "重試重新驗證")
                                 </MudButton>
                             }
-                            else
+                            else if (_selected.Status == ExceptionStatus.Pending)
                             {
                                 <MudButton Variant="Variant.Filled"
                                            Color="Color.Tertiary"
@@ -349,6 +407,12 @@ else
     [SupplyParameterFromQuery(Name = "case")]
     public string? CaseFromQuery { get; set; }
 
+    [SupplyParameterFromQuery(Name = "exception")]
+    public string? ExceptionFromQuery { get; set; }
+
+    [SupplyParameterFromQuery(Name = "revalidateRequest")]
+    public string? RevalidationRequestFromQuery { get; set; }
+
     private IReadOnlyList<ExceptionItem>? _items;
     private ExceptionItem? _selected;
     private ExceptionCategory? _category;
@@ -364,19 +428,52 @@ else
     private MrnCorrectionReason? _reason;
     private readonly HashSet<MrnEvidenceReference> _confirmedSources = [];
     private MrnCorrectionRequest? _pendingCorrection;
+    private MrnRevalidationRequest? _pendingRevalidation;
+    private Guid? _retryRevalidationId;
+    private string? _revalidationError;
+    private string? _progressError;
+    private CancellationTokenSource? _progressPoll;
     private bool IsMrnMismatch => _selected?.Code == "MRN_MISMATCH";
     private bool DraftLocked => !IsMrnMismatch || _busy || IsPendingRevalidation || _pendingCorrection is not null;
     private bool CanSaveMrnCorrection => IsMrnMismatch && !_busy && !_evidenceLoading &&
         _selected?.Status == ExceptionStatus.Pending &&
         (_pendingCorrection is not null ||
          (_mrnEvidence?.CurrentCorrectionVersion is >= 0 && _evidenceError is null && _reason.HasValue &&
-          !string.IsNullOrWhiteSpace(_fixValue) && _fixValue.Length <= 50 &&
+          !string.IsNullOrWhiteSpace(_fixValue) && _fixValue.Trim().EnumerateRunes().Count() <= 50 &&
           !string.IsNullOrWhiteSpace(_note) && _note.Length <= 2000 && _confirmedSources.Count > 0));
+    private bool CanRevalidateMrn => ExceptionText.CanRevalidate(_selected, _busy) && !_evidenceLoading;
 
     private void ConfirmSource(MrnEvidenceReference reference, bool confirmed)
     {
         if (DraftLocked) return;
         if (confirmed) _confirmedSources.Add(reference); else _confirmedSources.Remove(reference);
+    }
+
+    private async Task OpenOriginalDocumentDialogAsync()
+    {
+        if (_selected is null || ExceptionService is not ImagingAI.Web.Services.Api.ApiExceptionService)
+            return;
+
+        var parameters = new DialogParameters<OriginalDocumentPreviewDialog>
+        {
+            { x => x.ExceptionId, _selected.Id },
+            { x => x.CaseId, _selected.CaseId },
+            { x => x.MrnEvidence, _mrnEvidence }
+        };
+
+        var options = new DialogOptions
+        {
+            Position = DialogPosition.CenterLeft,
+            MaxWidth = MaxWidth.Medium,
+            FullWidth = true,
+            CloseButton = true,
+            BackdropClick = false
+        };
+
+        await DialogService.ShowAsync<OriginalDocumentPreviewDialog>(
+            $"病例 #{_selected.CaseId} - 未去識別化原始上傳文件",
+            parameters,
+            options);
     }
 
     private async Task LoadMrnEvidenceAsync()
@@ -437,7 +534,7 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        await LoadAsync(preferCaseId: CaseFromQuery);
+        await LoadAsync(preferExceptionId: ExceptionFromQuery, preferCaseId: CaseFromQuery);
     }
 
     private async Task LoadAsync(
@@ -446,20 +543,27 @@ else
     {
         _items = await ExceptionService.GetOpenExceptionsAsync();
 
-        var next =
-            (preferExceptionId is null
-                ? null
-                : _items.FirstOrDefault(e => e.Id == preferExceptionId))
-            ??
-            (preferCaseId is null
-                ? null
-                : _items.FirstOrDefault(e => e.CaseId == preferCaseId))
-            ??
-            FilteredItems.FirstOrDefault();
+        ExceptionItem? next = null;
+        if (!string.IsNullOrWhiteSpace(preferExceptionId))
+        {
+            next = _items.FirstOrDefault(e => e.Id == preferExceptionId)
+                ?? await ExceptionService.GetExceptionAsync(preferExceptionId);
+        }
+        next ??= preferCaseId is null ? null : _items.FirstOrDefault(e => e.CaseId == preferCaseId);
+        next ??= FilteredItems.FirstOrDefault();
 
         if (next is not null)
         {
-            Select(next);
+            await SelectAsync(next);
+            if (Guid.TryParse(RevalidationRequestFromQuery, out var retryId) &&
+                next.Status == ExceptionStatus.FixedPendingRevalidation &&
+                next.CaseProcessingStatus == "MRN_REVIEW_REQUIRED")
+                _retryRevalidationId = retryId;
+            if (next.CaseProcessingStatus is "MRN_REVALIDATED" or "MRN_DEID_PROCESSING")
+            {
+                SetReviewUri(next.Id, null);
+                StartProgressPolling(next.Id);
+            }
         }
         else
         {
@@ -467,7 +571,7 @@ else
         }
     }
 
-    private void OnCategoryChanged(ExceptionCategory? category)
+    private async Task OnCategoryChanged(ExceptionCategory? category)
     {
         if (_busy) return;
         _category = category;
@@ -479,7 +583,7 @@ else
 
             if (first is not null)
             {
-                Select(first);
+                await SelectAsync(first);
             }
             else
             {
@@ -489,17 +593,24 @@ else
         }
     }
 
-    private void Select(ExceptionItem item)
+    private async Task SelectAsync(ExceptionItem item)
     {
         ClearMrnDraft();
         _selected = item;
+        SetReviewUri(item.Id, null);
         _fixValue = item.Code == "MRN_MISMATCH" ? string.Empty : item.FixValue;
         _merge = false;
         _note = item.Code == "MRN_MISMATCH" ? string.Empty : item.ResolutionNote ?? string.Empty;
+
+        if (item.Code == "MRN_MISMATCH")
+        {
+            await LoadMrnEvidenceAsync();
+        }
     }
 
     private void ClearMrnDraft()
     {
+        StopProgressPolling();
         ++_evidenceRequest;
         _mrnEvidence = null;
         _evidenceError = null;
@@ -507,6 +618,10 @@ else
         _reason = null;
         _confirmedSources.Clear();
         _pendingCorrection = null;
+        _pendingRevalidation = null;
+        _retryRevalidationId = null;
+        _revalidationError = null;
+        _progressError = null;
         _fixValue = string.Empty;
         _merge = false;
         _note = string.Empty;
@@ -526,7 +641,7 @@ else
         var selected = _selected;
         _pendingCorrection ??= new MrnCorrectionRequest(Guid.NewGuid(), _mrnEvidence!.CurrentCorrectionVersion!.Value,
             _mrnEvidence.OcrAttemptId, _mrnEvidence.OriginalSha256, _mrnEvidence.CandidateSha256,
-            _reason!.Value, _fixValue,
+            _reason!.Value, _fixValue.Trim(),
             _confirmedSources.OrderBy(r => r.Page).ThenBy(r => r.BlockId, StringComparer.Ordinal).ToArray(), _note);
         _busy = true;
         try
@@ -549,11 +664,10 @@ else
                 {
                     var refreshed = await ExceptionService.GetOpenExceptionsAsync();
                     var current = refreshed.FirstOrDefault(item => item.Id == id);
-                    // Do not overwrite confirmed success with a stale/invalid list response.
                     if (current?.Status != ExceptionStatus.FixedPendingRevalidation)
                         throw new InvalidOperationException();
                     _items = refreshed;
-                    Select(current);
+                    await SelectAsync(current);
                 }
                 catch
                 {
@@ -574,7 +688,6 @@ else
         }
         catch
         {
-            // Keep the exact request: the server may have committed before the connection failed.
             Snackbar.Add("保存結果尚未確認，請按相同按鈕重試原請求。", Severity.Error);
         }
         finally
@@ -583,10 +696,167 @@ else
         }
     }
 
-    private Task RevalidateAsync()
+    private async Task RevalidateAsync()
     {
-        Snackbar.Add("重新驗證尚未開放。", Severity.Info);
-        return Task.CompletedTask;
+        if (!CanRevalidateMrn || _selected is null) return;
+        var id = _selected.Id;
+        _busy = true;
+        _revalidationError = null;
+        _progressError = null;
+        try
+        {
+            if (_mrnEvidence is null || _mrnEvidence.ReportId != _selected.CaseId ||
+                _mrnEvidence.CurrentCorrectionVersion is null or < 1 || _mrnEvidence.LastCorrectionRequestId is null)
+            {
+                var evidenceResult = await ExceptionService.GetMrnEvidenceAsync(id);
+                if (evidenceResult.Evidence is null || evidenceResult.Error is not null ||
+                    evidenceResult.Evidence.ReportId != _selected.CaseId ||
+                    evidenceResult.Evidence.CurrentCorrectionVersion is null or < 1 ||
+                    evidenceResult.Evidence.LastCorrectionRequestId is null)
+                {
+                    _revalidationError = evidenceResult.Error ?? "無法取得最新人工修正來源，請重新載入異常。";
+                    return;
+                }
+                _mrnEvidence = evidenceResult.Evidence;
+            }
+
+            var evidence = _mrnEvidence;
+            _pendingRevalidation ??= new MrnRevalidationRequest(
+                _retryRevalidationId ?? Guid.NewGuid(), evidence.CurrentCorrectionVersion!.Value,
+                evidence.LastCorrectionRequestId!.Value, evidence.OcrAttemptId,
+                evidence.OriginalSha256, evidence.CandidateSha256);
+            SetReviewUri(id, _pendingRevalidation.RequestId);
+
+            var result = await ExceptionService.RevalidateMrnAsync(id, _pendingRevalidation);
+            if (result.Response is { Success: true } response)
+            {
+                _pendingRevalidation = null;
+                _retryRevalidationId = null;
+                SetReviewUri(id, null);
+                if (response.Passed)
+                {
+                    _selected.Status = ExceptionStatus.Resolved;
+                    _selected.CaseProcessingStatus = "MRN_REVALIDATED";
+                    Snackbar.Add("MRN 重新驗證通過，已排入背景恢復；去識別化尚未完成。", Severity.Success);
+                    StartProgressPolling(id);
+                }
+                else
+                {
+                    _selected.Status = ExceptionStatus.FixedPendingRevalidation;
+                    _selected.CaseProcessingStatus = response.ProcessingStatus;
+                    _revalidationError = $"重新驗證未通過（{response.Code}），病例仍維持阻擋。";
+                    Snackbar.Add(_revalidationError, Severity.Warning);
+                }
+                await RefreshSelectedDetailAsync(id);
+            }
+            else
+            {
+                _revalidationError = result.Message;
+                Snackbar.Add(result.Message, Severity.Error);
+                if (!result.OutcomeUnknown)
+                {
+                    _pendingRevalidation = null;
+                    _retryRevalidationId = null;
+                    SetReviewUri(id, null);
+                    if (result.StatusCode is 404 or 409) await RefreshSelectedDetailAsync(id);
+                }
+            }
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException)
+        {
+            _revalidationError = "重新驗證結果尚未確認；請使用相同請求識別碼重試。";
+            Snackbar.Add(_revalidationError, Severity.Error);
+            if (_pendingRevalidation is not null) SetReviewUri(id, _pendingRevalidation.RequestId);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task RefreshSelectedDetailAsync(string id)
+    {
+        var detail = await ExceptionService.GetExceptionAsync(id);
+        if (_selected?.Id == id && detail is not null) _selected = detail;
+        _items = await ExceptionService.GetOpenExceptionsAsync();
+    }
+
+    private void SetReviewUri(string exceptionId, Guid? requestId)
+    {
+        var uri = Navigation.ToAbsoluteUri("/reviewer/exceptions").ToString();
+        var query = new Dictionary<string, string?> { ["exception"] = exceptionId };
+        if (requestId.HasValue) query["revalidateRequest"] = requestId.Value.ToString("D");
+        var target = Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString(uri, query);
+        Navigation.NavigateTo(target, replace: true);
+    }
+
+    private void StartProgressPolling(string exceptionId)
+    {
+        StopProgressPolling();
+        _progressError = null;
+        _progressPoll = new CancellationTokenSource();
+        _ = PollResumeStatusAsync(exceptionId, _progressPoll.Token);
+    }
+
+    private void StopProgressPolling()
+    {
+        if (_progressPoll is null) return;
+        _progressPoll.Cancel();
+        _progressPoll.Dispose();
+        _progressPoll = null;
+    }
+
+    private async Task PollResumeStatusAsync(string exceptionId, CancellationToken token)
+    {
+        try
+        {
+            for (var attempt = 0; attempt < 600; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), token);
+                var detail = await ExceptionService.GetExceptionAsync(exceptionId);
+                if (token.IsCancellationRequested || _selected?.Id != exceptionId) return;
+                if (detail is null)
+                {
+                    _progressError = "無法查詢背景恢復狀態；重新整理頁面可再次查詢。";
+                    return;
+                }
+                _selected = detail;
+                if (detail.CaseProcessingStatus == "PENDING_REVIEW")
+                {
+                    _progressError = null;
+                    Snackbar.Add("去識別化與重新 OCR 驗證已完成，病例進入待人工覆核。", Severity.Success);
+                    return;
+                }
+                if (detail.CaseProcessingStatus is "DEID_FAILED" or "DEID_VERIFICATION_FAILED" or "MRN_REVIEW_REQUIRED")
+                {
+                    _progressError = ExceptionText.CaseProcessingLabel(detail.CaseProcessingStatus);
+                    return;
+                }
+                if (detail.CaseProcessingStatus is not ("MRN_REVALIDATED" or "MRN_DEID_PROCESSING"))
+                {
+                    _progressError = ExceptionText.CaseProcessingLabel(detail.CaseProcessingStatus);
+                    return;
+                }
+                await InvokeAsync(StateHasChanged);
+            }
+            _progressError = "背景處理仍在進行；可重新整理頁面查詢最新狀態。";
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (error is HttpRequestException or InvalidOperationException)
+        {
+            if (!token.IsCancellationRequested) _progressError = "背景狀態查詢暫時失敗；可重新整理頁面重試。";
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested) await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        StopProgressPolling();
+        return ValueTask.CompletedTask;
     }
 
     private Task MarkUnresolvableAsync()

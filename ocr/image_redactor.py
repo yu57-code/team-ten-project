@@ -14,6 +14,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
+from deid_diagnostics import diagnostics, failure, location
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -26,7 +27,8 @@ BLACK = (0, 0, 0)
 # 1. 遮蔽範圍計算
 # =====================================================
 
-def padded_rect(bbox, image_size, unmasked_blocks=()):
+def padded_rect(bbox, image_size, unmasked_blocks=(), *, padding_left_limit=None,
+                protected_number_regions=()):
     """
     OCR bbox 可能略小於實際字形，四周外擴後再裁切至圖片範圍內。
     外擴部分不可侵入相鄰的保留區塊（例如姓名下方的檢查日期），但一定完整覆蓋 bbox。
@@ -43,6 +45,8 @@ def padded_rect(bbox, image_size, unmasked_blocks=()):
         min(width, x2 + pad),
         min(height, y2 + pad),
     ]
+    if padding_left_limit is not None:
+        rect[0] = max(rect[0], min(x1, padding_left_limit))
 
     for block in unmasked_blocks:
 
@@ -66,6 +70,29 @@ def padded_rect(bbox, image_size, unmasked_blocks=()):
             rect[2] = min(rect[2], max(x2, bx1))
         elif center_x <= x1:
             rect[0] = max(rect[0], min(x1, bx2))
+
+    # Only trim padding. A protected field overlapping the base mask needs review.
+    for left, top, right, bottom in protected_number_regions:
+        if left >= rect[2] or right <= rect[0] or top >= rect[3] or bottom <= rect[1]:
+            continue
+        if left >= x2:
+            rect[2] = left
+        elif right <= x1:
+            rect[0] = right
+        elif top >= y2:
+            rect[3] = top
+        elif bottom <= y1:
+            rect[1] = bottom
+        # A field that straddles one edge already touches the required mask.
+        # Preserve that mask while avoiding further expansion into the field.
+        elif top <= y1 and bottom >= y2 and x1 < left < x2 < right:
+            rect[2] = x2
+        elif top <= y1 and bottom >= y2 and left < x1 < right < x2:
+            rect[0] = x1
+        elif left <= x1 and right >= x2 and y1 < top < y2 < bottom:
+            rect[3] = y2
+        elif left <= x1 and right >= x2 and top < y1 < bottom < y2:
+            rect[1] = y1
 
     return rect
 
@@ -134,7 +161,9 @@ def redact_image(image_path, plan, output_path):
             "block_id": mask["block_id"],
             "bbox": mask["bbox"],
             "rect": padded_rect(
-                mask["bbox"], size, plan.get("unmasked_blocks", [])
+                mask["bbox"], size, plan.get("unmasked_blocks", []),
+                padding_left_limit=mask.get("padding_left_limit"),
+                protected_number_regions=plan.get("protected_number_regions", []),
             ),
             "entity_types": mask["entity_types"],
         })
@@ -170,7 +199,8 @@ def redact_image(image_path, plan, output_path):
 # 3. 遮蔽結果驗證
 # =====================================================
 
-def verify_redacted_image(output_path, masks, original_size, unmasked_blocks):
+def verify_redacted_image(output_path, masks, original_size, unmasked_blocks, *,
+                          failures=None, page_number=None):
 
     checks = []
 
@@ -209,16 +239,32 @@ def verify_redacted_image(output_path, masks, original_size, unmasked_blocks):
 
             if any(channel != (0, 0) for channel in region.getextrema()):
                 not_black.append(mask["mask_id"])
+                if failures is not None:
+                    failures.append(failure(
+                        "IMAGE_REDACTION", "MASK_PIXELS_NOT_BLACK", "image.mask_pixels_black",
+                        **location({**mask, "bbox": mask["rect"]}, page_number, "MASK"),
+                        mask_id=mask["mask_id"],
+                    ))
 
             # 遮蔽範圍必須完整包含 OCR bbox
             if overlap_ratio(mask["rect"], mask["bbox"]) < 1.0:
                 not_black.append(mask["mask_id"])
+                if failures is not None:
+                    failures.append(failure(
+                        "IMAGE_REDACTION", "MASK_COVERAGE_INSUFFICIENT", "image.mask_covers_bbox",
+                        **location(mask, page_number, "MASK"), mask_id=mask["mask_id"],
+                    ))
 
         checks.append({
             "name": "all_masks_fully_black_and_cover_bbox",
             "passed": not not_black,
             "detail": not_black,
         })
+        if failures is not None:
+            failures.extend(failure(
+                "IMAGE_REDACTION", "IMAGE_REDACTION_CHECK_FAILED", f"image.{check['name']}",
+                page_number=page_number,
+            ) for check in checks[:-1] if not check["passed"])
 
     overlaps = []
 
@@ -285,13 +331,36 @@ def main():
 
     try:
         masks, size = redact_image(args.image, plan, args.output)
-    except (RuntimeError, ValueError) as error:
-        print(f"❌ {error}")
+    except (RuntimeError, ValueError):
+        print("IMAGE_REDACTION_ERROR")
         sys.exit(2)
 
+    failures = []
+    page_number = plan.get("page_number")
     checks, overlaps = verify_redacted_image(
-        args.output, masks, size, plan.get("unmasked_blocks", [])
+        args.output, masks, size, plan.get("unmasked_blocks", []),
+        failures=failures, page_number=page_number,
     )
+    report = {
+        "schema_version": "redaction_report/v1",
+        "source_image": str(args.image),
+        "output_image": str(args.output),
+        "image_size": {"width": size[0], "height": size[1]},
+        "page_number": page_number,
+        "masks": masks,
+        "checks": checks,
+        "diagnostics": diagnostics(checks, failures),
+        "mask_overlaps_unmasked_blocks": overlaps,
+        "reocr_json": str(args.reocr_json),
+        "reocr_block_count": None,
+    }
+    # Persist known pixel failures even if the existing re-OCR step cannot finish.
+    if failures:
+        try:
+            with open(args.report, "w", encoding="utf-8") as file:
+                json.dump(report, file, ensure_ascii=False, indent=2)
+        except OSError:
+            print("IMAGE_DIAGNOSTIC_WRITE_FAILED")
 
     print("\n========== 圖片遮蔽結果 ==========")
     print(f"圖片尺寸：{size[0]} x {size[1]}")
@@ -303,7 +372,7 @@ def main():
     if overlaps:
         print(f"⚠️ 遮蔽範圍與未遮蔽區塊重疊：{len(overlaps)} 處（需人工確認）")
 
-    print(f"去識別化圖片：{args.output}")
+    print("去識別化圖片已保存")
 
     print("\n開始對去識別化圖片重新 OCR...")
 
@@ -323,20 +392,14 @@ def main():
             indent=2,
         )
 
-    report = {
-        "schema_version": "redaction_report/v1",
-        "source_image": str(args.image),
-        "output_image": str(args.output),
-        "image_size": {"width": size[0], "height": size[1]},
-        "masks": masks,
-        "checks": checks,
-        "mask_overlaps_unmasked_blocks": overlaps,
-        "reocr_json": str(args.reocr_json),
-        "reocr_block_count": len(blocks),
-    }
+    report["reocr_block_count"] = len(blocks)
 
-    with open(args.report, "w", encoding="utf-8") as file:
-        json.dump(report, file, ensure_ascii=False, indent=2)
+    try:
+        with open(args.report, "w", encoding="utf-8") as file:
+            json.dump(report, file, ensure_ascii=False, indent=2)
+    except OSError:
+        print("IMAGE_DIAGNOSTIC_WRITE_FAILED")
+        sys.exit(2 if failures else 1)
 
     print(f"重新 OCR 完成：{len(blocks)} 個文字區塊（尚未驗證，暫存於 private）")
 

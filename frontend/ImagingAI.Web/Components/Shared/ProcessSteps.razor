@@ -5,6 +5,23 @@
     {
         var step = Items[i];
         var isLast = i == Items.Count - 1;
+        if (step.IsPlanned)
+        {
+            <li class="step step--planned">
+                <div class="rail" aria-hidden="true">
+                    <span class="dot dot--planned">@step.Number</span>
+                    @if (!isLast)
+                    {
+                        <span class="line"></span>
+                    }
+                </div>
+                <div class="body">
+                    <div class="title">@step.Number　@step.Title</div>
+                </div>
+            </li>
+            continue;
+        }
+
         <li class="step">
             <div class="rail" aria-hidden="true">
                 <span class="@($"dot dot--{StateKey(step.State)}")">
@@ -31,7 +48,14 @@
                 <div class="@(step.State == StageState.Failed ? "desc desc--fail" : "desc")">@step.Description</div>
                 @if (step.State == StageState.Running)
                 {
-                    <MudProgressLinear Value="@Math.Max(step.Progress, 8)" Rounded="true" Class="bar" aria-label="@($"{step.Title} 進度")" />
+                    @if (step.Progress > 0)
+                    {
+                        <MudProgressLinear Value="@Math.Min(step.Progress, 99)" Rounded="true" Class="bar" aria-label="@($"{step.Title} 進度")" />
+                    }
+                    else
+                    {
+                        <div class="indeterminate-bar" role="progressbar" aria-label="@($"{step.Title} 進行中")"></div>
+                    }
                 }
             </div>
             <span class="ia-sr-only">@StateText(step.State)</span>
