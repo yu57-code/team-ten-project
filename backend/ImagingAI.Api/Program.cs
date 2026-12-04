@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.DataProtection;
 using System.Text.Json.Serialization;
 using ImagingAI.Api.Services;
 using ImagingAI.Api.Auth;
+using ImagingAI.Api.Controllers;
 using ImagingAI.Api.Services.AdminUsers;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -59,6 +60,12 @@ if (developmentAuthEnabled)
 {
     builder.Services.AddSystemAdminAuthorization();
     builder.Services.AddSingleton<AdminSessionAntiforgery>();
+    builder.Services.AddMedicalReviewerAuthorization();
+    builder.Services.AddSingleton<ReviewerSessionAntiforgery>();
+    builder.Services.AddScoped<ReviewerCaseScope>();
+    builder.Services.AddScoped<ReviewerStructuredOutputService>();
+    builder.Services.AddScoped<ReviewerActivityService>();
+    builder.Services.AddScoped<UploadCsrfFilter>();
 }
 if (adminReadTag is not null)
 {
@@ -85,6 +92,8 @@ builder.Services.AddScoped<IMrnWorkflowRepository, MrnWorkflowRepository>();
 builder.Services.AddScoped<MrnSourceCheckpoint>();
 builder.Services.AddScoped<MrnRevalidationService>();
 builder.Services.AddScoped<MrnResumeService>();
+builder.Services.AddScoped<ProtectedFormalMrnWorkStore>();
+builder.Services.AddScoped<FormalMrnWorkJournal>();
 
 // ==========================================
 // 新增：待覆核 API 服務
@@ -111,6 +120,12 @@ if (developmentAuthEnabled)
 app.UseAuthorization();
 
 app.MapControllers();
+if (developmentAuthEnabled)
+{
+    app.MapReviewerSecurity();
+    app.MapReviewerStructuredOutputs();
+    app.MapReviewerActivity();
+}
 if (adminReadTag is not null)
     app.MapAdminUserReads();
 if (adminWritesEnabled)

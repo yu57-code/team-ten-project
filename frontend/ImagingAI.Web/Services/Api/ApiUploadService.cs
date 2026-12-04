@@ -1,9 +1,9 @@
 using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text.Json;
 using ImagingAI.Web.Models;
 using ImagingAI.Web.Services.Interfaces;
+using Microsoft.JSInterop;
+using System.Text.Json.Serialization;
 
 namespace ImagingAI.Web.Services.Api;
 
@@ -42,15 +42,58 @@ public sealed class UploadConflictException : Exception
     }
 }
 
-public sealed class ApiUploadService : IUploadService
+public sealed class ApiUploadService(IJSRuntime js) : IUploadService
 {
     private const long MaxFileSize = 20L * 1024 * 1024;
-
-    private readonly HttpClient _httpClient;
-
-    public ApiUploadService(HttpClient httpClient)
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
-        _httpClient = httpClient;
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private sealed record BrowserResponse(int Status, string Body);
+    private sealed record UploadStatus(CaseStatus Status, string StatusLabel, int StageIndex, StageState StageState);
+
+    public async Task<IReadOnlyList<string>> GetReportTypesAsync(CancellationToken token)
+    {
+        var response = await GetAsync("/api/reviewer/uploads/report-types", token);
+        EnsureSuccess(response.Status);
+        return JsonSerializer.Deserialize<string[]>(response.Body, JsonOptions) ?? throw new JsonException();
+    }
+
+    public async Task<CaseRecord?> GetProgressAsync(UploadJob job, CancellationToken token)
+    {
+        var response = await GetAsync($"/api/reviewer/uploads/{Uri.EscapeDataString(job.CaseId)}/status", token);
+        if (response.Status == 404)
+            return null;
+        EnsureSuccess(response.Status);
+        var result = JsonSerializer.Deserialize<UploadStatus>(response.Body, JsonOptions) ?? throw new JsonException();
+        return new CaseRecord
+        {
+            CaseId = job.CaseId, UploadedAt = job.CreatedAt, MaskedMrn = "",
+            Status = result.Status, StatusLabel = result.StatusLabel,
+            StageIndex = result.StageIndex, StageState = result.StageState
+        };
+    }
+
+    private async Task<BrowserResponse> GetAsync(string path, CancellationToken token)
+    {
+        await using var module = await js.InvokeAsync<IJSObjectReference>("import", token, "./js/reviewerUpload.js");
+        return await module.InvokeAsync<BrowserResponse>("get", token, path);
+    }
+
+    private static void EnsureSuccess(int status)
+    {
+        if (status is >= 200 and < 300) return;
+        var message = status switch
+        {
+            400 => "請確認病歷號、檔案格式和報告類型。",
+            401 => "工作階段已失效，請重新登入。",
+            403 => "角色或安全驗證不符，請重新整理後再試。",
+            413 => "檔案超過上傳大小限制。",
+            503 => "病例服務暫時無法完成要求，請先確認已送出的病例狀態。",
+            _ => "病例服務無法完成要求。"
+        };
+        throw new HttpRequestException(message, null, (HttpStatusCode)status);
     }
 
     public event Action<UploadJob>? JobChanged;
@@ -75,65 +118,18 @@ public sealed class ApiUploadService : IUploadService
                 throw new InvalidOperationException(
                     "找不到實際上傳的檔案內容。");
 
-            using var form = new MultipartFormDataContent();
-
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
             await using var browserStream = file.BrowserFile.OpenReadStream(MaxFileSize, timeout.Token);
-            using var stream = new MemoryStream();
-            await browserStream.CopyToAsync(stream, timeout.Token);
-            stream.Position = 0;
-            using var fileContent = new StreamContent(stream);
+            using var stream = new DotNetStreamReference(browserStream, leaveOpen: true);
+            await using var module = await js.InvokeAsync<IJSObjectReference>("import", timeout.Token, "./js/reviewerUpload.js");
+            var response = await module.InvokeAsync<BrowserResponse>("upload", timeout.Token, stream,
+                file.FileName, normalizedInputMrn, request.ReportType);
 
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue(
-                Path.GetExtension(file.FileName).ToLowerInvariant() switch
-                {
-                    ".pdf" => "application/pdf",
-                    ".png" => "image/png",
-                    ".jpg" or ".jpeg" => "image/jpeg",
-                    _ => "application/octet-stream"
-                });
+            if (response.Status == 409)
+                throw BuildConflictException(response.Body, file.FileName, normalizedInputMrn);
 
-            form.Add(
-                fileContent,
-                "file",
-                file.FileName);
-
-            form.Add(
-                new StringContent(normalizedInputMrn),
-                "medicalRecordNumber");
-            form.Add(
-                new StringContent(request.ReportType),
-                "reportType");
-
-            using var response = await _httpClient.PostAsync(
-                "api/upload",
-                form, timeout.Token);
-
-            // 專門攔截 HTTP 409 Conflict 並區分三種情境
-            if (response.StatusCode == HttpStatusCode.Conflict)
-            {
-                var raw409 = await response.Content.ReadAsStringAsync(timeout.Token);
-                throw BuildConflictException(raw409, file.FileName, normalizedInputMrn);
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                var message = (int)response.StatusCode switch
-                {
-                    400 => "請確認病歷號、PDF 格式和報告類型。",
-                    404 => "找不到上傳服務，請確認後端已用開發設定啟動。",
-                    413 => "檔案超過上傳大小限制。",
-                    503 => "後端暫時無法儲存病例，請稍後再試。",
-                    _ => "後端無法完成上傳。"
-                };
-                throw new HttpRequestException(
-                    $"上傳失敗（HTTP {(int)response.StatusCode}）。{message}",
-                    null, response.StatusCode);
-            }
-
-            var result = await response.Content
-                .ReadFromJsonAsync<UploadApiResponse>(cancellationToken: timeout.Token);
-
+            EnsureSuccess(response.Status);
+            var result = JsonSerializer.Deserialize<UploadApiResponse>(response.Body, JsonOptions);
             if (result is null)
                 throw new InvalidOperationException(
                     "後端沒有回傳上傳結果。");

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ImagingAI.Api.Data;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Models;
 using ImagingAI.Api.Models.Database;
 using Microsoft.EntityFrameworkCore;
@@ -15,9 +16,11 @@ namespace ImagingAI.Api.Services;
 
 public sealed class ReviewService(
     ImagingAiDbContext dbContext,
-    IWebHostEnvironment environment)
+    IWebHostEnvironment environment,
+    IServiceProvider? services = null)
 {
     private const string CandidateSchema = "ocr_extracted_fields/v1";
+    internal const string FormalFieldsFilename = "formal-review-fields.v1.json";
     private const string Unverified = "UNVERIFIED";
     private const string VerifiedDeidStatus = "AUTO_REDACTED_PENDING_REVIEW";
     private const int MaxPreviewBytes = 32 * 1024 * 1024;
@@ -39,7 +42,7 @@ public sealed class ReviewService(
     public async Task<List<PendingReviewDto>> GetPendingAsync(
         CancellationToken cancellationToken)
     {
-        return await UnconfirmedReports()
+        var pending = await UnconfirmedReports()
             .Where(r =>
                 r.ProcessingStatus == "PENDING_REVIEW" &&
                 !r.IsDeleted)
@@ -54,13 +57,22 @@ public sealed class ReviewService(
                 r.DeidStatus
             ))
             .ToListAsync(cancellationToken);
+        var formalIds = await dbContext.ProcessingLogs.AsNoTracking()
+            .Where(log => log.Status == "FORMAL_MRN_QUEUED")
+            .Select(log => log.ReportId).Distinct().ToListAsync(cancellationToken);
+        var formal = formalIds.ToHashSet();
+        var result = new List<PendingReviewDto>(pending.Count);
+        foreach (var item in pending)
+            if (!formal.Contains(item.ReportId) || await HasValidFormalPublicationAsync(item.ReportId, cancellationToken))
+                result.Add(item);
+        return result;
     }
 
     public async Task<PendingReviewDto?> GetByIdAsync(
         long reportId,
         CancellationToken cancellationToken)
     {
-        return await UnconfirmedReports()
+        var report = await UnconfirmedReports()
             .Where(r =>
                 r.ReportId == reportId &&
                 r.ProcessingStatus == "PENDING_REVIEW" &&
@@ -75,12 +87,83 @@ public sealed class ReviewService(
                 r.DeidStatus
             ))
             .FirstOrDefaultAsync(cancellationToken);
+        return report is not null && !await HasValidFormalPublicationAsync(reportId, cancellationToken)
+            ? null : report;
     }
 
     private IQueryable<ClinicalReport> UnconfirmedReports() =>
         dbContext.ClinicalReports.AsNoTracking().Where(report =>
             !dbContext.ReviewRecords.Any(review =>
                 review.ReportId == report.ReportId && review.ReviewStatus == ConfirmedStatus));
+
+    internal IQueryable<ClinicalReport> ReviewerPendingReports(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor) =>
+        ReviewerPendingReports(scope.Reports(dbContext.ClinicalReports.AsNoTracking(), actor),
+            dbContext.ExceptionQueues.AsNoTracking(), dbContext.ReviewRecords.AsNoTracking());
+
+    internal static IQueryable<ClinicalReport> ReviewerPendingReports(IQueryable<ClinicalReport> owned,
+        IQueryable<ExceptionQueue> exceptions, IQueryable<ReviewRecord> reviews) =>
+        owned.Where(report => report.ProcessingStatus == "PENDING_REVIEW" && report.DeidStatus == VerifiedDeidStatus &&
+            !exceptions.Any(item => item.ReportId == report.ReportId && item.Status != "RESOLVED") &&
+            !reviews.Any(review => review.ReportId == report.ReportId && review.ReviewStatus == ConfirmedStatus));
+
+    internal async Task<bool> CanReadReviewerPendingAsync(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, long reportId, CancellationToken token)
+    {
+        if (!await ReviewerPendingReports(scope, actor).AnyAsync(report => report.ReportId == reportId, token))
+            return false;
+        var fields = await GetFieldsAsync(reportId, token);
+        return fields.Data is not null &&
+            await ReviewerPendingReports(scope, actor).AnyAsync(report => report.ReportId == reportId, token);
+    }
+
+    internal async Task<string?> GetReviewerFieldSourceVersionAsync(long reportId, CancellationToken token)
+    {
+        var fields = await GetFieldsAsync(reportId, token);
+        if (fields.Data is null) return null;
+        var publication = await ReadReviewerPublicationAsync(reportId, token);
+        return publication is null ? null : CreateFieldSourceVersion(publication.Version, fields.Data);
+    }
+
+    internal static string CreateFieldSourceVersion(string publicationVersion, ReviewFieldsDto fields)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            publicationVersion,
+            fields.ReportId,
+            fields.OcrAttemptId,
+            fields.SchemaVersion,
+            fields.ReviewStatus,
+            fields.MrnValidation,
+            fields.Fields
+        });
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+    }
+
+    internal async Task<long[]> GetReviewerPendingIdsAsync(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CancellationToken token)
+    {
+        var eligible = ReviewerPendingReports(scope, actor);
+        var candidates = await eligible.OrderByDescending(report => report.UploadedAt)
+            .ThenByDescending(report => report.ReportId).Select(report => report.ReportId).ToListAsync(token);
+        var verified = new List<long>(candidates.Count);
+        foreach (var id in candidates)
+        {
+            var fields = await GetFieldsAsync(id, token);
+            if (fields.Error == ReviewFieldsError.DatabaseFailure)
+                throw new InvalidOperationException("Reviewer field store unavailable.");
+            if (fields.Data is null) continue;
+            var preview = await GetPreviewAsync(id, 1, token);
+            if (preview.Status is ReviewPreviewStatus.DatabaseFailure or ReviewPreviewStatus.StorageFailure)
+                throw new InvalidOperationException("Reviewer preview store unavailable.");
+            if (preview.Status == ReviewPreviewStatus.Success) verified.Add(id);
+        }
+        if (verified.Count == 0) return [];
+        var verifiedIds = verified.ToArray();
+        return await eligible.Where(report => verifiedIds.Contains(report.ReportId))
+            .OrderByDescending(report => report.UploadedAt).ThenByDescending(report => report.ReportId)
+            .Select(report => report.ReportId).ToArrayAsync(token);
+    }
 
     private Task<bool> HasConfirmedReviewAsync(long reportId, CancellationToken cancellationToken) =>
         dbContext.ReviewRecords.AnyAsync(review =>
@@ -398,18 +481,36 @@ public sealed class ReviewService(
         var directory = Path.Combine(root, "PrivateUploads", "ocr", reportId.ToString(CultureInfo.InvariantCulture));
         try
         {
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            if (formal is not null) return formal.OcrAttemptId;
             return await ReadPreviewAttemptAsync(root, directory, cancellationToken);
         }
-        catch (InvalidDataException)
+        catch (Exception error) when (IsInvalidFormalSource(error))
         {
             return null;
         }
     }
 
-    private static async Task<ReviewDraftStatus> CheckDraftSourcesAsync(
+    private async Task<ReviewDraftStatus> CheckDraftSourcesAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, long reportId,
         SaveReviewDraftDto request, CancellationToken cancellationToken)
     {
+        try
+        {
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            if (formal is not null)
+            {
+                if (formal.OcrAttemptId != request.OcrAttemptId)
+                    return ReviewDraftStatus.Conflict;
+                var fields = await ReadFormalFieldsAsync(formal, cancellationToken);
+                return ValidateFormalDraftSources(request, fields);
+            }
+        }
+        catch (Exception error) when (IsInvalidFormalSource(error))
+        {
+            return ReviewDraftStatus.Conflict;
+        }
+
         await using var command = new NpgsqlCommand("""
             SELECT CASE WHEN octet_length(candidates_json::text) <= @limit THEN candidates_json::text END
             FROM system.ocr_candidate_batch
@@ -442,6 +543,29 @@ public sealed class ReviewService(
             return ReviewDraftStatus.Conflict;
         }
 
+        return ReviewDraftStatus.Success;
+    }
+
+    private static bool IsInvalidFormalSource(Exception error) =>
+        error is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or
+            System.Security.Cryptography.CryptographicException or MrnWorkflowException;
+
+    internal static ReviewDraftStatus ValidateFormalDraftSources(SaveReviewDraftDto request, ReviewCandidateFieldsDto fields)
+    {
+        foreach (var (field, correction) in request.Fields)
+        {
+            if (correction.SourceReference is not { } source) continue;
+            var candidates = field switch
+            {
+                "gender" => fields.Gender.Candidates,
+                "reportDate" => fields.ReportDate.Candidates,
+                "reportType" => fields.ReportType.Candidates,
+                _ => []
+            };
+            if (source.FieldName != field ||
+                !candidates.Any(candidate => candidate.Page == source.Page && candidate.BlockId == source.BlockId))
+                return ReviewDraftStatus.InvalidSourceReference;
+        }
         return ReviewDraftStatus.Success;
     }
 
@@ -482,7 +606,7 @@ public sealed class ReviewService(
             DraftETag(draftId, draft.Version));
 
     internal async Task<ReviewPreviewResult> GetPreviewAsync(
-        long reportId, int page, CancellationToken cancellationToken)
+        long reportId, int page, CancellationToken cancellationToken, string? expectedPublication = null)
     {
         if (page < 1)
             return new(ReviewPreviewStatus.InvalidPage);
@@ -510,18 +634,22 @@ public sealed class ReviewService(
             var root = Path.GetFullPath(environment.ContentRootPath);
             var reportDirectory = Path.Combine(root, "PrivateUploads", "ocr",
                 reportId.ToString(CultureInfo.InvariantCulture));
-            var ocrAttempt = await ReadPreviewAttemptAsync(root, reportDirectory, cancellationToken);
-            if (ocrAttempt is null)
-                return new(ReviewPreviewStatus.CurrentOcrAttemptMissing);
-
-            var deidDirectory = Path.Combine(reportDirectory, ocrAttempt.Value.ToString("N"), "deid");
-            var deidAttempt = await ReadPreviewAttemptAsync(root, deidDirectory, cancellationToken);
-            if (deidAttempt is null)
-                return new(ReviewPreviewStatus.CurrentDeidAttemptMissing);
-
-            var published = Path.Combine(deidDirectory, deidAttempt.Value.ToString("N"));
+            var published = await ResolveFormalPreviewAsync(reportId, cancellationToken);
+            if (published is null)
+            {
+                var ocrAttempt = await ReadPreviewAttemptAsync(root, reportDirectory, cancellationToken);
+                if (ocrAttempt is null)
+                    return new(ReviewPreviewStatus.CurrentOcrAttemptMissing);
+                var deidDirectory = Path.Combine(reportDirectory, ocrAttempt.Value.ToString("N"), "deid");
+                var deidAttempt = await ReadPreviewAttemptAsync(root, deidDirectory, cancellationToken);
+                if (deidAttempt is null)
+                    return new(ReviewPreviewStatus.CurrentDeidAttemptMissing);
+                published = Path.Combine(deidDirectory, deidAttempt.Value.ToString("N"));
+            }
             var manifestBytes = await ReadPreviewFileAsync(root,
                 Path.Combine(published, "result_deidentified.json"), MaxManifestBytes, cancellationToken);
+            if (expectedPublication is not null && PublicationVersion(published, manifestBytes) != expectedPublication)
+                return new(ReviewPreviewStatus.InvalidPublishedArtifact);
             using var manifest = JsonDocument.Parse(manifestBytes);
             var filename = $"page_{page.ToString("D3", CultureInfo.InvariantCulture)}.png";
             var dimensions = ValidatePreviewManifest(manifest.RootElement, page, filename);
@@ -547,6 +675,7 @@ public sealed class ReviewService(
             }
         }
         catch (Exception exception) when (exception is JsonException or InvalidDataException or
+            System.Security.Cryptography.CryptographicException or MrnWorkflowException or
             FileNotFoundException or DirectoryNotFoundException)
         {
             return new(ReviewPreviewStatus.InvalidPublishedArtifact);
@@ -555,6 +684,76 @@ public sealed class ReviewService(
         {
             return new(ReviewPreviewStatus.StorageFailure);
         }
+    }
+
+    internal sealed record ReviewerPublication(string Directory, string Version, Guid OcrAttemptId,
+        byte[] Manifest, ReviewCandidateFieldsDto? FormalFields);
+
+    internal async Task<ReviewerPublication?> ReadReviewerPublicationAsync(long reportId, CancellationToken token)
+    {
+        var root = Path.GetFullPath(environment.ContentRootPath);
+        var formal = await ResolveFormalPublicationAsync(reportId, token);
+        var directory = formal?.Directory;
+        var ocrAttemptId = formal?.OcrAttemptId ?? Guid.Empty;
+        if (directory is null)
+        {
+            var report = Path.Combine(root, "PrivateUploads", "ocr", reportId.ToString(CultureInfo.InvariantCulture));
+            var attempt = await ReadPreviewAttemptAsync(root, report, token);
+            if (attempt is null) return null;
+            ocrAttemptId = attempt.Value;
+            var deid = Path.Combine(report, attempt.Value.ToString("N"), "deid");
+            var run = await ReadPreviewAttemptAsync(root, deid, token);
+            if (run is null) return null;
+            directory = Path.Combine(deid, run.Value.ToString("N"));
+        }
+        var manifest = await ReadPreviewFileAsync(root, Path.Combine(directory, "result_deidentified.json"), MaxManifestBytes, token);
+        if (formal is not null &&
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifest)) != formal.ManifestSha256)
+            throw new InvalidDataException();
+        return new(directory, PublicationVersion(directory, manifest), ocrAttemptId, manifest,
+            formal is null ? null : await ReadFormalFieldsAsync(formal, token));
+    }
+
+    private static string PublicationVersion(string directory, byte[] manifest) =>
+        Path.GetFileName(directory) + "." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifest));
+
+    internal async Task<bool> HasValidFormalPublicationAsync(long reportId, CancellationToken token)
+    {
+        try
+        {
+            await ResolveFormalPreviewAsync(reportId, token);
+            return true;
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or
+            System.Security.Cryptography.CryptographicException or JsonException or MrnWorkflowException)
+        {
+            return false;
+        }
+    }
+
+    internal async Task<string?> ResolveFormalPreviewAsync(long reportId, CancellationToken token)
+        => (await ResolveFormalPublicationAsync(reportId, token))?.Directory;
+
+    private async Task<MrnResumeService.FormalPublication?> ResolveFormalPublicationAsync(long reportId, CancellationToken token)
+    {
+        if (!await dbContext.ProcessingLogs.AsNoTracking()
+                .AnyAsync(log => log.ReportId == reportId && log.Status == "FORMAL_MRN_QUEUED", token))
+            return null;
+        var resume = services?.GetService<MrnResumeService>() ?? throw new InvalidDataException();
+        var journal = services.GetService<FormalMrnWorkJournal>() ?? throw new InvalidDataException();
+        var source = await dbContext.ExceptionQueues.AsNoTracking()
+            .Where(row => row.ReportId == reportId && row.ExceptionCategory == "MRN_MISMATCH" &&
+                row.Status == "RESOLVED" && !row.Report.IsDeleted)
+            .Select(row => new { row.ExceptionId, row.Report.UploadedBy }).Take(2).ToListAsync(token);
+        if (source.Count != 1) throw new InvalidDataException();
+        var transaction = (NpgsqlTransaction?)dbContext.Database.CurrentTransaction?.GetDbTransaction();
+        if (transaction is null) await dbContext.Database.OpenConnectionAsync(token);
+        try
+        {
+            return await resume.ResolveFormalPublicationAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
+                source[0].ExceptionId, source[0].UploadedBy, journal, token, transaction);
+        }
+        finally { if (transaction is null) await dbContext.Database.CloseConnectionAsync(); }
     }
 
     private static async Task<Guid?> ReadPreviewAttemptAsync(
@@ -729,12 +928,22 @@ public sealed class ReviewService(
                         && report.ProcessingStatus == "PENDING_REVIEW", cancellationToken))
                 return ReviewFieldsResult.Failed(ReviewFieldsError.ReportNotFound);
 
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            if (formal is not null)
+            {
+                var fields = await ReadFormalFieldsAsync(formal, cancellationToken);
+                return new(new ReviewFieldsDto(reportId, formal.OcrAttemptId, formal.PublishedAt,
+                    CandidateSchema, Unverified, "FORMALLY_REVALIDATED", fields), null);
+            }
+
             var (attemptId, pointerError) = await ReadCurrentAttemptAsync(
                 reportId, cancellationToken);
             if (pointerError is { } error)
                 return ReviewFieldsResult.Failed(error);
 
-            await dbContext.Database.OpenConnectionAsync(cancellationToken);
+            var currentTransaction = (NpgsqlTransaction?)dbContext.Database.CurrentTransaction?.GetDbTransaction();
+            if (currentTransaction is null)
+                await dbContext.Database.OpenConnectionAsync(cancellationToken);
             try
             {
                 // Recheck eligibility in the same statement that selects the batch.
@@ -749,7 +958,7 @@ public sealed class ReviewService(
                       AND NOT EXISTS (
                         SELECT 1 FROM system.review_record AS review
                         WHERE review.report_id = report.report_id AND review.review_status = @confirmed)
-                    """, (NpgsqlConnection)dbContext.Database.GetDbConnection());
+                    """, (NpgsqlConnection)dbContext.Database.GetDbConnection(), currentTransaction);
                 command.Parameters.AddWithValue("report", reportId);
                 command.Parameters.AddWithValue("attempt", attemptId);
                 command.Parameters.AddWithValue("confirmed", ConfirmedStatus);
@@ -775,10 +984,12 @@ public sealed class ReviewService(
             }
             finally
             {
-                await dbContext.Database.CloseConnectionAsync();
+                if (currentTransaction is null)
+                    await dbContext.Database.CloseConnectionAsync();
             }
         }
-        catch (JsonException)
+        catch (Exception error) when (error is JsonException or InvalidDataException or IOException or
+            UnauthorizedAccessException or System.Security.Cryptography.CryptographicException or MrnWorkflowException)
         {
             return ReviewFieldsResult.Failed(ReviewFieldsError.InvalidCandidatePayload);
         }
@@ -809,6 +1020,11 @@ public sealed class ReviewService(
                 ? (attemptId, null)
                 : (default, ReviewFieldsError.CurrentAttemptInvalid);
         }
+        catch (Exception exception) when (exception is InvalidDataException or JsonException or
+            System.Security.Cryptography.CryptographicException or MrnWorkflowException)
+        {
+            return (default, ReviewFieldsError.CurrentAttemptInvalid);
+        }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return (default, ReviewFieldsError.CurrentAttemptMissing);
@@ -817,6 +1033,43 @@ public sealed class ReviewService(
         {
             return (default, ReviewFieldsError.CurrentAttemptInvalid);
         }
+    }
+
+    private async Task<ReviewCandidateFieldsDto> ReadFormalFieldsAsync(
+        MrnResumeService.FormalPublication publication, CancellationToken token)
+    {
+        var bytes = await ReadPreviewFileAsync(Path.GetFullPath(environment.ContentRootPath),
+            Path.Combine(publication.Directory, FormalFieldsFilename), MaxCandidateBatchBytes, token);
+        if (Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) != publication.FieldsSha256)
+            throw new InvalidDataException();
+        var fields = JsonSerializer.Deserialize<ReviewCandidateFieldsDto>(bytes) ?? throw new InvalidDataException();
+        return BindFormalFieldSources(fields, publication.RunId);
+    }
+
+    internal static ReviewCandidateFieldsDto BindFormalFieldSources(ReviewCandidateFieldsDto fields, Guid runId)
+    {
+        ReviewFieldDto Bind(ReviewFieldDto field) => field with
+        {
+            Candidates = field.Candidates.Select(candidate => candidate with
+            {
+                BlockId = $"{runId:N}:{candidate.BlockId}"
+            }).ToArray()
+        };
+        return fields with { Gender = Bind(fields.Gender), ReportDate = Bind(fields.ReportDate), ReportType = Bind(fields.ReportType) };
+    }
+
+    internal static ReviewCandidateFieldsDto CreateFormalFieldsProjection(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.GetProperty("schema_version").GetString() != CandidateSchema ||
+            root.GetProperty("review_status").GetString() != Unverified ||
+            root.GetProperty("fields").ValueKind != JsonValueKind.Object)
+            throw new JsonException("Invalid formal field extraction.");
+        var fields = root.GetProperty("fields");
+        var missing = new ReviewFieldDto("missing", null, []);
+        return new(missing, missing, ParseField(fields, "gender"),
+            ParseField(fields, "report_date"), ParseField(fields, "report_type"));
     }
 
     private static ReviewCandidateFieldsDto ParseCandidateFields(string json)

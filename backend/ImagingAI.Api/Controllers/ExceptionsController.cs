@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Models;
 using ImagingAI.Api.Models.Database;
 using ImagingAI.Api.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 
@@ -18,43 +19,127 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
     : ControllerBase
 {
     [HttpGet]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
     public Task<IActionResult> GetOpenExceptions(CancellationToken token,
         [FromQuery] ExceptionCategory? category = null) => QueryAsync(async () =>
     {
-        var items = await service.GetOpenExceptionsAsync(token);
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
+        if (category.HasValue && !Enum.IsDefined(category.Value)) return BadRequest();
+        var items = await service.GetReviewerItemsAsync(HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>(),
+            actor, null, token);
         return Ok(category.HasValue ? items.Where(e => e.Category == category.Value).ToList() : items);
     }, token);
 
     [HttpGet("summary")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
     public Task<IActionResult> GetSummary(CancellationToken token) =>
-        QueryAsync(async () => Ok(await service.GetSummaryAsync(token)), token);
+        QueryAsync(async () =>
+        {
+            if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
+            var items = await service.GetReviewerItemsAsync(HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>(),
+                actor, null, token);
+            return Ok(ExceptionService.Summarize(items));
+        }, token);
 
-    [HttpGet("{id}")]
+    [HttpGet("{id:long:min(1)}")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
     public Task<IActionResult> GetById(string id, CancellationToken token) => QueryAsync(async () =>
     {
         if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var key) || key <= 0)
             return NotFound(new { message = "找不到異常紀錄" });
-        var item = await service.GetByIdAsync(key, token);
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
+        var items = await service.GetReviewerItemsAsync(HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>(),
+            actor, key, token);
+        var item = items.SingleOrDefault();
         return item is null ? NotFound(new { message = "找不到異常紀錄" }) : Ok(item);
     }, token);
 
-    [HttpPost("{id}/unresolvable")]
+    [NonAction]
     public IActionResult ReadOnlyOperation(string id) =>
         StatusCode(501, new ExceptionOperationResponse(false, "目前僅提供唯讀查詢，處置功能尚未開放。"));
 
-    [HttpPost("{id}/revalidate")]
+    [HttpPost("{id:long:min(1)}/unresolvable")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
+    [ServiceFilter(typeof(UploadCsrfFilter))]
+    [RequestSizeLimit(16384)]
+    public async Task<IActionResult> CloseReviewer(long id, [FromBody] MarkUnresolvableRequest request,
+        CancellationToken token)
+    {
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
+        try
+        {
+            await service.CloseReviewerAsync(id, actor, request, RequireSessionAsync, token);
+            return Ok(new ExceptionOperationResponse(true, "已標記為無法處理；病例仍維持阻擋。"));
+        }
+        catch (MrnWorkflowException error)
+        {
+            return StatusCode(error.Status, new ExceptionOperationResponse(false, error.Status switch
+            {
+                400 => "請填寫結案原因並重新載入異常版本。",
+                404 => "找不到異常紀錄。",
+                409 => "異常狀態已變更，請重新載入。",
+                _ => "審核授權已失效或暫時無法驗證。"
+            }));
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.SerializationFailure)
+        {
+            return Conflict(new ExceptionOperationResponse(false, "異常狀態已變更，請重新載入。"));
+        }
+        catch (Exception error) when (!token.IsCancellationRequested &&
+            error is NpgsqlException or TimeoutException or InvalidOperationException)
+        {
+            logger.LogWarning("Exception closure failed ({ErrorType})", error.GetType().Name);
+            return StatusCode(503, new ExceptionOperationResponse(false, "結案結果尚未確認，請重新查詢異常狀態。"));
+        }
+
+        async Task RequireSessionAsync()
+        {
+            if (!await AuthRegistration.RevalidateCurrentSessionAsync(HttpContext, User))
+                throw new MrnWorkflowException(AuthRegistration.IsAccountStoreUnavailable(HttpContext) ? 503 : 401,
+                    "SESSION_UNAVAILABLE");
+        }
+    }
+
+    [NonAction]
+    public Task<IActionResult> Revalidate(string id, MrnRevalidationRequest request,
+        MrnRevalidationService revalidation, CancellationToken token) =>
+        RevalidateCoreAsync(id, request, revalidation, null, token);
+
+    [HttpPost("{id:long:min(1)}/revalidate")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
+    [ServiceFilter(typeof(UploadCsrfFilter))]
     [RequestSizeLimit(16384)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-    public async Task<IActionResult> Revalidate(string id, [FromBody] MrnRevalidationRequest request,
+    public Task<IActionResult> RevalidateReviewer(string id, [FromBody] MrnRevalidationRequest request,
         [FromServices] MrnRevalidationService revalidation, CancellationToken token)
+    {
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor)
+            return Task.FromResult<IActionResult>(User.Identity?.IsAuthenticated == true
+                ? Forbid(AuthRegistration.Scheme) : Challenge(AuthRegistration.Scheme));
+        return RevalidateCoreAsync(id, request, revalidation, actor, token);
+    }
+
+    [RequestSizeLimit(16384)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    private async Task<IActionResult> RevalidateCoreAsync(string id, MrnRevalidationRequest request,
+        MrnRevalidationService revalidation, MedicalReviewerAuthorization.Actor? actor, CancellationToken token)
     {
         Response.Headers.CacheControl = "no-store";
         if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var key) || key <= 0)
             return NotFound(new { success = false, code = "NOT_AVAILABLE", message = "找不到可重新驗證的異常。" });
         try
         {
-            var (result, status) = await revalidation.RevalidateAsync(key, request,
-                Request.Headers["X-Mrn-Review-Credential"].ToString(), token);
+            var (result, status) = actor is null
+                ? await revalidation.RevalidateAsync(key, request, Request.Headers["X-Mrn-Review-Credential"].ToString(), token)
+                : await revalidation.RevalidateFormalAsync(key, request, actor,
+                    HttpContext.RequestServices.GetRequiredService<FormalMrnWorkJournal>(),
+                    HttpContext.RequestServices.GetRequiredService<IConfiguration>(), async _ =>
+                    {
+                        if (!await AuthRegistration.RevalidateCurrentSessionAsync(HttpContext, User))
+                            throw AuthRegistration.IsAccountStoreUnavailable(HttpContext)
+                                ? new MrnWorkflowException(503, "AUTHORIZATION_UNAVAILABLE")
+                                : new MrnWorkflowException(401, "SESSION_EXPIRED");
+                    }, token);
             return StatusCode(status, result);
         }
         catch (MrnWorkflowException error)
@@ -83,24 +168,29 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
         }
     }
 
-    [HttpPost("{id}/resolve")]
+    [HttpPost("{id:long:min(1)}/resolve")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
+    [ServiceFilter(typeof(UploadCsrfFilter))]
     [RequestSizeLimit(32768)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> Resolve(string id, [FromBody] MrnCorrectionRequest request,
         [FromServices] MrnCorrectionService corrections, CancellationToken token)
     {
         Response.Headers.CacheControl = "no-store";
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor)
+            return User.Identity?.IsAuthenticated == true ? Forbid(AuthRegistration.Scheme) : Challenge(AuthRegistration.Scheme);
         if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var key) || key <= 0)
             return NotFound();
         try
         {
-            return Ok(await corrections.SaveAsync(key, request,
-                Request.Headers["X-Mrn-Review-Credential"].ToString(), token));
+            return Ok(await corrections.SaveReviewerAsync(key, request,
+                HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>(), actor, RequireCurrentSessionAsync, token));
         }
         catch (MrnCorrectionException error)
         {
             return StatusCode(error.StatusCode, new ExceptionOperationResponse(false, error.Message));
         }
+
         catch (Exception error) when (!token.IsCancellationRequested &&
             (error is InvalidDataException or System.Text.Json.JsonException or
                 System.Security.Cryptography.CryptographicException))
@@ -113,22 +203,37 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
             logger.LogWarning("MRN correction save failed ({ErrorType})", error.GetType().Name);
             return StatusCode(503, new ExceptionOperationResponse(false, "人工修正暫時無法保存，請稍後以相同請求識別碼重試。"));
         }
+
+        async Task RequireCurrentSessionAsync()
+        {
+            if (!await AuthRegistration.RevalidateCurrentSessionAsync(HttpContext, User))
+                throw AuthRegistration.IsAccountStoreUnavailable(HttpContext)
+                    ? new MrnCorrectionException(503, "審核授權暫時無法驗證。")
+                    : new MrnCorrectionException(401, "工作階段已失效，請重新登入。");
+        }
     }
 
-    [HttpGet("{id}/evidence")]
+    [HttpGet("{id:long:min(1)}/evidence")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> GetEvidence(string id, [FromServices] MrnEvidenceService evidence,
+        [FromServices] ImagingAiDbContext database,
         CancellationToken token)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!evidence.IsAuthorized(Request.Headers["X-Mrn-Review-Credential"].ToString()))
-            return NotFound();
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
         if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var key) || key <= 0)
             return NotFound();
         try
         {
-            var result = await evidence.ReadAsync(key, token);
-            return result is null ? NotFound() : Ok(result);
+            var scope = HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>();
+            var source = await evidence.FindReviewerSourceAsync(key, scope, actor, token);
+            if (source is null) return NotFound();
+            var result = await evidence.ReadReviewerEvidenceAsync(key, source, actor, token);
+            if (result is null) return NotFound();
+            var rejected = await AuditReviewerReadAsync(key, source, scope, actor, evidence, database,
+                "VIEW_MRN_EVIDENCE", result.OcrAttemptId, token);
+            return rejected ?? Ok(result);
         }
         catch (Exception error) when (!token.IsCancellationRequested &&
             (error is IOException or InvalidDataException or UnauthorizedAccessException or
@@ -138,55 +243,39 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
             return Conflict(new { message = "來源證據不完整或版本已變更，請重新載入。" });
         }
         catch (Exception error) when (!token.IsCancellationRequested &&
-            (error is NpgsqlException or TimeoutException or InvalidOperationException))
+            (error is NpgsqlException or TimeoutException or InvalidOperationException or DbUpdateException))
         {
             logger.LogWarning("MRN evidence query failed ({ErrorType})", error.GetType().Name);
             return StatusCode(503, new { message = "證據暫時無法讀取。" });
         }
     }
 
-    [HttpGet("{id}/original-file")]
+    [HttpGet("{id:long:min(1)}/original-file")]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
     public async Task<IActionResult> GetOriginalFile(string id, [FromServices] MrnEvidenceService access,
-        [FromServices] ImagingAiDbContext database, [FromServices] IConfiguration configuration,
+        [FromServices] ImagingAiDbContext database,
         [FromServices] IWebHostEnvironment environment, CancellationToken token)
     {
         Response.Headers.CacheControl = "no-store";
-        var credential = Request.Headers["X-Mrn-Review-Credential"].ToString();
-        if (string.IsNullOrEmpty(credential))
-            return Unauthorized();
-        if (!access.IsAuthorized(credential))
-            return StatusCode(403);
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor) return Forbid(AuthRegistration.Scheme);
         if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var exceptionId) || exceptionId <= 0)
             return NotFound();
 
         FileStream? stream = null;
         try
         {
-            var reviewerId = configuration.GetValue<long>("MrnReview:ReviewerId");
-            if (reviewerId <= 0 || !await database.UserAccounts.AnyAsync(user =>
-                user.UserId == reviewerId && user.IsActive && user.Role.RoleCode == "MEDICAL_REVIEWER", token))
-                return StatusCode(403);
-
-            var allowed = configuration.GetSection("MrnReview:AllowedSyntheticCaseIds").Get<long[]>() ?? [];
-            var allowAll = access.AllowAllInDevelopment;
-            var report = await database.ExceptionQueues
-                .Where(item => item.ExceptionId == exceptionId && !item.Report.IsDeleted &&
-                    (allowAll || allowed.Contains(item.ReportId)))
-                .Select(item => new { item.ReportId, item.Report.StorageUri, item.Report.Sha256Hash })
-                .SingleOrDefaultAsync(token);
-            if (report?.StorageUri is not string storage ||
-                !Regex.IsMatch(storage, @"\APrivateUploads/[a-f0-9]{32}\.(pdf|png|jpg|jpeg)\z"))
-                return NotFound();
+            var scope = HttpContext.RequestServices.GetRequiredService<ReviewerCaseScope>();
+            var report = await access.FindReviewerSourceAsync(exceptionId, scope, actor, token);
+            if (report is null) return NotFound();
 
             var root = Path.Combine(environment.ContentRootPath, "PrivateUploads");
-            var path = Path.Combine(root, Path.GetFileName(storage));
-            if ((System.IO.File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0 ||
-                (System.IO.File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                return NotFound();
+            var path = MrnEvidenceService.OriginalPath(root, report.Storage);
 
             var extension = Path.GetExtension(path);
             stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
                 bufferSize: 65536, useAsync: true);
+            if (stream.Length > 20L * 1024 * 1024)
+                return StatusCode(413);
             var header = new byte[8];
             var headerSize = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, token);
             if (!UploadController.IsValidFileSignature(header.AsSpan(0, headerSize), extension))
@@ -194,18 +283,13 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
 
             stream.Position = 0;
             var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token));
-            if (!actualHash.Equals(report.Sha256Hash?.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (!actualHash.Equals(report.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
                 return Conflict();
             stream.Position = 0;
 
-            database.AuditTrails.Add(new AuditTrail
-            {
-                ActorId = reviewerId,
-                ReportId = report.ReportId,
-                Action = "VIEW_UNREDACTED_ORIGINAL",
-                AfterJson = JsonSerializer.Serialize(new { exceptionId })
-            });
-            await database.SaveChangesAsync(token);
+            var rejected = await AuditReviewerReadAsync(exceptionId, report, scope, actor, access, database,
+                "VIEW_UNREDACTED_ORIGINAL", null, token);
+            if (rejected is not null) return rejected;
 
             Response.Headers.XFrameOptions = "SAMEORIGIN";
             Response.Headers.ContentSecurityPolicy = "frame-ancestors 'self'";
@@ -220,7 +304,7 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
             stream = null; // MVC owns the stream once audit persistence has succeeded.
             return result;
         }
-        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or InvalidDataException)
         {
             return NotFound();
         }
@@ -236,6 +320,28 @@ public sealed class ExceptionsController(ExceptionService service, ILogger<Excep
             if (stream is not null)
                 await stream.DisposeAsync();
         }
+    }
+
+    private async Task<IActionResult?> AuditReviewerReadAsync(long exceptionId, MrnEvidenceService.ReviewerSource source,
+        ReviewerCaseScope scope, MedicalReviewerAuthorization.Actor actor, MrnEvidenceService evidence,
+        ImagingAiDbContext database, string action, Guid? attemptId, CancellationToken token)
+    {
+        if (!await AuthRegistration.RevalidateCurrentSessionAsync(HttpContext, User))
+            return AuthRegistration.IsAccountStoreUnavailable(HttpContext)
+                ? StatusCode(503, AuthRegistration.Problem(503, "account_store_unavailable"))
+                : Challenge(AuthRegistration.Scheme);
+        if (await evidence.FindReviewerSourceAsync(exceptionId, scope, actor, token) != source)
+            return NotFound();
+
+        database.AuditTrails.Add(new AuditTrail
+        {
+            ActorId = actor.UserId,
+            ReportId = source.ReportId,
+            Action = action,
+            AfterJson = JsonSerializer.Serialize(new { exceptionId, attemptId, outcome = "authorized_before_transfer" })
+        });
+        await database.SaveChangesAsync(token);
+        return null;
     }
 
     private async Task<IActionResult> QueryAsync(Func<Task<IActionResult>> query, CancellationToken token)

@@ -5,6 +5,8 @@ using System.Text.Json.Serialization;
 using ImagingAI.Web.Models;
 using ImagingAI.Web.Services;
 using ImagingAI.Web.Services.Interfaces;
+using Microsoft.JSInterop;
+using System.Net;
 
 namespace ImagingAI.Web.Services.Api;
 
@@ -12,6 +14,116 @@ public sealed class ApiExceptionService(HttpClient http, IConfiguration configur
     LocalDevelopmentAccess localAccess)
     : IExceptionService
 {
+    internal sealed class ReviewerQueue(IJSRuntime js)
+    {
+        private sealed record Reply(int Status, string Body);
+
+        internal Task<IReadOnlyList<ExceptionItem>> ListAsync(CancellationToken token) =>
+            ReadAsync<IReadOnlyList<ExceptionItem>>("/api/exceptions", token);
+
+        internal Task<MrnEvidence> EvidenceAsync(string id, CancellationToken token) =>
+            ReadAsync<MrnEvidence>("/api/exceptions/" + Uri.EscapeDataString(id) + "/evidence", token);
+
+        internal async Task<OperationResult> CloseAsync(string id, string note, string expectedVersion,
+            CancellationToken token)
+        {
+            var reply = await InvokeAsync("closeException", token, id, new { note, expectedVersion });
+            if (reply.Status == 401)
+                throw new HttpRequestException("審核授權已失效。", null, HttpStatusCode.Unauthorized);
+            if (reply.Status == 200 &&
+                JsonSerializer.Deserialize<ApiOperationResponse>(reply.Body, JsonOptions) is { Success: true })
+                return new(true, "已標記為無法處理；病例仍維持阻擋。");
+            return new(false, reply.Status switch
+            {
+                400 => "請填寫有效的結案原因。",
+                403 => "安全驗證未通過，請重新整理後再試。",
+                404 or 409 => "異常狀態已變更，請重新載入。",
+                _ => "結案結果尚未確認，請重新查詢異常狀態。"
+            });
+        }
+
+        internal async Task<MrnRevalidationCallResult> RevalidateAsync(string id, MrnRevalidationRequest request,
+            CancellationToken token)
+        {
+            var reply = await InvokeAsync("revalidateMrn", token, id, request);
+            if (reply.Status == 401)
+                throw new HttpRequestException("審核授權已失效。", null, HttpStatusCode.Unauthorized);
+            if (reply.Status != 200)
+                return new(null, reply.Status, reply.Status switch
+                {
+                    400 => "重新驗證資料無效，請重新載入證據。",
+                    403 => "安全驗證未通過，請重新整理後再試。",
+                    404 => "找不到可重新驗證的異常。",
+                    409 => "修正版本或來源已變更，請重新載入。",
+                    _ => "結果尚未確認，請使用相同請求重試。"
+                }, reply.Status is not (400 or 403 or 404 or 409));
+
+            var result = JsonSerializer.Deserialize<MrnRevalidationResponse>(reply.Body, JsonOptions);
+            if (result is not { Success: true, CloudUploadAllowed: false } ||
+                result.RequestId != request.RequestId || result.CorrectionVersion != request.ExpectedCorrectionVersion ||
+                (result.Passed
+                    ? result.ExceptionStatus != "RESOLVED" || result.ProcessingStatus != "MRN_REVALIDATED" ||
+                        !result.ResumeQueued || !result.ResumeJobId.HasValue || result.ResumeJobId == Guid.Empty
+                    : result.ExceptionStatus != "FIXED_PENDING_REVALIDATION" ||
+                        result.ProcessingStatus != "MRN_REVIEW_REQUIRED" || result.ResumeQueued || result.ResumeJobId.HasValue))
+                return new(null, reply.Status, "重新驗證結果尚未確認，請使用相同請求重試。", true);
+            return new(result, reply.Status, result.Message);
+        }
+
+        internal async Task<MrnCorrectionSaveResult> SaveAsync(string id, MrnCorrectionRequest correction,
+            CancellationToken token)
+        {
+            var response = await InvokeAsync("saveMrnCorrection", token, id, correction);
+            if (response.Status == 401)
+                throw new HttpRequestException("審核授權已失效。", null, (HttpStatusCode)response.Status);
+            if (response.Status != 200)
+                return new(null, response.Status, response.Status switch
+                {
+                    400 => "修正內容、病歷號格式或證據確認無效。",
+                    403 => "安全驗證未通過，請重新整理後再試。",
+                    404 => "找不到可處置的異常。",
+                    409 => "來源或修正版本已變更，請重新載入。",
+                    _ => "保存結果尚未確認，請使用同一請求重試。"
+                }, response.Status is not (400 or 403 or 404 or 409));
+
+            var saved = JsonSerializer.Deserialize<MrnCorrectionResponse>(response.Body, JsonOptions);
+            if (saved is not { Success: true, ExceptionStatus: "FIXED_PENDING_REVALIDATION",
+                ProcessingStatus: "MRN_REVIEW_REQUIRED", ValidationStatus: "NOT_RUN",
+                ResumeQueued: false, CloudUploadAllowed: false } || saved.RequestId != correction.RequestId ||
+                saved.CorrectionVersion <= correction.ExpectedCorrectionVersion)
+                throw new InvalidDataException();
+            return new(saved, 200, saved.Message);
+        }
+
+        internal async Task<ExceptionItem?> DetailAsync(string id, CancellationToken token)
+        {
+            try { return await ReadAsync<ExceptionItem>("/api/exceptions/" + Uri.EscapeDataString(id), token); }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound) { return null; }
+        }
+
+        private async Task<T> ReadAsync<T>(string path, CancellationToken token)
+        {
+            var response = await InvokeAsync("read", token, path);
+            if (response.Status != 200)
+                throw new HttpRequestException("無法讀取異常佇列。", null, (HttpStatusCode)response.Status);
+            return JsonSerializer.Deserialize<T>(response.Body, JsonOptions)
+                ?? throw new InvalidDataException("Exception response is missing.");
+        }
+
+        private async Task<Reply> InvokeAsync(string operation, CancellationToken token, params object[] args)
+        {
+            await using var module = await js.InvokeAsync<IJSObjectReference>("import", token, "./js/reviewerDashboard.js");
+            var id = Guid.NewGuid().ToString("N");
+            try { return await module.InvokeAsync<Reply>(operation, token, [id, .. args]); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                try { await module.InvokeVoidAsync("cancel", id); }
+                catch (JSDisconnectedException) { }
+                throw;
+            }
+        }
+    }
+
     public async Task<HttpResponseMessage> GetOriginalFileAsync(string exceptionId, CancellationToken token)
     {
         var credential = configuration["MrnReview:TestCredential"];

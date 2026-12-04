@@ -1,8 +1,8 @@
 @page "/reviewer/exceptions"
 @implements IAsyncDisposable
+@using ImagingAI.Web.Services.Api
 
-@inject IExceptionService ExceptionService
-@inject IAuthService Auth
+@inject IServiceProvider Services
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
 @inject IDialogService DialogService
@@ -18,11 +18,11 @@
              ValueChanged="OnCategoryChanged"
              AriaLabel="依異常類別篩選" />
 
-@if (_items is null)
+@if (_items is null && !_formalLoadFailed)
 {
     <MudProgressLinear Indeterminate="true" Color="Color.Primary" />
 }
-else if (_items.Count == 0 && _selected is null)
+else if (_items is { Count: 0 } && _selected is null)
 {
     <div class="ia-card empty-card">
         <MudIcon Icon="@Icons.Material.Outlined.TaskAlt"
@@ -35,7 +35,7 @@ else if (_items.Count == 0 && _selected is null)
         </div>
     </div>
 }
-else
+else if (_items is not null)
 {
     <div class="layout">
 
@@ -106,7 +106,7 @@ else
                     </div>
 
                     <MudButton OnClick="OpenOriginalDocumentDialogAsync"
-                               Disabled="@(ExceptionService is not ImagingAI.Web.Services.Api.ApiExceptionService)"
+                               Disabled="@(!CanOpenOriginal)"
                                Variant="Variant.Outlined"
                                Class="ia-btn">
                         檢視原始病歷與解析結果
@@ -338,7 +338,7 @@ else
                     {
                         <MudCheckBox T="bool"
                                      @bind-Value="_merge"
-                                     Disabled="@(_busy || IsPendingRevalidation)"
+                                     Disabled="@(IsFormal || _busy || IsPendingRevalidation)"
                                      Color="Color.Tertiary"
                                      Class="merge"
                                      Label="申請合併至既有病人（目前僅模擬，不會修改 Patient 資料）" />
@@ -352,23 +352,23 @@ else
                         <textarea id="fix-note"
                                   class="ia-field"
                                   rows="2"
-                                  disabled="@DraftLocked"
+                                  disabled="@(DraftLocked && !CanCloseSelected)"
                                   maxlength="2000"
-                                  placeholder="@(IsMrnMismatch ? "請填寫修正依據（必填，將加密保存）" : "此類異常的人工處置尚未開放")"
+                                  placeholder="@(CanCloseSelected ? "請填寫修正依據或無法處理原因" : IsMrnMismatch ? "請填寫修正依據（必填，將加密保存）" : "此類異常的人工處置尚未開放")"
                                   @bind="_note"
                                   @bind:event="oninput"></textarea>
                     </div>
 
                     <div class="fix-actions">
                         <span class="muted small">
-                            目前僅開放 MRN 不一致的人工修正與重新驗證；無法處理尚未開放。
+                            標記為無法處理後，病例仍維持阻擋。
                         </span>
 
                         <div class="buttons">
 
                             <MudButton Variant="Variant.Outlined"
                                        Class="ia-btn ia-btn--danger"
-                                       Disabled="true"
+                                       Disabled="@(!CanCloseSelected || string.IsNullOrWhiteSpace(_note))"
                                        OnClick="MarkUnresolvableAsync">
                                 標記為無法處理
                             </MudButton>
@@ -433,6 +433,15 @@ else
     private string? _revalidationError;
     private string? _progressError;
     private CancellationTokenSource? _progressPoll;
+    private readonly CancellationTokenSource _formalLifetime = new();
+    private CancellationTokenSource? _formalSelection;
+    private CancellationTokenSource? _formalEvidence;
+    private IDialogReference? _formalPreview;
+    private ApiExceptionService.ReviewerQueue? _formal;
+    private bool _formalLoadFailed;
+    private bool IsFormal => _formal is not null;
+    private IExceptionService ExceptionService => Services.GetRequiredService<IExceptionService>();
+    private bool CanOpenOriginal => IsFormal || ExceptionService is ApiExceptionService;
     private bool IsMrnMismatch => _selected?.Code == "MRN_MISMATCH";
     private bool DraftLocked => !IsMrnMismatch || _busy || IsPendingRevalidation || _pendingCorrection is not null;
     private bool CanSaveMrnCorrection => IsMrnMismatch && !_busy && !_evidenceLoading &&
@@ -442,6 +451,7 @@ else
           !string.IsNullOrWhiteSpace(_fixValue) && _fixValue.Trim().EnumerateRunes().Count() <= 50 &&
           !string.IsNullOrWhiteSpace(_note) && _note.Length <= 2000 && _confirmedSources.Count > 0));
     private bool CanRevalidateMrn => ExceptionText.CanRevalidate(_selected, _busy) && !_evidenceLoading;
+    private bool CanCloseSelected => IsFormal && !_busy && _selected?.ExpectedVersion is not null;
 
     private void ConfirmSource(MrnEvidenceReference reference, bool confirmed)
     {
@@ -451,7 +461,7 @@ else
 
     private async Task OpenOriginalDocumentDialogAsync()
     {
-        if (_selected is null || ExceptionService is not ImagingAI.Web.Services.Api.ApiExceptionService)
+        if (_selected is null || !CanOpenOriginal)
             return;
 
         var parameters = new DialogParameters<OriginalDocumentPreviewDialog>
@@ -470,15 +480,41 @@ else
             BackdropClick = false
         };
 
-        await DialogService.ShowAsync<OriginalDocumentPreviewDialog>(
+        var selection = _selected;
+        var dialog = await DialogService.ShowAsync<OriginalDocumentPreviewDialog>(
             $"病例 #{_selected.CaseId} - 未去識別化原始上傳文件",
             parameters,
             options);
+        if (IsFormal)
+        {
+            if (!ReferenceEquals(selection, _selected) || _formalLifetime.IsCancellationRequested)
+                dialog.Close();
+            else
+            {
+                _formalPreview?.Close();
+                _formalPreview = dialog;
+                await dialog.Result;
+                if (ReferenceEquals(_formalPreview, dialog))
+                {
+                    _formalPreview = null;
+                    _formalEvidence?.Cancel();
+                    _formalEvidence = null;
+                    _evidenceLoading = false;
+                    _mrnEvidence = null;
+                    _confirmedSources.Clear();
+                }
+            }
+        }
     }
 
     private async Task LoadMrnEvidenceAsync()
     {
         if (_selected?.Code != "MRN_MISMATCH" || _evidenceLoading || _busy || _pendingCorrection is not null) return;
+        if (IsFormal)
+        {
+            await LoadFormalEvidenceAsync(_selected);
+            return;
+        }
         var id = _selected.Id;
         var request = ++_evidenceRequest;
         _evidenceLoading = true;
@@ -510,12 +546,53 @@ else
         }
     }
 
+    private async Task LoadFormalEvidenceAsync(ExceptionItem selection)
+    {
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_formalLifetime.Token);
+        _formalEvidence = request;
+        var token = request.Token;
+        _evidenceLoading = true;
+        _evidenceError = null;
+        _mrnEvidence = null;
+        _confirmedSources.Clear();
+        try
+        {
+            var evidence = await _formal!.EvidenceAsync(selection.Id, token);
+            token.ThrowIfCancellationRequested();
+            if (evidence.ExceptionId != selection.Id || evidence.ReportId != selection.CaseId)
+                throw new InvalidDataException();
+            _mrnEvidence = evidence;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
+        catch (Exception error) when (IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested) _evidenceError = "無法取得此異常的 MRN 證據，請稍後重試。";
+        }
+        finally
+        {
+            if (ReferenceEquals(_formalEvidence, request))
+            {
+                _formalEvidence = null;
+                _evidenceLoading = false;
+            }
+        }
+    }
+
     private bool IsPendingRevalidation =>
         _selected?.Status == ExceptionStatus.FixedPendingRevalidation;
 
-    private string UserName =>
-        Auth.CurrentUser?.DisplayName
-        ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+    private string UserName
+    {
+        get
+        {
+            var auth = Services.GetRequiredService<IAuthService>();
+            return auth.CurrentUser?.DisplayName ?? auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+        }
+    }
 
     private IEnumerable<ExceptionItem> FilteredItems =>
         (_items ?? [])
@@ -523,18 +600,103 @@ else
 
     private IReadOnlyList<ChipOption<ExceptionCategory?>> CategoryOptions =>
     [
-        new(null, "全部", _items?.Count ?? 0),
+        new(null, "全部", IsFormal ? _items?.Count : _items?.Count ?? 0),
 
         .. Enum.GetValues<ExceptionCategory>()
             .Select(c => new ChipOption<ExceptionCategory?>(
                 c,
                 ExceptionText.CategoryLabel(c),
-                _items?.Count(e => e.Category == c) ?? 0))
+                IsFormal ? _items?.Count(e => e.Category == c) : _items?.Count(e => e.Category == c) ?? 0))
     ];
 
     protected override async Task OnInitializedAsync()
     {
+        _formal = Services.GetService<ApiExceptionService.ReviewerQueue>();
+        if (IsFormal) return;
         await LoadAsync(preferExceptionId: ExceptionFromQuery, preferCaseId: CaseFromQuery);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _formal is not { } formal) return;
+        var token = _formalLifetime.Token;
+        try
+        {
+            var items = await formal.ListAsync(token);
+            token.ThrowIfCancellationRequested();
+            _items = items;
+            var id = ExceptionFromQuery ?? (CaseFromQuery is { } caseId
+                ? items.FirstOrDefault(item => item.CaseId == caseId)?.Id
+                : FilteredItems.FirstOrDefault()?.Id);
+            if (id is not null) await SelectFormalAsync(id);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
+        catch (Exception error) when (IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested)
+            {
+                _formalLoadFailed = true;
+                Snackbar.Add("無法載入異常佇列，請重新整理後再試。", Severity.Error);
+            }
+        }
+        if (!token.IsCancellationRequested) StateHasChanged();
+    }
+
+    private async Task SelectFormalAsync(string id)
+    {
+        _formalSelection?.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_formalLifetime.Token);
+        _formalSelection = request;
+        var token = request.Token;
+        ClearMrnDraft();
+        _selected = null;
+        try
+        {
+            var item = await _formal!.DetailAsync(id, token);
+            token.ThrowIfCancellationRequested();
+            if (item is null)
+            {
+                _items = _items?.Where(row => row.Id != id).ToArray();
+                Snackbar.Add("找不到異常紀錄。", Severity.Info);
+                return;
+            }
+            _selected = item;
+            SetReviewUri(item.Id, null);
+            if (item.Code == "MRN_MISMATCH") await LoadFormalEvidenceAsync(item);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
+        catch (Exception error) when (IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested) Snackbar.Add("無法載入異常明細。", Severity.Error);
+        }
+        finally
+        {
+            if (ReferenceEquals(_formalSelection, request)) _formalSelection = null;
+        }
+    }
+
+    private static bool IsSessionFailure(HttpRequestException error) =>
+        error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden;
+
+    private static bool IsReadFailure(Exception error) =>
+        error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException or InvalidDataException;
+
+    private void ClearFormalSession()
+    {
+        _formalLifetime.Cancel();
+        _items = null;
+        _selected = null;
+        ClearMrnDraft();
+        Services.GetService<ApiNavBadgeService.ReviewerDashboardBadges>()?.Publish(null);
+        Navigation.NavigateTo("/login", forceLoad: true);
     }
 
     private async Task LoadAsync(
@@ -574,6 +736,7 @@ else
     private async Task OnCategoryChanged(ExceptionCategory? category)
     {
         if (_busy) return;
+        _formalSelection?.Cancel();
         _category = category;
 
         if (_selected is null ||
@@ -595,6 +758,11 @@ else
 
     private async Task SelectAsync(ExceptionItem item)
     {
+        if (IsFormal)
+        {
+            await SelectFormalAsync(item.Id);
+            return;
+        }
         ClearMrnDraft();
         _selected = item;
         SetReviewUri(item.Id, null);
@@ -610,6 +778,10 @@ else
 
     private void ClearMrnDraft()
     {
+        _formalEvidence?.Cancel();
+        _formalEvidence = null;
+        _formalPreview?.Close();
+        _formalPreview = null;
         StopProgressPolling();
         ++_evidenceRequest;
         _mrnEvidence = null;
@@ -630,6 +802,7 @@ else
     private string AssigneeText(string assignee) =>
         string.IsNullOrEmpty(assignee)
             ? "未指派"
+            : IsFormal ? assignee
             : assignee == UserName
                 ? "我"
                 : assignee;
@@ -644,9 +817,13 @@ else
             _reason!.Value, _fixValue.Trim(),
             _confirmedSources.OrderBy(r => r.Page).ThenBy(r => r.BlockId, StringComparer.Ordinal).ToArray(), _note);
         _busy = true;
+        var token = _formalLifetime.Token;
         try
         {
-            var result = await ExceptionService.SaveMrnCorrectionAsync(id, _pendingCorrection);
+            var result = _formal is { } formal
+                ? await formal.SaveAsync(id, _pendingCorrection, token)
+                : await ExceptionService.SaveMrnCorrectionAsync(id, _pendingCorrection);
+            if (IsFormal && (token.IsCancellationRequested || !ReferenceEquals(selected, _selected))) return;
             if (result.Response is { Success: true } saved)
             {
                 selected.Status = ExceptionStatus.FixedPendingRevalidation;
@@ -662,13 +839,28 @@ else
                     Snackbar.Add("文件與病例不符，仍需確認來源，不會恢復處理。", Severity.Warning);
                 try
                 {
-                    var refreshed = await ExceptionService.GetOpenExceptionsAsync();
+                    var refreshed = _formal is { } queue
+                        ? await queue.ListAsync(token)
+                        : await ExceptionService.GetOpenExceptionsAsync();
+                    if (IsFormal && token.IsCancellationRequested) return;
                     var current = refreshed.FirstOrDefault(item => item.Id == id);
                     if (current?.Status != ExceptionStatus.FixedPendingRevalidation)
                         throw new InvalidOperationException();
                     _items = refreshed;
                     await SelectAsync(current);
+                    if (IsFormal && !token.IsCancellationRequested)
+                    {
+                        var dashboard = Services.GetRequiredService<ApiCaseService.ReviewerDashboard>();
+                        var stats = await dashboard.GetStatsAsync(token);
+                        if (!token.IsCancellationRequested)
+                            Services.GetService<ApiNavBadgeService.ReviewerDashboardBadges>()?.Publish(stats);
+                    }
                 }
+                catch (HttpRequestException error) when (IsFormal && IsSessionFailure(error))
+                {
+                    if (!token.IsCancellationRequested) ClearFormalSession();
+                }
+                catch (OperationCanceledException) when (IsFormal && token.IsCancellationRequested) { }
                 catch
                 {
                     Snackbar.Add("保存成功，但異常清單更新失敗，請稍後重新整理。", Severity.Warning);
@@ -686,6 +878,11 @@ else
                 }
             }
         }
+        catch (HttpRequestException error) when (IsFormal && IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
+        catch (OperationCanceledException) when (IsFormal && token.IsCancellationRequested) { }
         catch
         {
             Snackbar.Add("保存結果尚未確認，請按相同按鈕重試原請求。", Severity.Error);
@@ -708,7 +905,9 @@ else
             if (_mrnEvidence is null || _mrnEvidence.ReportId != _selected.CaseId ||
                 _mrnEvidence.CurrentCorrectionVersion is null or < 1 || _mrnEvidence.LastCorrectionRequestId is null)
             {
-                var evidenceResult = await ExceptionService.GetMrnEvidenceAsync(id);
+                var evidenceResult = _formal is { } queue
+                    ? new MrnEvidenceResult(await queue.EvidenceAsync(id, _formalLifetime.Token), null)
+                    : await ExceptionService.GetMrnEvidenceAsync(id);
                 if (evidenceResult.Evidence is null || evidenceResult.Error is not null ||
                     evidenceResult.Evidence.ReportId != _selected.CaseId ||
                     evidenceResult.Evidence.CurrentCorrectionVersion is null or < 1 ||
@@ -727,7 +926,9 @@ else
                 evidence.OriginalSha256, evidence.CandidateSha256);
             SetReviewUri(id, _pendingRevalidation.RequestId);
 
-            var result = await ExceptionService.RevalidateMrnAsync(id, _pendingRevalidation);
+            var result = _formal is { } formalQueue
+                ? await formalQueue.RevalidateAsync(id, _pendingRevalidation, _formalLifetime.Token)
+                : await ExceptionService.RevalidateMrnAsync(id, _pendingRevalidation);
             if (result.Response is { Success: true } response)
             {
                 _pendingRevalidation = null;
@@ -762,7 +963,12 @@ else
                 }
             }
         }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException)
+        catch (HttpRequestException error) when (IsFormal && IsSessionFailure(error))
+        {
+            ClearFormalSession();
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or
+            JSException or System.Text.Json.JsonException)
         {
             _revalidationError = "重新驗證結果尚未確認；請使用相同請求識別碼重試。";
             Snackbar.Add(_revalidationError, Severity.Error);
@@ -776,6 +982,18 @@ else
 
     private async Task RefreshSelectedDetailAsync(string id)
     {
+        if (_formal is { } queue)
+        {
+            var token = _formalLifetime.Token;
+            var current = await queue.DetailAsync(id, token);
+            var items = await queue.ListAsync(token);
+            var stats = await Services.GetRequiredService<ApiCaseService.ReviewerDashboard>().GetStatsAsync(token);
+            if (token.IsCancellationRequested) return;
+            if (_selected?.Id == id && current is not null) _selected = current;
+            _items = items;
+            Services.GetService<ApiNavBadgeService.ReviewerDashboardBadges>()?.Publish(stats);
+            return;
+        }
         var detail = await ExceptionService.GetExceptionAsync(id);
         if (_selected?.Id == id && detail is not null) _selected = detail;
         _items = await ExceptionService.GetOpenExceptionsAsync();
@@ -813,7 +1031,9 @@ else
             for (var attempt = 0; attempt < 600; attempt++)
             {
                 await Task.Delay(TimeSpan.FromSeconds(3), token);
-                var detail = await ExceptionService.GetExceptionAsync(exceptionId);
+                var detail = _formal is { } queue
+                    ? await queue.DetailAsync(exceptionId, token)
+                    : await ExceptionService.GetExceptionAsync(exceptionId);
                 if (token.IsCancellationRequested || _selected?.Id != exceptionId) return;
                 if (detail is null)
                 {
@@ -843,6 +1063,10 @@ else
             await InvokeAsync(StateHasChanged);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (IsFormal && IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
         catch (Exception error) when (error is HttpRequestException or InvalidOperationException)
         {
             if (!token.IsCancellationRequested) _progressError = "背景狀態查詢暫時失敗；可重新整理頁面重試。";
@@ -855,14 +1079,44 @@ else
 
     public ValueTask DisposeAsync()
     {
+        _formalLifetime.Cancel();
+        _formalPreview?.Close();
+        _formalPreview = null;
+        _mrnEvidence = null;
+        _formalLifetime.Dispose();
         StopProgressPolling();
         return ValueTask.CompletedTask;
     }
 
-    private Task MarkUnresolvableAsync()
+    private async Task MarkUnresolvableAsync()
     {
-        Snackbar.Add("標記為無法處理尚未開放。", Severity.Info);
-        return Task.CompletedTask;
+        if (!CanCloseSelected || _formal is not { } queue || _selected is not { ExpectedVersion: { } version } selected)
+            return;
+        var note = _note.Trim();
+        if (note.Length is 0 or > 2000) return;
+        var token = _formalLifetime.Token;
+        _busy = true;
+        try
+        {
+            if (await DialogService.ShowMessageBox("確認處理", "標記為無法處理後，病例仍維持阻擋。",
+                    yesText: "確認", cancelText: "取消") != true || token.IsCancellationRequested ||
+                !ReferenceEquals(selected, _selected)) return;
+            var result = await queue.CloseAsync(selected.Id, note, version, token);
+            if (token.IsCancellationRequested) return;
+            Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Warning);
+            if (result.Succeeded && ReferenceEquals(selected, _selected)) ClearMrnDraft();
+            await RefreshSelectedDetailAsync(selected.Id);
+        }
+        catch (HttpRequestException error) when (IsSessionFailure(error))
+        {
+            if (!token.IsCancellationRequested) ClearFormalSession();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (IsReadFailure(error))
+        {
+            Snackbar.Add("結案結果尚未確認，請重新查詢異常狀態。", Severity.Warning);
+        }
+        finally { _busy = false; }
     }
 
     private async Task AfterActionAsync(

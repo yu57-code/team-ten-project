@@ -1,23 +1,48 @@
 using System.Globalization;
+using System.Data;
 using System.Text.Json;
 using ImagingAI.Api.Data;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Models;
 using ImagingAI.Api.Models.Database;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql;
 
 namespace ImagingAI.Api.Services;
 
 public sealed class OcrReviewService(
     ImagingAiDbContext db,
     IConfiguration configuration,
-    IWebHostEnvironment environment)
+    IWebHostEnvironment environment,
+    ReviewService reviewService)
 {
+    private const int ReviewerDraftSchema = 1;
+    private const int MaxReviewerDraftBytes = 48 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true
     };
 
     private sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence);
+
+    internal sealed record ReviewerDraftSnapshot(
+        int SchemaVersion,
+        long ReportId,
+        long ReviewerId,
+        string PublicationVersion,
+        string FieldSourceVersion,
+        Guid OcrAttemptId,
+        int Version,
+        DateTimeOffset SavedAt,
+        Dictionary<string, string> Fields,
+        List<ReviewerDraftResult> Results,
+        List<ReviewerDraftObservation> Observations,
+        string Comment);
+
+    internal sealed record ReviewerDraftResult(string Key, string Title, bool Confirmed);
+    internal sealed record ReviewerDraftObservation(string Item, string Unit, string Value, bool CodeMapped);
 
     private sealed record DeidDiskPayload(
         List<ReviewDocPageDto> Pages,
@@ -102,10 +127,21 @@ public sealed class OcrReviewService(
 
     /// <summary>取得所有待覆核病例摘要清單（純資料庫高速查詢，供待覆核抽屜面板搜尋與快速切換）。</summary>
     public async Task<IReadOnlyList<PendingReviewSummaryDto>> GetPendingReviewSummariesAsync(CancellationToken token)
+        => await ReadPendingSummariesAsync(db.ClinicalReports.AsNoTracking()
+            .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW"), token);
+
+    internal async Task<IReadOnlyList<PendingReviewSummaryDto>> GetReviewerPendingSummariesAsync(
+        ReviewerCaseScope scope, MedicalReviewerAuthorization.Actor actor, CancellationToken token)
     {
-        var items = await db.ClinicalReports
-            .AsNoTracking()
-            .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW")
+        var ids = await reviewService.GetReviewerPendingIdsAsync(scope, actor, token);
+        return ids.Length == 0 ? [] : await ReadPendingSummariesAsync(
+            reviewService.ReviewerPendingReports(scope, actor).Where(report => ids.Contains(report.ReportId)), token);
+    }
+
+    private async Task<IReadOnlyList<PendingReviewSummaryDto>> ReadPendingSummariesAsync(
+        IQueryable<ClinicalReport> reports, CancellationToken token)
+    {
+        var items = await reports
             .OrderByDescending(r => r.UploadedAt)
             .ThenByDescending(r => r.ReportId)
             .Select(r => new
@@ -135,6 +171,486 @@ public sealed class OcrReviewService(
             })
             .ToList();
     }
+
+    internal async Task<CaseReviewDetailDto?> GetReviewerDetailAsync(long id, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CancellationToken token)
+    {
+        if (!await reviewService.CanReadReviewerPendingAsync(scope, actor, id, token)) return null;
+        var publication = await reviewService.ReadReviewerPublicationAsync(id, token);
+        if (publication is null || (await reviewService.GetPreviewAsync(id, 1, token, publication.Version)).Status
+            != ReviewPreviewStatus.Success) return null;
+        var payload = await TryLoadDeidPayloadFromDiskAsync(id, token, publication.Manifest);
+        if (payload is null || payload.Pages.Count == 0) return null;
+        var report = await reviewService.ReviewerPendingReports(scope, actor).Where(row => row.ReportId == id)
+            .Select(row => new { row.UploadedAt, row.ReportType, row.Comment, row.ReportDate, row.StudyDate,
+                row.PhysicianSpecialty }).SingleOrDefaultAsync(token);
+        if (report is null) return null;
+        var draftRecord = await db.ReviewRecords.AsNoTracking().Where(record => record.ReportId == id &&
+                record.ReviewerId == actor.UserId && record.ReviewStatus == "DRAFT_SAVED")
+            .OrderByDescending(record => record.DataVersion).ThenByDescending(record => record.ReviewId)
+            .Select(record => new { record.DataVersion, record.ReviewComment }).FirstOrDefaultAsync(token);
+        var fields = new List<ReviewExtractedFieldDto>();
+        var fieldEvidence = await reviewService.GetFieldsAsync(id, token);
+        if (fieldEvidence.Data is null || publication.OcrAttemptId == Guid.Empty ||
+            fieldEvidence.Data.OcrAttemptId != publication.OcrAttemptId) return null;
+        var reportTypeOptions = (await GetKnownReportTypesAsync(token)).ToList();
+        var sourceReportType = publication.FormalFields?.ReportType.Value ??
+            fieldEvidence.Data.Fields.ReportType.Value ?? payload.ReportHeaderTitle;
+        if (!string.IsNullOrWhiteSpace(sourceReportType) &&
+            !reportTypeOptions.Contains(sourceReportType, StringComparer.Ordinal))
+            reportTypeOptions.Insert(0, sourceReportType);
+        if (publication.FormalFields is { } verified)
+        {
+            Add("gender", "性別", verified.Gender);
+            Add("reportDate", "報告日期", verified.ReportDate);
+            Add("reportType", "報告類型", verified.ReportType,
+                null, ReviewFieldKind.Select, reportTypeOptions);
+        }
+        else
+        {
+            var dateEvidence = fieldEvidence.Data.Fields.ReportDate;
+            var dateSource = dateEvidence.Candidates.Count == 1 &&
+                dateEvidence.Candidates[0].Value == payload.StudyDate ? dateEvidence.Candidates[0] : null;
+            fields.Add(new()
+            {
+                Key = "studyDate", Label = "檢查日期",
+                Value = payload.StudyDate ?? "",
+                Kind = ReviewFieldKind.Mono,
+                Confidence = dateSource?.Confidence ?? payload.StudyDateConf,
+                Sources = dateSource is null ? [] : [new ReviewSourceCandidateDto(
+                    dateSource.Source, dateSource.Page, dateSource.BlockId, dateSource.Bbox, dateSource.Confidence)],
+                Hint = dateSource is null ? "請依去識別化文件核對"
+                    : $"{dateSource.Confidence:0.00}・第 {dateSource.Page} 頁"
+            });
+            var typeEvidence = fieldEvidence.Data.Fields.ReportType;
+            fields.Add(new()
+            {
+                Key = "reportType", Label = "報告類型",
+                Value = typeEvidence.Value ?? payload.ReportHeaderTitle ?? string.Empty,
+                Confidence = typeEvidence.Candidates.Count == 1 ? typeEvidence.Candidates[0].Confidence : null,
+                Sources = typeEvidence.Candidates.Select(candidate => new ReviewSourceCandidateDto(
+                    candidate.Source, candidate.Page, candidate.BlockId, candidate.Bbox, candidate.Confidence)).ToArray(),
+                Hint = typeEvidence.Candidates.Count == 1
+                    ? $"{typeEvidence.Candidates[0].Confidence:0.00}・第 {typeEvidence.Candidates[0].Page} 頁"
+                    : "請依去識別化文件核對",
+                Kind = ReviewFieldKind.Select, Options = reportTypeOptions
+            });
+            fields.Add(new() { Key = "specialty", Label = "科別",
+                Value = payload.Specialty ?? string.Empty, Confidence = payload.SpecialtyConf,
+                Hint = payload.SpecialtyConf is { } confidence ? $"{confidence:0.00}・去識別化 OCR" : "去識別化 OCR",
+                Kind = ReviewFieldKind.Text });
+            fields.Add(new() { Key = "case_summary", Label = "檢查摘要 / 結論",
+                Value = payload.ClinicalSummary ?? string.Empty, Confidence = payload.ClinicalSummaryConf,
+                Hint = payload.ClinicalSummaryConf is { } summaryConfidence
+                    ? $"{summaryConfidence:0.00}・去識別化 OCR 診斷結論" : "去識別化 OCR 診斷結論",
+                Kind = ReviewFieldKind.TextArea, Rows = 4 });
+        }
+        var fieldSourceVersion = ReviewService.CreateFieldSourceVersion(publication.Version, fieldEvidence.Data);
+        var detail = new CaseReviewDetailDto
+        {
+            CaseId = id.ToString(CultureInfo.InvariantCulture), PublicationVersion = publication.Version,
+            FieldSourceVersion = fieldSourceVersion,
+            OcrAttemptId = fieldEvidence.Data.OcrAttemptId,
+            MaskedMrn = "未綁定病歷號", UploadedAt = report.UploadedAt,
+            ReportType = ResolveReportType(publication.FormalFields?.ReportType.Value ??
+                fieldEvidence.Data.Fields.ReportType.Value ?? payload.ReportHeaderTitle, null), Pages = payload.Pages,
+            ReportTypeConfidence = (publication.FormalFields?.ReportType ?? fieldEvidence.Data.Fields.ReportType)
+                .Candidates.Count == 1
+                    ? (publication.FormalFields?.ReportType ?? fieldEvidence.Data.Fields.ReportType).Candidates[0].Confidence
+                    : null,
+            Version = await CurrentReviewerVersionAsync(id, token),
+            OcrQuality = payload.OcrQuality, MaskedCount = payload.MaskedCount, RequiredFields = fields,
+            Comment = string.Empty,
+            ImportantResults = payload.DiagnosisItems.Select((item, index) => new ReviewImportantResultDto
+            {
+                Key = $"ocr-diag-{index + 1}", Title = item.Text, Source = $"第 {ParsePage(item.LineKey)} 頁・OCR 診斷結論",
+                Significance = ReviewSignificance.Significant, Confidence = item.Confidence,
+                SourcePage = ParsePage(item.LineKey), SourceLineKey = item.LineKey
+            }).ToList()
+        };
+        if (draftRecord is not null)
+        {
+            if (!TryApplyReviewerDraft(detail, id, actor.UserId, draftRecord.DataVersion,
+                    draftRecord.ReviewComment))
+                detail.DraftSourceConflict = true;
+        }
+        else
+        {
+            detail.DraftSourceConflict = await db.ReviewRecords.AsNoTracking().AnyAsync(record =>
+                record.ReportId == id && record.ReviewerId == actor.UserId && record.ReviewStatus == "DRAFT", token);
+        }
+        var latestPublication = await reviewService.ReadReviewerPublicationAsync(id, token);
+        var latestFields = await reviewService.GetFieldsAsync(id, token);
+        if (latestPublication is null || latestFields.Data is null ||
+            latestPublication.Version != publication.Version || latestPublication.OcrAttemptId != publication.OcrAttemptId ||
+            latestFields.Data.OcrAttemptId != fieldEvidence.Data.OcrAttemptId ||
+            ReviewService.CreateFieldSourceVersion(latestPublication.Version, latestFields.Data) != fieldSourceVersion)
+            return null;
+        return detail;
+
+        void Add(string key, string label, ReviewFieldDto field, string? persistedValue = null,
+            ReviewFieldKind kind = ReviewFieldKind.Text, IReadOnlyList<string>? options = null) => fields.Add(new()
+        {
+            Key = key, Label = label, Value = persistedValue ?? field.Value ?? "",
+            Kind = kind, Options = options ?? [],
+            Confidence = field.Candidates.Count == 1 ? field.Candidates[0].Confidence : null,
+            Sources = field.Candidates.Select(candidate => new ReviewSourceCandidateDto(
+                candidate.Source, candidate.Page, candidate.BlockId, candidate.Bbox, candidate.Confidence)).ToArray(),
+            Hint = field.Candidates.Count == 1
+                ? $"{field.Candidates[0].Confidence:0.00}・第 {field.Candidates[0].Page} 頁"
+                : "請依去識別化文件核對"
+        });
+    }
+
+    internal static bool TryApplyReviewerDraft(CaseReviewDetailDto current, long reportId, long reviewerId,
+        int rowVersion, string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || System.Text.Encoding.UTF8.GetByteCount(json) > MaxReviewerDraftBytes)
+            return false;
+        try
+        {
+            var draft = JsonSerializer.Deserialize<ReviewerDraftSnapshot>(json, JsonOptions);
+            if (draft is null || draft.SchemaVersion != ReviewerDraftSchema || draft.ReportId != reportId ||
+                draft.ReviewerId != reviewerId || draft.Version != rowVersion || draft.Version != current.Version ||
+                draft.PublicationVersion != current.PublicationVersion || draft.FieldSourceVersion != current.FieldSourceVersion ||
+                draft.OcrAttemptId == Guid.Empty || draft.OcrAttemptId != current.OcrAttemptId ||
+                draft.SavedAt == default || draft.SavedAt.Offset != TimeSpan.Zero ||
+                draft.Comment is null || draft.Comment.Length > 2000 || HasUnsafeControlCharacters(draft.Comment, allowNewlines: true) ||
+                draft.Fields is null || draft.Fields.Count != current.RequiredFields.Count ||
+                current.RequiredFields.Any(field => !draft.Fields.TryGetValue(field.Key, out var value) || value is null ||
+                    value.Length > 2000 || HasUnsafeControlCharacters(value, field.Kind == ReviewFieldKind.TextArea) ||
+                    (field.Key == "gender" && value != field.Value) ||
+                    (field.Key is "studyDate" or "study_date" or "reportDate" &&
+                        !string.IsNullOrWhiteSpace(value) && !DateOnly.TryParseExact(value.Trim(), "yyyy-MM-dd",
+                            CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) ||
+                    (field.Key is "reportType" or "report_type" && value.Length > 0 &&
+                        !field.Options.Contains(value, StringComparer.Ordinal))) ||
+                draft.Results is null || draft.Results.Count != current.ImportantResults.Count ||
+                draft.Results.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
+                    pair.First.Title is null || pair.First.Title.Length > 2000 || pair.First.Title.Any(char.IsControl)) ||
+                draft.Observations is null || draft.Observations.Count != current.Observations.Count ||
+                draft.Observations.Zip(current.Observations).Any(pair => pair.First.Item != pair.Second.Item ||
+                    pair.First.Unit != pair.Second.Unit || pair.First.Value is null || pair.First.Value.Length > 1000 ||
+                    pair.First.Value.Any(char.IsControl)))
+                return false;
+
+            foreach (var field in current.RequiredFields)
+                field.Value = draft.Fields[field.Key];
+            foreach (var (saved, currentResult) in draft.Results.Zip(current.ImportantResults))
+            {
+                currentResult.Title = saved.Title;
+                currentResult.Confirmed = saved.Confirmed;
+            }
+            foreach (var (saved, currentObservation) in draft.Observations.Zip(current.Observations))
+            {
+                currentObservation.Value = saved.Value;
+                currentObservation.CodeMapped = saved.CodeMapped;
+            }
+            current.Comment = draft.Comment;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static int ParsePage(string lineKey)
+    {
+        const string prefix = "deid-p";
+        if (!lineKey.StartsWith(prefix, StringComparison.Ordinal)) return 1;
+        var end = lineKey.IndexOf("-r", prefix.Length, StringComparison.Ordinal);
+        return end > prefix.Length && int.TryParse(lineKey.AsSpan(prefix.Length, end - prefix.Length),
+            NumberStyles.None, CultureInfo.InvariantCulture, out var page) && page > 0 ? page : 1;
+    }
+
+    internal Task<ReviewOperationResponse> SaveReviewerDraftAsync(long reportId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CaseReviewDetailDto submitted,
+        Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token) =>
+        RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
+        {
+            if (!CanApplyReviewerEdits(current, submitted))
+                return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
+            if (submitted.ImportantResults.Any(item => !current.ImportantResults.Any(existing => existing.Key == item.Key)))
+                return new(false, "覆核項目來源不符，無法儲存。");
+
+            var before = JsonSerializer.Serialize(new { report.StudyNumber, report.StudyDate, report.ReportType,
+                report.PhysicianSpecialty, report.CaseSummary, report.Comment }, JsonOptions);
+            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: false);
+            var version = await NextReviewVersionAsync(reportId, token);
+            var snapshot = new ReviewerDraftSnapshot(
+                ReviewerDraftSchema, reportId, actor.UserId, current.PublicationVersion!,
+                current.FieldSourceVersion!, current.OcrAttemptId, version, DateTimeOffset.UtcNow,
+                submitted.RequiredFields.ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal),
+                submitted.ImportantResults.Select(item => new ReviewerDraftResult(item.Key, item.Title, item.Confirmed)).ToList(),
+                submitted.Observations.Select(item => new ReviewerDraftObservation(item.Item, item.Unit, item.Value, item.CodeMapped)).ToList(),
+                submitted.Comment);
+            var snapshotJson = JsonSerializer.Serialize(snapshot, JsonOptions);
+            if (System.Text.Encoding.UTF8.GetByteCount(snapshotJson) > MaxReviewerDraftBytes)
+                return new(false, "草稿內容超過安全上限，請縮減後再儲存。");
+            db.ReviewRecords.Add(new ReviewRecord
+            {
+                ReportId = reportId, ReviewerId = actor.UserId, ReviewStatus = "DRAFT_SAVED",
+                ReviewedAt = DateTime.Now, ReviewComment = snapshotJson, DataVersion = version
+            });
+            var after = JsonSerializer.Serialize(new
+            {
+                report.StudyNumber, report.StudyDate, report.ReportType, report.PhysicianSpecialty,
+                report.CaseSummary, report.Comment, ChangedFieldCount = submitted.RequiredFields.Count
+            }, JsonOptions);
+            db.AuditTrails.Add(new AuditTrail
+            {
+                ReportId = reportId, ActorId = actor.UserId, Action = "REVIEW_DRAFT_SAVED",
+                BeforeJson = before, AfterJson = after, DataVersion = version
+            });
+            await db.SaveChangesAsync(token);
+            return new(true, $"草稿已儲存（版本 v{version}）。");
+        }, token);
+
+    internal Task<ReviewOperationResponse> SubmitReviewerAsync(long reportId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CaseReviewDetailDto submitted,
+        Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token) =>
+        RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
+        {
+            if (!CanApplyReviewerEdits(current, submitted))
+                return new(false, "病例資料版本或來源已變更，請重新載入後再送出。");
+            if (report.ObservationResults.Count != submitted.Observations.Count)
+                return new(false, "目前已驗證的發布來源未涵蓋全部檢查數值，為保護資料，暫不能完成送出。");
+            if (submitted.ImportantResults.Any(item => !item.Confirmed))
+                return new(false, "尚有重要結果未勾選確認，無法送出審核。");
+            var unmapped = submitted.Observations.FirstOrDefault(item => !item.CodeMapped);
+            if (unmapped is not null)
+                return new(false, $"Observation（{unmapped.Item}）尚未對應標準編碼，請先完成編碼對應。");
+
+            report.Patient = await db.Patients.FirstOrDefaultAsync(patient => patient.PatientId == report.PatientId, token);
+            var before = JsonSerializer.Serialize(new { report.ProcessingStatus, report.CaseSummary, report.Comment }, JsonOptions);
+            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: true);
+            report.ProcessingStatus = "COMPLETED";
+            var version = (await db.StructuredOutputs.Where(output => output.ReportId == reportId)
+                .MaxAsync(output => (int?)output.VersionNo, token) ?? 0) + 1;
+            var structured = JsonSerializer.Serialize(new
+            {
+                report.ReportId, report.StudyNumber, report.StudyDate, report.ReportType,
+                report.PhysicianSpecialty, report.CaseSummary, report.Comment,
+                ImportantResults = submitted.ImportantResults, Observations = submitted.Observations
+            }, JsonOptions);
+            var localBundle = BuildTwCoreFhirBundleJson(report, submitted);
+            var now = DateTime.Now;
+            db.StructuredOutputs.Add(new StructuredOutput
+            {
+                ReportId = reportId, VersionNo = version, StructuredJson = structured,
+                FhirJson = localBundle, ApprovalStatus = "APPROVED", CreatedAt = now
+            });
+            db.ReviewRecords.Add(new ReviewRecord
+            {
+                ReportId = reportId, ReviewerId = actor.UserId, ReviewStatus = "APPROVED",
+                ReviewedAt = now, ReviewComment = submitted.Comment, DataVersion = version
+            });
+            db.ProcessingLogs.Add(new ProcessingLog
+            {
+                ReportId = reportId, Status = "COMPLETED", StartedAt = now, FinishedAt = now
+            });
+            db.AuditTrails.Add(new AuditTrail
+            {
+                ReportId = reportId, ActorId = actor.UserId, Action = "REVIEW_APPROVED_FHIR_GENERATED",
+                BeforeJson = before, AfterJson = structured, DataVersion = version
+            });
+            await db.SaveChangesAsync(token);
+            return new(true, "病例已完成覆核；FHIR JSON 已儲存於本機資料庫，未同步外部 FHIR Server。");
+        }, token);
+
+    internal async Task<ReviewOperationResponse> ReturnReviewerAsync(long reportId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, ReviewerReturnRequest request,
+        Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Trim().Length > 2000)
+            return new(false, "請填寫退回原因（最多 2000 字）。");
+        var current = await GetReviewerDetailAsync(reportId, scope, actor, token);
+        if (current is null || current.Version != request.ExpectedVersion || current.PublicationVersion != request.PublicationVersion)
+            return new(false, "病例資料版本或來源已變更，請重新載入後再退回。");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, token);
+        await using var claim = new NpgsqlCommand("""
+            SELECT processing_status FROM clinical.clinical_report
+            WHERE report_id = @report AND uploaded_by = @actor AND NOT is_deleted
+            FOR UPDATE
+            """, (NpgsqlConnection)db.Database.GetDbConnection(), (NpgsqlTransaction)transaction.GetDbTransaction());
+        claim.Parameters.AddWithValue("report", reportId);
+        claim.Parameters.AddWithValue("actor", actor.UserId);
+        if (await claim.ExecuteScalarAsync(token) is not string status || status != "PENDING_REVIEW")
+            return new(false, "病例不存在或已不符合待覆核資格。");
+        if (!await IsReviewerWriteEligibleAsync(reportId, scope, actor, token) ||
+            await reviewService.ReadReviewerPublicationAsync(reportId, token) is not { } publication ||
+            publication.Version != current.PublicationVersion ||
+            await reviewService.GetReviewerFieldSourceVersionAsync(reportId, token) != current.FieldSourceVersion ||
+            await CurrentReviewerVersionAsync(reportId, token) != request.ExpectedVersion ||
+            !await revalidateSession(token))
+            return new(false, "登入狀態或病例資格已變更，請重新載入後再試。");
+        var report = await db.ClinicalReports.SingleAsync(row => row.ReportId == reportId, token);
+        var reason = request.Reason.Trim();
+        var previous = report.ProcessingStatus;
+        var version = await NextReviewVersionAsync(reportId, token);
+        var now = DateTime.Now;
+        report.ProcessingStatus = "EXCEPTION";
+        report.Comment = reason;
+        db.ExceptionQueues.Add(new ExceptionQueue
+        {
+            ReportId = reportId, ExceptionCategory = "REVIEW_RETURNED", Description = reason,
+            Status = "OPEN", AssignedUserId = actor.UserId, CreatedAt = now
+        });
+        db.ReviewRecords.Add(new ReviewRecord
+        {
+            ReportId = reportId, ReviewerId = actor.UserId, ReviewStatus = "RETURNED_TO_EXCEPTION",
+            ReviewedAt = now, ReviewComment = reason, DataVersion = version
+        });
+        db.ProcessingLogs.Add(new ProcessingLog
+        {
+            ReportId = reportId, Status = "EXCEPTION", ErrorMessage = reason,
+            StartedAt = now, FinishedAt = now
+        });
+        db.AuditTrails.Add(new AuditTrail
+        {
+            ReportId = reportId, ActorId = actor.UserId, Action = "REVIEW_RETURNED_TO_EXCEPTION",
+            BeforeJson = JsonSerializer.Serialize(new { ProcessingStatus = previous }, JsonOptions),
+            AfterJson = JsonSerializer.Serialize(new { ProcessingStatus = "EXCEPTION", Reason = reason }, JsonOptions),
+            DataVersion = version
+        });
+        await db.SaveChangesAsync(token);
+        if (!await revalidateSession(token)) return new(false, "登入狀態已失效。");
+        await transaction.CommitAsync(token);
+        return new(true, "病例已退回異常佇列。");
+    }
+
+    private async Task<ReviewOperationResponse> RunReviewerWriteAsync(long reportId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CaseReviewDetailDto submitted,
+        Func<CancellationToken, Task<bool>> revalidateSession,
+        Func<ClinicalReport, CaseReviewDetailDto, Task<ReviewOperationResponse>> operation, CancellationToken token)
+    {
+        var current = await GetReviewerDetailAsync(reportId, scope, actor, token);
+        if (current is null || current.Version != submitted.Version || current.PublicationVersion != submitted.PublicationVersion ||
+            current.OcrAttemptId != submitted.OcrAttemptId)
+            return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, token);
+        var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+        var postgresTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+        await using var claim = new NpgsqlCommand("""
+            SELECT processing_status FROM clinical.clinical_report
+            WHERE report_id = @report AND uploaded_by = @actor AND NOT is_deleted
+            FOR UPDATE
+            """, connection, postgresTransaction);
+        claim.Parameters.AddWithValue("report", reportId);
+        claim.Parameters.AddWithValue("actor", actor.UserId);
+        if (await claim.ExecuteScalarAsync(token) is not string status || status != "PENDING_REVIEW")
+            return new(false, "病例不存在或已不符合待覆核資格。");
+        if (!await IsReviewerWriteEligibleAsync(reportId, scope, actor, token) ||
+            await reviewService.ReadReviewerPublicationAsync(reportId, token) is not { } publication ||
+            publication.Version != submitted.PublicationVersion ||
+            await reviewService.GetReviewerFieldSourceVersionAsync(reportId, token) != submitted.FieldSourceVersion ||
+            await CurrentReviewerVersionAsync(reportId, token) != submitted.Version ||
+            !await revalidateSession(token))
+            return new(false, "登入狀態或病例資格已變更，請重新載入後再試。");
+        var report = await db.ClinicalReports.Include(row => row.CaseResults)
+            .Include(row => row.ObservationResults).SingleAsync(row => row.ReportId == reportId, token);
+        var validation = await operation(report, current);
+        if (!validation.Succeeded) return validation;
+        if (!await revalidateSession(token)) return new(false, "登入狀態已失效。");
+        await transaction.CommitAsync(token);
+        return validation;
+    }
+
+    private async Task<bool> IsReviewerWriteEligibleAsync(long reportId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CancellationToken token) =>
+        await scope.Reports(db.ClinicalReports.AsNoTracking(), actor).AnyAsync(report => report.ReportId == reportId &&
+            report.ProcessingStatus == "PENDING_REVIEW" && report.DeidStatus == "AUTO_REDACTED_PENDING_REVIEW" &&
+            !db.ExceptionQueues.Any(item => item.ReportId == reportId && item.Status != "RESOLVED") &&
+            !db.ReviewRecords.Any(item => item.ReportId == reportId && item.ReviewStatus == "CONFIRMED"), token);
+
+    private async Task<int> CurrentReviewerVersionAsync(long reportId, CancellationToken token)
+    {
+        var review = await db.ReviewRecords.Where(item => item.ReportId == reportId &&
+                (item.ReviewStatus == "DRAFT_SAVED" || item.ReviewStatus == "APPROVED" || item.ReviewStatus == "RETURNED_TO_EXCEPTION"))
+            .MaxAsync(item => (int?)item.DataVersion, token) ?? 1;
+        var output = await db.StructuredOutputs.Where(item => item.ReportId == reportId)
+            .MaxAsync(item => (int?)item.VersionNo, token) ?? 1;
+        return Math.Max(review, output);
+    }
+
+    private async Task<int> NextReviewVersionAsync(long reportId, CancellationToken token)
+    {
+        var current = await CurrentReviewerVersionAsync(reportId, token);
+        if (current == int.MaxValue) throw new InvalidOperationException("Review version exhausted.");
+        return current + 1;
+    }
+
+    internal static bool CanApplyReviewerEdits(CaseReviewDetailDto current, CaseReviewDetailDto submitted)
+    {
+        if (submitted is null || submitted.RequiredFields is null || submitted.ImportantResults is null ||
+            submitted.Observations is null || submitted.Comment is null ||
+            submitted.RequiredFields.Count > 32 || submitted.ImportantResults.Count > 512 || submitted.Observations.Count > 512 ||
+            submitted.RequiredFields.Any(item => item is null || item.Key is null || item.Value is null ||
+                item.Sources is null || item.Options is null) ||
+            submitted.ImportantResults.Any(item => item is null || item.Key is null || item.Title is null || item.Source is null) ||
+            submitted.Observations.Any(item => item is null || item.Item is null || item.Unit is null || item.Value is null))
+            return false;
+
+        if (submitted.CaseId != current.CaseId || submitted.Status != ReviewCaseStatus.PendingReview ||
+            submitted.ReportType != current.ReportType ||
+            submitted.FieldSourceVersion != current.FieldSourceVersion ||
+            submitted.RequiredFields.Count != current.RequiredFields.Count ||
+            submitted.RequiredFields.Select(item => item.Key).Distinct(StringComparer.Ordinal).Count() != submitted.RequiredFields.Count ||
+            submitted.RequiredFields.Zip(current.RequiredFields).Any(pair => pair.First.Key != pair.Second.Key ||
+                pair.First.Label != pair.Second.Label || pair.First.Kind != pair.Second.Kind || pair.First.Confidence != pair.Second.Confidence ||
+                pair.First.Hint != pair.Second.Hint || !pair.First.Options.SequenceEqual(pair.Second.Options) ||
+                !SourcesEqual(pair.First.Sources, pair.Second.Sources)) ||
+            submitted.RequiredFields.Any(item => item.Key == "gender" &&
+                item.Value != current.RequiredFields.First(source => source.Key == item.Key).Value) ||
+            submitted.ImportantResults.Select(item => item.Key).Distinct(StringComparer.Ordinal).Count() != submitted.ImportantResults.Count ||
+            submitted.ImportantResults.Count != current.ImportantResults.Count ||
+            submitted.ImportantResults.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
+                pair.First.SourcePage != pair.Second.SourcePage || pair.First.SourceLineKey != pair.Second.SourceLineKey ||
+                pair.First.Confidence != pair.Second.Confidence || pair.First.Source != pair.Second.Source) ||
+            submitted.Observations.Count != current.Observations.Count ||
+            submitted.Observations.Zip(current.Observations).Any(pair => pair.First.Item != pair.Second.Item ||
+                pair.First.Unit != pair.Second.Unit || pair.First.ReferenceRange != pair.Second.ReferenceRange ||
+                pair.First.Flag != pair.Second.Flag) ||
+            submitted.RequiredFields.Any(item => !current.RequiredFields.Any(source => source.Key == item.Key &&
+                source.Label == item.Label && source.Kind == item.Kind && source.Confidence == item.Confidence &&
+                source.Hint == item.Hint && source.Options.SequenceEqual(item.Options) &&
+                SourcesEqual(source.Sources, item.Sources))) ||
+            submitted.ImportantResults.Any(item => !current.ImportantResults.Any(source => source.Key == item.Key)))
+            return false;
+        return submitted.Comment.Length <= 2000 && !HasUnsafeControlCharacters(submitted.Comment, allowNewlines: true) &&
+               submitted.RequiredFields.All(field =>
+                   field.Value.Length <= 2000 && !HasUnsafeControlCharacters(field.Value,
+                       current.RequiredFields.First(source => source.Key == field.Key).Kind == ReviewFieldKind.TextArea)) &&
+               submitted.RequiredFields.All(field => field.Key switch
+               {
+                   "studyDate" or "study_date" or "reportDate" => string.IsNullOrWhiteSpace(field.Value) ||
+                       DateOnly.TryParseExact(field.Value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                           DateTimeStyles.None, out _),
+                   "reportType" or "report_type" => field.Value.Length == 0 ||
+                       current.RequiredFields.First(source => source.Key == field.Key).Options.Contains(field.Value, StringComparer.Ordinal),
+                   _ => true
+               }) &&
+               submitted.ImportantResults.All(item => item.Title.Length <= 2000 && !item.Title.Any(char.IsControl)) &&
+               submitted.Observations.All(item => item.Value.Length <= 1000 && !item.Value.Any(char.IsControl));
+    }
+
+    private static bool HasUnsafeControlCharacters(string value, bool allowNewlines)
+    {
+        for (var index = 0; index < value.Length; index++)
+        {
+            if (!char.IsControl(value[index])) continue;
+            if (allowNewlines && value[index] == '\n') continue;
+            if (allowNewlines && value[index] == '\r' && index + 1 < value.Length && value[index + 1] == '\n') continue;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool SourcesEqual(IReadOnlyList<ReviewSourceCandidateDto> left, IReadOnlyList<ReviewSourceCandidateDto> right) =>
+        left.Count == right.Count && left.Zip(right).All(pair => pair.First.Source == pair.Second.Source &&
+            pair.First.Page == pair.Second.Page && pair.First.BlockId == pair.Second.BlockId &&
+            pair.First.Confidence == pair.Second.Confidence && pair.First.Bbox.SequenceEqual(pair.Second.Bbox));
 
     /// <summary>取得所有已完成覆核並轉換結構化資料的病例清單。</summary>
     public async Task<IReadOnlyList<ArchivedStructuredCaseDto>> GetCompletedStructuredCasesAsync(CancellationToken token)
@@ -257,7 +773,8 @@ public sealed class OcrReviewService(
             return null;
         }
 
-        if (report is null) return null;
+        if (report is null || !await reviewService.HasValidFormalPublicationAsync(report.ReportId, token))
+            return null;
 
         var latestOutput = report.StructuredOutputs
             .OrderByDescending(o => o.VersionNo)
@@ -746,20 +1263,22 @@ public sealed class OcrReviewService(
         return output?.FhirJson;
     }
 
-    private async Task<DeidDiskPayload?> TryLoadDeidPayloadFromDiskAsync(long reportId, CancellationToken token)
+    private async Task<DeidDiskPayload?> TryLoadDeidPayloadFromDiskAsync(long reportId, CancellationToken token,
+        byte[]? verifiedManifest = null)
     {
         try
         {
+            var formal = verifiedManifest is null ? await reviewService.ResolveFormalPreviewAsync(reportId, token) : null;
             var reportOcrDir = Path.Combine(
                 environment.ContentRootPath,
                 "PrivateUploads",
                 "ocr",
                 reportId.ToString(CultureInfo.InvariantCulture));
 
-            if (!Directory.Exists(reportOcrDir)) return null;
+            if (verifiedManifest is null && !Directory.Exists(reportOcrDir)) return null;
 
             string? fallbackMrn = null;
-            var latestExtractedFile = Directory
+            var latestExtractedFile = formal is not null || verifiedManifest is not null ? null : Directory
                 .GetFiles(reportOcrDir, "extracted_fields.json", SearchOption.AllDirectories)
                 .Select(path => new FileInfo(path))
                 .OrderByDescending(fi => fi.LastWriteTimeUtc)
@@ -777,15 +1296,17 @@ public sealed class OcrReviewService(
                 }
             }
 
-            var latestResultFile = Directory
+            var latestResultFile = verifiedManifest is not null ? null : formal is not null
+                ? new FileInfo(Path.Combine(formal, "result_deidentified.json"))
+                : Directory
                 .GetFiles(reportOcrDir, "result_deidentified.json", SearchOption.AllDirectories)
                 .Select(path => new FileInfo(path))
                 .OrderByDescending(fi => fi.LastWriteTimeUtc)
                 .FirstOrDefault();
 
-            if (latestResultFile is null) return null;
+            if (latestResultFile is null && verifiedManifest is null) return null;
 
-            using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(latestResultFile.FullName, token));
+            using var doc = JsonDocument.Parse(verifiedManifest ?? await File.ReadAllBytesAsync(latestResultFile!.FullName, token));
             var root = doc.RootElement;
 
             int? maskedCount = null;
@@ -842,6 +1363,10 @@ public sealed class OcrReviewService(
                 {
                     avgConfidence = Math.Round(parsedBlocks.Average(b => b.Conf), 2);
                 }
+
+                if (verifiedManifest is not null)
+                    (studyDate, studyDateConf) = ReadVerifiedStudyDate(
+                        parsedBlocks.Select(b => (b.Page, b.X, b.Y, b.RawText, b.Conf)));
 
                 foreach (var pageGroup in parsedBlocks.GroupBy(b => b.Page).OrderBy(g => g.Key))
                 {
@@ -902,7 +1427,7 @@ public sealed class OcrReviewService(
                                     specialty = nextBlock.RawText;
                                     specialtyConf = Math.Round(nextBlock.Conf, 2);
                                     break;
-                                case "檢查日期" when studyDate is null:
+                                case "檢查日期" when verifiedManifest is null && studyDate is null:
                                     studyDate = NormalizeDateString(nextBlock.RawText);
                                     studyDateConf = Math.Round(nextBlock.Conf, 2);
                                     break;
@@ -1026,6 +1551,27 @@ public sealed class OcrReviewService(
         return "自動辨識";
     }
 
+    internal static (string? Date, double? Confidence) ReadVerifiedStudyDate(
+        IEnumerable<(int Page, int X, int Y, string Text, double Confidence)> input)
+    {
+        var blocks = input.ToArray();
+        var labels = blocks.Where(b => b.Text.Trim().TrimEnd(':', '：').TrimEnd() is var label &&
+            (label == "檢查日期" || label.Equals("Study Date", StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (labels.Length != 1) return (null, null);
+
+        var anchor = labels[0];
+        // Date boxes can start slightly below their labels. Do not cross into the next OCR row.
+        var right = blocks.Where(b => b.Page == anchor.Page && b.X > anchor.X &&
+            Math.Abs((long)b.Y - anchor.Y) <= 8).OrderBy(b => b.X).ToArray();
+        if (right.Length == 0 || !ParseDate(right[0].Text, out var date) ||
+            (right.Length > 1 && (right[1].X == right[0].X || ParseDate(right[1].Text, out _))))
+            return (null, null);
+        return (date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Math.Round(right[0].Confidence, 2));
+
+        static bool ParseDate(string text, out DateOnly date) => DateOnly.TryParseExact(
+            text.Trim(), ["yyyy-M-d", "yyyy/M/d", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+    }
+
     private static string NormalizeDateString(string raw)
     {
         var digits = new string(raw.Where(char.IsDigit).ToArray());
@@ -1047,14 +1593,21 @@ public sealed class OcrReviewService(
                     report.StudyNumber = field.Value.Trim();
                     break;
                 case "study_date":
-                    if (DateOnly.TryParse(field.Value.Trim(), CultureInfo.InvariantCulture, out var date))
+                case "studyDate":
+                    if (DateOnly.TryParseExact(field.Value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
                         report.StudyDate = date;
                     break;
+                case "reportDate":
+                    if (DateOnly.TryParseExact(field.Value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var reportDate))
+                        report.ReportDate = reportDate;
+                    break;
                 case "report_type":
+                case "reportType":
                     if (!string.IsNullOrWhiteSpace(field.Value))
                         report.ReportType = field.Value.Trim();
                     break;
                 case "physician_specialty":
+                case "specialty":
                     report.PhysicianSpecialty = field.Value.Trim();
                     break;
                 case "case_summary":

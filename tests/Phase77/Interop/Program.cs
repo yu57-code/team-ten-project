@@ -2,12 +2,71 @@ using System.Text.Json;
 using ImagingAI.Web.Models;
 using ImagingAI.Web.Services.Api;
 using ImagingAI.Web.Services.Mock;
+using ImagingAI.Web.Services.Auth;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing.Patterns;
+using System.Reflection;
 using Microsoft.JSInterop;
 using static ImagingAI.Web.Models.AuthApiStatus;
 using static ImagingAI.Web.Models.UserRole;
 
 var tests = new List<(string, Func<Task>)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("review summary distinguishes unknown, zero and nonzero important result counts", () =>
+{
+    var format = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview)
+        .GetMethod("FormatImportantResultCount", BindingFlags.NonPublic | BindingFlags.Static)!;
+    foreach (var (count, label) in new (int?, string)[]
+    {
+        (null, "重要結果 —"), (0, "重要結果 0 項"), (4, "重要結果 4 項")
+    })
+    {
+        var summary = new ImagingAI.Web.Services.Interfaces.PendingReviewSummary(
+            "1", "—", "Synthetic", null, DateTime.UnixEpoch, count, false);
+        var roundTrip = JsonSerializer.Deserialize<ImagingAI.Web.Services.Interfaces.PendingReviewSummary>(
+            JsonSerializer.Serialize(summary))!;
+        Check(roundTrip.ResultCount == count);
+        Check((string?)format.Invoke(null, [roundTrip.ResultCount]) == label);
+    }
+    return Task.CompletedTask;
+});
+Test("review edit comparison covers all editable values", () =>
+{
+    var capture = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview)
+        .GetMethod("CaptureEdits", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var field = new ExtractedField { Key = "case_summary", Label = "Summary", Value = "Original" };
+    var result = new ImportantResult { Key = "diag-1", Title = "Finding", Source = "Page 1" };
+    var observation = new ObservationRow { Item = "Synthetic result", Value = "12", Unit = "mm" };
+    var detail = new CaseReviewDetail
+    {
+        CaseId = "1", MaskedMrn = "—", RequiredFields = [field],
+        ImportantResults = [result], Observations = [observation]
+    };
+    string Capture() => (string)capture.Invoke(null, [detail])!;
+    var saved = Capture();
+    field.Value = "Edited";
+    Check(Capture() != saved);
+    field.Value = "Original";
+    result.Confirmed = true;
+    Check(Capture() != saved);
+    result.Confirmed = false;
+    result.Title = "Edited";
+    Check(Capture() != saved);
+    result.Title = "Finding";
+    observation.Value = "13";
+    Check(Capture() != saved);
+    observation.Value = "12";
+    observation.CodeMapped = true;
+    Check(Capture() != saved);
+    observation.CodeMapped = false;
+    detail.Comment = "Edited";
+    Check(Capture() != saved);
+    detail.Comment = "";
+    detail.Version++;
+    Check(Capture() == saved);
+    return Task.CompletedTask;
+});
 var synthetic = "auth-transport-synthetic";
 var time = new FixedClock(new DateTimeOffset(2026, 11, 26, 4, 0, 0, TimeSpan.Zero));
 var validAdmin = new { userId = 7L, username = "synthetic-admin", activeRoleCode = "SYSTEM_ADMIN" };
@@ -22,6 +81,240 @@ static void Check(bool condition)
 {
     if (!condition) throw new InvalidOperationException("assertion failed");
 }
+
+Test("reviewer activity proxy and pages retain exact GET and reviewer policy", () =>
+{
+    var gate = typeof(DevAuthWebRegistration).GetMethod("IsAuthProxyRequest",
+        BindingFlags.NonPublic | BindingFlags.Static)!;
+    const string pattern = "/api/reviewer/audit/{id:long:min(1)}";
+    foreach (var (path, route) in new[]
+    {
+        ("/api/reviewer/history", "/api/reviewer/history"), ("/api/reviewer/audit", "/api/reviewer/audit"),
+        ("/api/reviewer/audit/9", pattern)
+    })
+    {
+        Check(Allowed(path, "GET", route));
+        Check(!Allowed(path, "POST", route) && !Allowed(path, "HEAD", route));
+    }
+    Check(!Allowed("/api/reviewer/audit/0", "GET", null));
+    Check(!Allowed("/api/reviewer/audit/9/raw", "GET", null));
+    foreach (var path in new[] { "/reviewer/history", "/reviewer/audit" })
+    {
+        var page = DevAuthPagePolicy.Resolve(path, null);
+        Check(page.IsOpen && DevAuthPagePolicy.Evaluate(page, new System.Security.Claims.ClaimsPrincipal()) ==
+            DevAuthPagePolicy.Decision.LoginRequired);
+        Check(DevAuthPagePolicy.Evaluate(page, Principal("MEDICAL_REVIEWER")) == DevAuthPagePolicy.Decision.Allow);
+        Check(DevAuthPagePolicy.Evaluate(page, Principal("SYSTEM_ADMIN")) == DevAuthPagePolicy.Decision.Forbidden);
+    }
+    return Task.CompletedTask;
+
+    bool Allowed(string path, string method, string? route)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Path = path;
+        context.Request.Method = method;
+        if (route is not null)
+            context.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask, RoutePatternFactory.Parse(route), 0,
+                EndpointMetadataCollection.Empty, null));
+        return (bool)gate.Invoke(null, [context.Request])!;
+    }
+
+    static System.Security.Claims.ClaimsPrincipal Principal(string role) => new(
+        new System.Security.Claims.ClaimsIdentity(
+        [
+            new(System.Security.Claims.ClaimTypes.NameIdentifier, "7"),
+            new(System.Security.Claims.ClaimTypes.Role, role)
+        ], DevAuthIdentityHandler.SchemeName));
+});
+
+Test("reviewer activity reads server counts and requires the exact approval for FHIR export", async () =>
+{
+    var js = new FakeRuntime();
+    var client = new ReviewerActivityClient(js);
+    var history = new ReviewerActivityClient.HistoryItem(9, 8, DateTime.UnixEpoch,
+        ReviewerActivityClient.ApprovedAction, "COMPLETED");
+    var audit = new ReviewerActivityClient.AuditItem(9, 8, 7, DateTime.UnixEpoch, history.Action, 2);
+    var output = new ReviewerStructuredOutputClient.Summary(8, 2, DateTime.UnixEpoch, 7, null, "Synthetic",
+        new(true, true, "unconfirmed", "unconfirmed"));
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    void ReplyBody(object value, int status = 200) =>
+        js.Enqueue(JsonSerializer.SerializeToElement(new { status, body = JsonSerializer.Serialize(value, options) }));
+    ReplyBody(new ReviewerActivityClient.HistoryResponse([history], new(500, 300, 2, 4), true));
+    var response = await client.HistoryAsync(HistoryRange.ThisMonth, default);
+    Check(response.HasMore && response.Items.Single() == history && response.Stats.Uploads == 500);
+    Check((string?)js.Module.Calls.Last().Args[1] == "/api/reviewer/history?range=month");
+    ReplyBody(audit);
+    Check(await client.DetailAsync(9, default) == audit);
+    Check(ReviewerActivityClient.CanExport(history, audit, output));
+    Check(!ReviewerActivityClient.CanExport(history, audit with { DataVersion = 3 }, output));
+    Check(!ReviewerActivityClient.CanExport(history, audit with { ReportId = 10 }, output));
+    Check(!ReviewerActivityClient.CanExport(history, audit with { AuditId = 10 }, output));
+    Check(!ReviewerActivityClient.CanExport(history, audit, output with { Fhir = new(true, false, "unconfirmed", "unconfirmed") }));
+    ReplyBody(new { }, 401);
+    try { await client.DetailAsync(9, default); throw new Exception("Unauthorized detail accepted."); }
+    catch (HttpRequestException error) when ((int?)error.StatusCode == 401) { }
+});
+
+Test("reviewer activity discards a detail response arriving after cancellation", async () =>
+{
+    var js = new FakeRuntime();
+    var client = new ReviewerActivityClient(js);
+    using var oldSelection = new CancellationTokenSource();
+    js.Module.Enqueue(() =>
+    {
+        oldSelection.Cancel();
+        return JsonSerializer.SerializeToElement(new
+        {
+            status = 200,
+            body = """{"auditId":9,"reportId":8,"actorId":7,"action":"REVIEW_DRAFT_SAVED","dataVersion":2}"""
+        });
+    });
+    try { await client.DetailAsync(9, oldSelection.Token); throw new Exception("Stale detail accepted."); }
+    catch (OperationCanceledException) when (oldSelection.IsCancellationRequested) { }
+    js.Enqueue(JsonSerializer.SerializeToElement(new
+    {
+        status = 200,
+        body = """{"auditId":10,"reportId":8,"actorId":7,"action":"REVIEW_DRAFT_SAVED","dataVersion":3}"""
+    }));
+    Check((await client.DetailAsync(10, default)).AuditId == 10);
+});
+
+Test("structured outputs allow only three exact proxy GETs and the page requires a reviewer", () =>
+{
+    const string root = "/api/reviewer/structured-outputs";
+    var gate = typeof(DevAuthWebRegistration).GetMethod("IsAuthProxyRequest",
+        BindingFlags.NonPublic | BindingFlags.Static)!;
+    var paths = new[]
+    {
+        (root, root),
+        (root + "/8", root + "/{reportId:long:min(1)}"),
+        (root + "/8/versions/2/fhir", root + "/{reportId:long:min(1)}/versions/{version:int:min(1)}/fhir")
+    };
+    foreach (var (path, pattern) in paths)
+    {
+        Check(Allowed(path, "GET", pattern));
+        foreach (var method in new[] { "POST", "PUT", "DELETE", "HEAD" })
+            Check(!Allowed(path, method, pattern));
+    }
+    Check(!Allowed(root + "/0", "GET", null));
+    Check(!Allowed(root + "/8/versions/0/fhir", "GET", null));
+    Check(!Allowed("/api/ocr/reviews/completed", "GET", null));
+    Check(!Allowed("/api/ocr/reviews/8/fhir", "GET", null));
+    var page = DevAuthPagePolicy.Resolve("/reviewer/structured-data", null);
+    Check(page.IsOpen && DevAuthPagePolicy.Evaluate(page, new System.Security.Claims.ClaimsPrincipal()) ==
+        DevAuthPagePolicy.Decision.LoginRequired);
+    Check(DevAuthPagePolicy.Evaluate(page, Principal("MEDICAL_REVIEWER")) == DevAuthPagePolicy.Decision.Allow);
+    Check(DevAuthPagePolicy.Evaluate(page, Principal("SYSTEM_ADMIN")) == DevAuthPagePolicy.Decision.Forbidden);
+    return Task.CompletedTask;
+
+    static System.Security.Claims.ClaimsPrincipal Principal(string role) => new(
+        new System.Security.Claims.ClaimsIdentity(
+        [
+            new(System.Security.Claims.ClaimTypes.NameIdentifier, "7"),
+            new(System.Security.Claims.ClaimTypes.Role, role)
+        ], DevAuthIdentityHandler.SchemeName));
+
+    bool Allowed(string path, string method, string? matchedRoute)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Path = path;
+        context.Request.Method = method;
+        if (matchedRoute is not null)
+            context.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask,
+                RoutePatternFactory.Parse(matchedRoute), 0, EndpointMetadataCollection.Empty, null));
+        return (bool)gate.Invoke(null, [context.Request])!;
+    }
+});
+Test("structured output reads bind FHIR to the selected detail and reject version changes", async () =>
+{
+    var js = new FakeRuntime();
+    var client = new ReviewerStructuredOutputClient(js);
+    var row = new ReviewerStructuredOutputClient.Summary(8, 2, DateTime.UnixEpoch, 7, null, "Synthetic");
+    var detail = new ReviewerStructuredOutputClient.Detail(row,
+        JsonSerializer.SerializeToElement(new { reportId = 8 }),
+        new(true, true, "unconfirmed", "unconfirmed"));
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    void ReplyBody(object value, int status = 200) =>
+        js.Enqueue(JsonSerializer.SerializeToElement(new { status, body = JsonSerializer.Serialize(value, options) }));
+    ReplyBody(new[] { row });
+    Check((await client.ListAsync(default)).Single() == row);
+    ReplyBody(detail);
+    var selected = await client.DetailAsync(row, default);
+    Check(selected.Fhir.ExternalSynchronization == "unconfirmed" && selected.Fhir.TwCoreValidation == "unconfirmed");
+    ReplyBody(new { resourceType = "Bundle" });
+    Check(await client.FhirAsync(selected, default) is not null);
+    Check((string?)js.Module.Calls.Last().Args[1] == "/api/reviewer/structured-outputs/8/versions/2/fhir");
+    Check(await client.FhirAsync(selected with { Fhir = new(false, false, "unconfirmed", "unconfirmed") }, default) is null);
+    ReplyBody(detail with { Summary = row with { Version = 3 } });
+    try { await client.DetailAsync(row, default); throw new Exception("Unexpected version accepted."); }
+    catch (InvalidDataException) { }
+    foreach (var status in new[] { 401, 403, 404, 503 })
+    {
+        ReplyBody(new { }, status);
+        try { await client.DetailAsync(row, default); throw new Exception("Failed response accepted."); }
+        catch (HttpRequestException error) when ((int?)error.StatusCode == status) { }
+    }
+    ReplyBody(Array.Empty<object>());
+    Check((await client.ListAsync(default)).Count == 0);
+});
+
+Test("structured summary keeps FHIR evidence separate and leaves absent identity fields unset", async () =>
+{
+    var js = new FakeRuntime();
+    var client = new ReviewerStructuredOutputClient(js);
+    js.Enqueue(JsonSerializer.SerializeToElement(new
+    {
+        status = 200,
+        body = """[{"reportId":8,"version":2,"reviewerId":7,"fhir":{"savedLocally":true,"basicBundleFormatValid":true,"twCoreValidation":"unconfirmed","externalSynchronization":"unconfirmed"}}]"""
+    }));
+    var row = (await client.ListAsync(default)).Single();
+    Check(row.MaskedMrn is null && row.ReviewerDisplayName is null &&
+        row.Fhir is { SavedLocally: true, BasicBundleFormatValid: true,
+            TwCoreValidation: "unconfirmed", ExternalSynchronization: "unconfirmed" });
+});
+
+Test("formal overview only selects pending from the explicit reviewer query", () =>
+{
+    var matcher = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerOverview)
+        .GetMethod("HasPendingFilter", BindingFlags.NonPublic | BindingFlags.Static)!;
+    bool Pending(string path) => (bool)matcher.Invoke(null, [new Uri("https://localhost:7018" + path)])!;
+    Check(Pending("/reviewer?pending=true"));
+    Check(!Pending("/reviewer"));
+    Check(!Pending("/reviewer?pending=false"));
+    Check(!Pending("/reviewer?pending=true&pending=false"));
+    Check(!Pending("/reviewer/review/8?pending=true"));
+    return Task.CompletedTask;
+});
+
+Test("formal review proxy only accepts resolved review routes and exact HTTP methods", () =>
+{
+    var gate = typeof(DevAuthWebRegistration).GetMethod("IsAuthProxyRequest",
+        BindingFlags.NonPublic | BindingFlags.Static)!;
+    const string pattern = "/api/ocr/reviews/{caseId:long:min(1)}";
+    foreach (var (action, method) in new[] { ("draft", "PUT"), ("submit", "POST"), ("return", "POST") })
+    {
+        var route = $"{pattern}/{action}";
+        Check(Allowed($"/api/ocr/reviews/8/{action}", method, route));
+        Check(!Allowed($"/api/ocr/reviews/8/{action}", "GET", route));
+        Check(!Allowed($"/api/ocr/reviews/0/{action}", method, null));
+        Check(!Allowed($"/api/ocr/reviews/abc/{action}", method, null));
+    }
+    Check(Allowed("/api/ocr/reviews/8", "GET", pattern));
+    Check(Allowed("/api/auth/me", "GET", null));
+    Check(!Allowed("/api/ocr/reviews/8/export", "POST", $"{pattern}/export"));
+    return Task.CompletedTask;
+
+    bool Allowed(string path, string method, string? matchedRoute)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Path = path;
+        context.Request.Method = method;
+        if (matchedRoute is not null)
+            context.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask,
+                RoutePatternFactory.Parse(matchedRoute), 0, EndpointMetadataCollection.Empty, null));
+        return (bool)gate.Invoke(null, [context.Request])!;
+    }
+});
 
 Test("prerender avoids JavaScript entirely", async () =>
 {
@@ -297,7 +590,9 @@ sealed class FakeModule : IJSObjectReference
     {
         cancellationToken.ThrowIfCancellationRequested();
         Calls.Add((identifier, args ?? []));
-        return ValueTask.FromResult((T)(object)replies.Dequeue()());
+        var reply = replies.Dequeue()();
+        return ValueTask.FromResult(typeof(T) == typeof(JsonElement)
+            ? (T)(object)reply : reply.Deserialize<T>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!);
     }
     public ValueTask DisposeAsync()
     {

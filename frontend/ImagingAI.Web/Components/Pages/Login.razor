@@ -99,6 +99,13 @@
                            EndIcon="@Icons.Material.Filled.ArrowForward">
                     下一步
                 </MudButton>
+                @if (_rootSessionAvailable)
+                {
+                    <MudButton ButtonType="ButtonType.Button" Class="lf-submit" Disabled="_busy"
+                               OnClick="ContinueRootSessionAsync">繼續目前登入</MudButton>
+                    <MudButton ButtonType="ButtonType.Button" Class="lf-submit lf-submit--outline" Disabled="_busy"
+                               OnClick="RestartRootLoginAsync">登出後重新登入</MudButton>
+                }
             </form>
         }
         else if (_step == 2 && Flow is not null)
@@ -259,6 +266,7 @@
 
     private ElementReference _form;
     private bool _interactive;
+    private bool _rootSessionAvailable;
     private IReadOnlyList<UserRole> _roles = [];
 
     private ElementReference _otpForm;
@@ -276,6 +284,12 @@
             var recovery = await Flow.RecoverLoginAsync();
             if (recovery.Status == AuthApiStatus.Authenticated)
             {
+                if (Nav.ToAbsoluteUri(Nav.Uri).AbsolutePath == "/")
+                {
+                    _rootSessionAvailable = true;
+                    StateHasChanged();
+                    return;
+                }
                 Nav.NavigateTo(DevAuthWebRegistration.IdentityPath, forceLoad: true);
                 return;
             }
@@ -525,6 +539,35 @@
             var result = await Flow.LogoutAsync();
             _error = result.Status == AuthApiStatus.LoggedOut
                 ? null : $"無法確認伺服器已取消驗證。{DevAuthFlow.Error(result)}";
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task ContinueRootSessionAsync()
+    {
+        if (!_rootSessionAvailable || _busy || Flow is null) return;
+        _busy = true;
+        _error = null;
+        try { await ContinueAuthenticatedAsync(); }
+        finally { _busy = false; }
+    }
+
+    private async Task RestartRootLoginAsync()
+    {
+        if (!_rootSessionAvailable || _busy || Flow is null) return;
+        _busy = true;
+        _error = null;
+        try
+        {
+            var result = await Flow.LogoutAsync();
+            if (result.Status != AuthApiStatus.LoggedOut)
+            {
+                _error = DevAuthFlow.Error(result);
+                return;
+            }
+            ResetRealState();
+            _rootSessionAvailable = false;
+            _interactive = true;
         }
         finally { _busy = false; }
     }

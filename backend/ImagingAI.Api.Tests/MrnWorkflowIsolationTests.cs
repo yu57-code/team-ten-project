@@ -18,6 +18,11 @@ internal static class MrnWorkflowIsolationTests
     {
         var tests = new (string Name, Func<Task> Run)[]
         {
+            ("phase7_verified_study_date_labels_and_ambiguity", VerifiedStudyDates),
+            ("formal_work_digest_purpose_binding_and_restart", FormalWorkProtection),
+            ("formal_queue_requires_a_consistent_protected_identity", FormalQueueOwner),
+            ("ocr_progress_reports_field_storage_failure_and_review", OcrProgress),
+            ("exception_preview_rejects_path_escape_and_verifies_evidence_artifacts", PreviewEvidence),
             ("revalidation_pass_queues_only_a_bound_resume_job", PassQueuesJob),
             ("document_case_mismatch_never_queues", DocumentMismatch),
             ("blocking_exception_and_patient_conflict_remain_blocked", BlockersAndPatientConflict),
@@ -36,6 +41,15 @@ internal static class MrnWorkflowIsolationTests
             ("resume_restart_uses_new_run_and_keeps_partial_output", RestartRecovery),
             ("stale_run_cannot_publish_over_latest_run", StaleRunFencing),
             ("resume_publishes_only_verified_local_artifacts", SuccessfulResume),
+            ("formal_resume_commits_through_worker_session_without_legacy_pointer", FormalResumeWithoutPointer),
+            ("formal_resume_missing_projection_cannot_publish", FormalResumeMissingProjection),
+            ("formal_resume_unknown_commit_cannot_publish_twice", FormalResumeUnknownCommit),
+            ("formal_resume_lost_lease_requires_new_worker", FormalResumeLostLease),
+            ("formal_field_projection_omits_direct_identifiers", FormalFieldProjection),
+            ("formal_draft_sources_reject_old_runs_and_raw_block_ids", FormalDraftSources),
+            ("phase7_review_draft_binds_publication_attempt_and_field_source", ReviewerDraftProvenance),
+            ("phase7_multiline_reviewer_write_validation", MultilineReviewerWrites),
+            ("phase7_multiline_reviewer_draft_reload", MultilineReviewerDraftReload),
             ("deid_and_reocr_validation_failure_stays_blocked", PipelineFailure),
             ("local_review_access_denies_production_and_bad_credential", AccessGate)
         };
@@ -51,6 +65,95 @@ internal static class MrnWorkflowIsolationTests
             }
         }
         return (tests.Length, failed);
+    }
+
+    private static Task VerifiedStudyDates()
+    {
+        foreach (var label in new[] { "檢查日期：", "Study Date" })
+        {
+            Check(OcrReviewService.ReadVerifiedStudyDate([
+                (1, 32, 151, label, .9), (1, 167, 157, "2025/02/03", .8),
+                (1, 35, 200, "Date of Birth", .9), (1, 169, 201, "2000/01/01", .9)
+            ]) == ("2025-02-03", .8));
+        }
+        Check(OcrReviewService.ReadVerifiedStudyDate([
+            (1, 32, 151, "Study Date", .9), (1, 167, 153, "2025/02/03", .8),
+            (1, 250, 154, "2025/02/04", .9)
+        ]).Date is null);
+        Check(OcrReviewService.ReadVerifiedStudyDate([
+            (1, 32, 151, "Study Date", .9), (1, 120, 151, "Report Date", .9),
+            (1, 167, 153, "2025/02/03", .8)
+        ]).Date is null);
+        return Task.CompletedTask;
+    }
+
+    private static async Task FormalWorkProtection()
+    {
+        await using var fixture = new WorkflowFixture();
+        var root = fixture.ContentRoot;
+        var keys = Directory.CreateDirectory(Path.Combine(root, "formal-test-keys"));
+        var environment = new TestWorkflowEnvironment("Development", root);
+        var job = Guid.NewGuid();
+        var work = new MrnResumeWork(job, 42, "synthetic", 7, 1, Guid.NewGuid(), Guid.NewGuid(),
+            new string('A', 64), new string('B', 64), new string('C', 64), []);
+        const string status = "MRN_FORMAL_QUEUED";
+        var entry = new FormalMrnWorkEvent(ProtectedFormalMrnWorkStore.Schema, status, work, null);
+        var provider = DataProtectionProvider.Create(keys);
+        var store = new ProtectedFormalMrnWorkStore(environment, provider);
+        var reference = await store.WriteAsync(entry, default);
+        Check(reference.Length == 78);
+        var restarted = new ProtectedFormalMrnWorkStore(environment, DataProtectionProvider.Create(keys));
+        var read = await restarted.ReadAsync(42, 7, job, 1, status, reference, default);
+        Check(read.Work.JobId == job && read.Work.OcrAttemptId == work.OcrAttemptId);
+        await Rejected(() => restarted.ReadAsync(42, 8, job, 1, status, reference, default));
+        await Rejected(() => restarted.ReadAsync(42, 7, job, 2, status, reference, default));
+        var wrongKeys = new ProtectedFormalMrnWorkStore(environment, new EphemeralDataProtectionProvider());
+        await Rejected(() => wrongKeys.ReadAsync(42, 7, job, 1, status, reference, default));
+        var file = Path.Combine(root, "PrivateUploads", "mrn-formal-work", "42",
+            reference[ProtectedFormalMrnWorkStore.Prefix.Length..] + ".protected");
+        var bytes = await File.ReadAllBytesAsync(file);
+        try
+        {
+            provider.CreateProtector("ImagingAI.MrnCorrection.v1", "42", "7").Unprotect(bytes);
+            throw new InvalidOperationException("Correction purpose accepted formal work.");
+        }
+        catch (CryptographicException) { }
+        bytes[0] ^= 1;
+        await File.WriteAllBytesAsync(file, bytes);
+        await Rejected(() => restarted.ReadAsync(42, 7, job, 1, status, reference, default));
+
+        static async Task Rejected(Func<Task<FormalMrnWorkEvent>> readWork)
+        {
+            try { await readWork(); }
+            catch (Exception error) when (error is InvalidDataException or CryptographicException) { return; }
+            throw new InvalidOperationException("Invalid formal work was accepted.");
+        }
+    }
+
+    private static Task FormalQueueOwner()
+    {
+        Check(PdfOcrWorker.IsFormalQueueOwnerValid(4, 0));
+        Check(PdfOcrWorker.IsFormalQueueOwnerValid(4, 4));
+        Check(!PdfOcrWorker.IsFormalQueueOwnerValid(4, 9));
+        Check(!PdfOcrWorker.IsFormalQueueOwnerValid(0, 0));
+        Check(!PdfOcrWorker.IsFormalQueueOwnerValid(4, -1));
+        return Task.CompletedTask;
+    }
+
+    private static Task OcrProgress()
+    {
+        Check(DashboardService.MapPipelineProgress("FIELD_STORAGE_FAILED") ==
+            ("Exception", "地端欄位保存異常", 1, "Failed"));
+        Check(DashboardService.MapPipelineProgress("MRN_REVIEW_REQUIRED").StageState == "Failed");
+        Check(DashboardService.MapPipelineProgress("DEID_FAILED").StageState == "Failed");
+        Check(DashboardService.MapPipelineProgress("PENDING_REVIEW").Status == "PendingReview");
+        return Task.CompletedTask;
+    }
+
+    private static async Task PreviewEvidence()
+    {
+        await using var fixture = new WorkflowFixture();
+        await fixture.CheckPreviewEvidenceAsync();
     }
 
     private static async Task PassQueuesJob()
@@ -222,7 +325,9 @@ internal static class MrnWorkflowIsolationTests
         await File.WriteAllTextAsync(script, """
             param($Marker)
             $child = Start-Process powershell.exe -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 60' -PassThru
-            [IO.File]::WriteAllText($Marker, [string]$child.Id)
+            $pending = "$Marker.pending"
+            [IO.File]::WriteAllText($pending, [string]$child.Id)
+            [IO.File]::Move($pending, $Marker)
             $child.WaitForExit()
             """);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -231,10 +336,12 @@ internal static class MrnWorkflowIsolationTests
             TimeSpan.FromSeconds(25), cancel.Token);
         while (!File.Exists(marker))
         {
-            Check(!execution.IsCompleted);
+            if (execution.IsCompleted)
+                throw new InvalidOperationException($"Runner exited with code {await execution} before publishing the child PID.");
             await Task.Delay(50, cancel.Token);
         }
-        var childId = int.Parse(await File.ReadAllTextAsync(marker, cancel.Token));
+        if (!int.TryParse(await File.ReadAllTextAsync(marker, cancel.Token), out var childId) || childId <= 0)
+            throw new InvalidDataException("The child process marker did not contain a valid PID.");
         using var child = Process.GetProcessById(childId);
         cancel.Cancel();
         try { await execution; throw new Exception("Expected job cancellation"); }
@@ -368,6 +475,274 @@ internal static class MrnWorkflowIsolationTests
               File.Exists(Path.Combine(outputDirectory, "result_deidentified_pages", "page_001.png")));
     }
 
+    private static async Task FormalResumeWithoutPointer()
+    {
+        await using var f = new WorkflowFixture();
+        Check((await f.Revalidate()).Passed);
+        var sessionOpens = 0;
+        var resume = f.NewResumeService();
+        var result = await resume.ProcessAsync(WorkflowFixture.ExceptionId,
+            (_, _, directory, token) => WriteFormalArtifacts(directory, token),
+            default, (_, _) => Task.CompletedTask,
+            (id, token) =>
+            {
+                sessionOpens++;
+                return f.Repository.OpenAsync(id, token);
+            });
+        Check(result && sessionOpens == 2);
+        var published = f.Repository.Runs.Single(run => run.Status == "MRN_RESUME_PUBLISHED");
+        Check(f.Repository.ProcessingStatus == "PENDING_REVIEW" && published.ArtifactSha256?.Length == 64);
+        var directory = f.ResumeDirectory(published.RunId);
+        Check(File.Exists(Path.Combine(directory, "resume-artifact.json")));
+        Check(!File.Exists(Path.Combine(Path.GetDirectoryName(directory)!, "current.txt")));
+    }
+
+    private static async Task WriteFormalArtifacts(string directory, CancellationToken token)
+    {
+        await WorkflowFixture.WriteValidArtifacts(directory, token);
+        await File.WriteAllTextAsync(Path.Combine(directory, ReviewService.FormalFieldsFilename),
+            JsonSerializer.Serialize(ReviewService.CreateFormalFieldsProjection(
+                """{"schema_version":"ocr_extracted_fields/v1","review_status":"UNVERIFIED","fields":{}}""")), token);
+    }
+
+    private static async Task FormalResumeMissingProjection()
+    {
+        await using var f = new WorkflowFixture();
+        Check((await f.Revalidate()).Passed);
+        await f.NewResumeService().ProcessAsync(WorkflowFixture.ExceptionId,
+            (_, _, directory, token) => WorkflowFixture.WriteValidArtifacts(directory, token), default,
+            (_, _) => Task.CompletedTask, f.Repository.OpenAsync);
+        Check(f.Repository.ProcessingStatus == "DEID_FAILED");
+        Check(f.Repository.Runs.All(run => run.Status != "MRN_RESUME_PUBLISHED"));
+    }
+
+    private static async Task FormalResumeUnknownCommit()
+    {
+        await using var f = new WorkflowFixture();
+        Check((await f.Revalidate()).Passed);
+        f.Repository.LosePublishAcknowledgment = true;
+        var resume = f.NewResumeService();
+        var result = await resume.ProcessAsync(WorkflowFixture.ExceptionId,
+            (_, _, directory, token) => WriteFormalArtifacts(directory, token), default,
+            (_, _) => Task.CompletedTask, f.Repository.OpenAsync);
+        Check(!result && f.Repository.ProcessingStatus == "PENDING_REVIEW");
+        var published = f.Repository.Runs.Single(run => run.Status == "MRN_RESUME_PUBLISHED");
+        Check(File.Exists(Path.Combine(f.ResumeDirectory(published.RunId), ReviewService.FormalFieldsFilename)));
+        Check(!await resume.ProcessAsync(WorkflowFixture.ExceptionId, UnexpectedPipeline, default,
+            (_, _) => Task.CompletedTask, f.Repository.OpenAsync));
+        Check(f.Repository.Runs.Count(run => run.Status == "MRN_RESUME_PUBLISHED") == 1);
+        Check(f.Repository.ExceptionCodes.Count == 0);
+    }
+
+    private static async Task FormalResumeLostLease()
+    {
+        await using var f = new WorkflowFixture();
+        Check((await f.Revalidate()).Passed);
+        var opens = 0;
+        var resume = f.NewResumeService();
+        try
+        {
+            await resume.ProcessAsync(WorkflowFixture.ExceptionId,
+                (_, _, directory, token) => WriteFormalArtifacts(directory, token), default,
+                (run, _) => opens >= 2 ? throw new MrnResumeLeaseLostException("LockMissing", run) : Task.CompletedTask,
+                (id, token) =>
+                {
+                    opens++;
+                    return f.Repository.OpenAsync(id, token);
+                });
+            throw new InvalidOperationException("Lost lease must stop publication.");
+        }
+        catch (MrnResumeLeaseLostException) { }
+        Check(f.Repository.ProcessingStatus == "MRN_DEID_PROCESSING");
+        Check(f.Repository.Runs.All(run => run.Status != "MRN_RESUME_PUBLISHED"));
+        Check(!await resume.ProcessAsync(WorkflowFixture.ExceptionId, UnexpectedPipeline, default,
+            (_, _) => Task.CompletedTask, f.Repository.OpenAsync));
+        f.Clock.Now += TimeSpan.FromSeconds(6);
+        Check(await resume.ProcessAsync(WorkflowFixture.ExceptionId, UnexpectedPipeline, default,
+            (_, _) => Task.CompletedTask, f.Repository.OpenAsync));
+        Check(f.Repository.Runs.Count(run => run.Status == "MRN_RESUME_PUBLISHED") == 1);
+    }
+
+    private static Task FormalFieldProjection()
+    {
+        var fields = ReviewService.CreateFormalFieldsProjection("""
+            {"schema_version":"ocr_extracted_fields/v1","review_status":"UNVERIFIED","fields":{
+              "patient_name":{"value":"Synthetic Person","candidates":[]},
+              "mrn":{"value":"00123","candidates":[]},
+              "report_type":{"value":"Synthetic Type","candidates":[{"value":"Synthetic Type",
+                "source":"PADDLEOCR","review_status":"UNVERIFIED","page":1,"block_id":"p001_b1",
+                "bbox":[1,2,10,20],"confidence":0.87}]}}}
+            """);
+        Check(fields.PatientName.Value is null && fields.Mrn.Value is null &&
+            fields.PatientName.Candidates.Count == 0 && fields.Mrn.Candidates.Count == 0);
+        Check(fields.ReportType.Value == "Synthetic Type" && fields.ReportType.Candidates.Single().Confidence == 0.87);
+        return Task.CompletedTask;
+    }
+
+    private static Task FormalDraftSources()
+    {
+        var attempt = Guid.NewGuid();
+        var execution = Guid.NewGuid();
+        var missing = new ReviewFieldDto("missing", null, []);
+        var reportType = new ReviewFieldDto("available", "Synthetic",
+            [new("Synthetic", "PADDLEOCR", 1, "raw1", [1, 2, 3, 4], 0.9, "UNVERIFIED")]);
+        var fields = ReviewService.BindFormalFieldSources(new(missing, missing, missing, missing, reportType), execution);
+        SaveReviewDraftDto Draft(string id) =>
+            new(attempt, new() { ["reportType"] = new("Synthetic", new("reportType", 1, id)) });
+        Check(ReviewService.ValidateFormalDraftSources(Draft($"{execution:N}:raw1"), fields) == ReviewDraftStatus.Success);
+        Check(ReviewService.ValidateFormalDraftSources(Draft($"{Guid.NewGuid():N}:raw1"), fields) ==
+            ReviewDraftStatus.InvalidSourceReference);
+        Check(ReviewService.ValidateFormalDraftSources(Draft("raw1"), fields) ==
+            ReviewDraftStatus.InvalidSourceReference);
+        return Task.CompletedTask;
+    }
+
+    private static Task ReviewerDraftProvenance()
+    {
+        const long reportId = 42;
+        const long reviewerId = 23;
+        var attemptId = Guid.NewGuid();
+        var current = new CaseReviewDetailDto
+        {
+            CaseId = reportId.ToString(), MaskedMrn = "未綁定病歷號", PublicationVersion = "publication-v1",
+            FieldSourceVersion = "source-v1", OcrAttemptId = attemptId, Version = 2,
+            RequiredFields = [new ReviewExtractedFieldDto
+            {
+                Key = "reportType", Label = "報告類型", Value = "CT",
+                Kind = ReviewFieldKind.Select, Options = ["CT", "MRI"]
+            }],
+            ImportantResults = [new ReviewImportantResultDto
+            {
+                Key = "diag-1", Title = "原始遮蔽結果", Source = "第 1 頁", SourcePage = 1,
+                SourceLineKey = "deid-p1-r1", Confidence = .9
+            }]
+        };
+        var snapshot = new OcrReviewService.ReviewerDraftSnapshot(
+            1, reportId, reviewerId, "publication-v1", "source-v1", attemptId, 2,
+            DateTimeOffset.UtcNow, new Dictionary<string, string> { ["reportType"] = "MRI" },
+            [new OcrReviewService.ReviewerDraftResult("diag-1", "已修正遮蔽結果", true)], [], "合成草稿");
+        var json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(OcrReviewService.TryApplyReviewerDraft(current, reportId, reviewerId, 2, json));
+        Check(current.RequiredFields[0].Value == "MRI" && current.ImportantResults[0].Confirmed &&
+              current.ImportantResults[0].Title == "已修正遮蔽結果" && current.Comment == "合成草稿");
+
+        var stalePublication = NewDetail(attemptId);
+        var staleSnapshot = snapshot with { PublicationVersion = "old-publication" };
+        var staleJson = JsonSerializer.Serialize(staleSnapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(!OcrReviewService.TryApplyReviewerDraft(stalePublication, reportId, reviewerId, 2, staleJson));
+        Check(stalePublication.RequiredFields[0].Value == "CT");
+
+        var wrongAttempt = NewDetail(attemptId);
+        var wrongAttemptJson = JsonSerializer.Serialize(snapshot with { OcrAttemptId = Guid.NewGuid() },
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(!OcrReviewService.TryApplyReviewerDraft(wrongAttempt, reportId, reviewerId, 2, wrongAttemptJson));
+
+        var invalidOption = NewDetail(attemptId);
+        var invalidOptionJson = JsonSerializer.Serialize(snapshot with
+        {
+            Fields = new Dictionary<string, string> { ["reportType"] = "unapproved type" }
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(!OcrReviewService.TryApplyReviewerDraft(invalidOption, reportId, reviewerId, 2, invalidOptionJson));
+        return Task.CompletedTask;
+
+        CaseReviewDetailDto NewDetail(Guid currentAttempt) => new()
+        {
+            CaseId = reportId.ToString(), MaskedMrn = "未綁定病歷號", PublicationVersion = "publication-v1",
+            FieldSourceVersion = "source-v1", OcrAttemptId = currentAttempt, Version = 2,
+            RequiredFields = [new ReviewExtractedFieldDto
+            {
+                Key = "reportType", Label = "報告類型", Value = "CT",
+                Kind = ReviewFieldKind.Select, Options = ["CT", "MRI"]
+            }],
+            ImportantResults = [new ReviewImportantResultDto
+            {
+                Key = "diag-1", Title = "原始遮蔽結果", Source = "第 1 頁", SourcePage = 1,
+                SourceLineKey = "deid-p1-r1", Confidence = .9
+            }]
+        };
+    }
+
+    private static Task MultilineReviewerWrites()
+    {
+        var attemptId = Guid.NewGuid();
+        var current = NewMultilineDetail("原始摘要", "原始意見", attemptId);
+        var submitted = NewMultilineDetail("第一行\r\n第二行\n第三行", "審核意見第一行\n第二行", attemptId);
+        Check(OcrReviewService.CanApplyReviewerEdits(current, submitted));
+
+        submitted.Comment = "含不允許控制字元\0";
+        Check(!OcrReviewService.CanApplyReviewerEdits(current, submitted));
+        submitted = NewMultilineDetail("摘要含孤立 CR\r字元", "意見", attemptId);
+        Check(!OcrReviewService.CanApplyReviewerEdits(current, submitted));
+        submitted = NewMultilineDetail("摘要", "意見\t含 Tab", attemptId);
+        Check(!OcrReviewService.CanApplyReviewerEdits(current, submitted));
+        submitted = NewMultilineDetail(new string('字', 2001), "意見", attemptId);
+        Check(!OcrReviewService.CanApplyReviewerEdits(current, submitted));
+
+        var singleLineCurrent = NewMultilineDetail("單行", "意見", attemptId);
+        singleLineCurrent.RequiredFields[0] = new ReviewExtractedFieldDto
+        {
+            Key = "specialty", Label = "科別", Value = "心臟科", Kind = ReviewFieldKind.Text
+        };
+        var singleLineSubmitted = NewMultilineDetail("第一行\n第二行", "意見", attemptId);
+        singleLineSubmitted.RequiredFields[0] = new ReviewExtractedFieldDto
+        {
+            Key = "specialty", Label = "科別", Value = "心臟科\n第二行", Kind = ReviewFieldKind.Text
+        };
+        Check(!OcrReviewService.CanApplyReviewerEdits(singleLineCurrent, singleLineSubmitted));
+        return Task.CompletedTask;
+    }
+
+    private static Task MultilineReviewerDraftReload()
+    {
+        const long reportId = 42;
+        const long reviewerId = 23;
+        var attemptId = Guid.NewGuid();
+        var current = NewMultilineDetail("原始摘要", "原始意見", attemptId);
+        var draft = new OcrReviewService.ReviewerDraftSnapshot(
+            1, reportId, reviewerId, "publication-v1", "source-v1", attemptId, 2,
+            DateTimeOffset.UtcNow, new Dictionary<string, string>
+            {
+                ["reportType"] = "CT",
+                ["case_summary"] = "摘要第一行\r\n摘要第二行\n摘要第三行"
+            }, [], [], "審核意見第一行\r\n審核意見第二行");
+        var json = JsonSerializer.Serialize(draft, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(OcrReviewService.TryApplyReviewerDraft(current, reportId, reviewerId, 2, json));
+        Check(current.RequiredFields.Single(field => field.Key == "case_summary").Value == draft.Fields["case_summary"] &&
+              current.Comment == draft.Comment);
+
+        var invalid = NewMultilineDetail("原始摘要", "原始意見", attemptId);
+        var invalidDraft = draft with
+        {
+            Fields = new Dictionary<string, string>(draft.Fields) { ["case_summary"] = "不合法\u0001控制字元" }
+        };
+        var invalidJson = JsonSerializer.Serialize(invalidDraft, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(!OcrReviewService.TryApplyReviewerDraft(invalid, reportId, reviewerId, 2, invalidJson));
+        Check(invalid.RequiredFields.Single(field => field.Key == "case_summary").Value == "原始摘要");
+        invalidDraft = draft with { Comment = "孤立 CR\r不合法" };
+        invalidJson = JsonSerializer.Serialize(invalidDraft, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Check(!OcrReviewService.TryApplyReviewerDraft(NewMultilineDetail("原始摘要", "原始意見", attemptId),
+            reportId, reviewerId, 2, invalidJson));
+        return Task.CompletedTask;
+    }
+
+    private static CaseReviewDetailDto NewMultilineDetail(string summary, string comment, Guid attemptId)
+    {
+        return new CaseReviewDetailDto
+        {
+            CaseId = "42", MaskedMrn = "未綁定病歷號", PublicationVersion = "publication-v1",
+            FieldSourceVersion = "source-v1", OcrAttemptId = attemptId, Version = 2,
+            ReportType = "CT", Status = ReviewCaseStatus.PendingReview, Comment = comment,
+            RequiredFields =
+            [
+                new ReviewExtractedFieldDto { Key = "reportType", Label = "報告類型", Value = "CT",
+                    Kind = ReviewFieldKind.Select, Options = ["CT", "MRI"] },
+                new ReviewExtractedFieldDto { Key = "case_summary", Label = "檢查摘要 / 結論", Value = summary,
+                    Kind = ReviewFieldKind.TextArea }
+            ],
+            ImportantResults = []
+        };
+    }
+
     private static async Task PipelineFailure()
     {
         await using (var failure = new WorkflowFixture())
@@ -457,7 +832,7 @@ internal static class MrnWorkflowIsolationTests
                 "{\"total_pages\":1,\"pages\":[{\"page\":1}]}");
             File.WriteAllBytes(Path.Combine(attemptDirectory, "pages", "page_001.png"), [1, 2, 3, 4]);
             var fields = JsonDocument.Parse("""
-                {"mrn":{"candidates":[{"value":"SYNTH-TEST-0202","page":1,"block_id":"block_1","bbox":[1,2,30,40],"confidence":0.99}]},
+                {"mrn":{"candidates":[{"value":"SYNTH-TEST-0202","page":1,"block_id":"block_1","bbox":[1,2,30,40],"confidence":0.99,"source":"PADDLEOCR","review_status":"UNVERIFIED"}]},
                  "patient_name":{"candidates":[{"value":"Synthetic Patient","page":1,"block_id":"block_2","bbox":[1,2,30,40],"confidence":0.98}]}}
                 """);
             var fieldsJson = fields.RootElement;
@@ -495,6 +870,31 @@ internal static class MrnWorkflowIsolationTests
 
         public MrnRevalidationService NewRevalidationService() =>
             new(access, Repository, store, new MrnSourceCheckpoint(environment));
+
+        public async Task CheckPreviewEvidenceAsync()
+        {
+            var root = Path.Combine(ContentRoot, "PrivateUploads");
+            var storage = "PrivateUploads/" + Path.GetFileName(UploadPath);
+            var evidence = new MrnEvidenceService(null!, new ConfigurationBuilder().Build(), environment, Protection);
+            Check(MrnEvidenceService.OriginalPath(root, storage) == UploadPath);
+            var result = await evidence.ReadFilesAsync(ExceptionId, ReportId, 23, storage,
+                CorrectionRequest.OriginalSha256, (attempt, _) => Task.FromResult<string?>(
+                    attempt == AttemptId ? CorrectionRequest.CandidateSha256 : null), default);
+            Check(result.ReviewerId == 23 && result.UploadedMrn == UploadedMrn &&
+                result.Candidates.Single().Value == ConfirmedMrn && result.OcrAttemptId == AttemptId);
+            await Reject(() => evidence.ReadFilesAsync(ExceptionId, ReportId, 23, storage,
+                CorrectionRequest.OriginalSha256, (_, _) => Task.FromResult<string?>("wrong"), default));
+            await Reject(() => evidence.ReadFilesAsync(ExceptionId, ReportId, 23, storage,
+                "wrong", (_, _) => Task.FromResult<string?>(CorrectionRequest.CandidateSha256), default));
+            await Reject(() => Task.FromResult(MrnEvidenceService.OriginalPath(root, "../outside.pdf")));
+
+            static async Task Reject(Func<Task> action)
+            {
+                try { await action(); }
+                catch (InvalidDataException) { return; }
+                throw new InvalidOperationException("Unsafe preview was accepted");
+            }
+        }
 
         public FakeWorkflowStore Store => store;
 
@@ -607,6 +1007,7 @@ internal static class MrnWorkflowIsolationTests
         public bool PatientMatches { get; set; } = true;
         public bool FailCommit { get; set; }
         public bool FailRunCommit { get; set; }
+        public bool LosePublishAcknowledgment { get; set; }
         public int CommitCount { get; private set; }
         public List<MrnCorrectionMetadata> Corrections { get; } = [];
         public List<MrnRevalidationRecord> Validations { get; } = [];
@@ -653,6 +1054,8 @@ internal static class MrnWorkflowIsolationTests
                 owner.ProcessingStatus = state;
                 if (exceptionCode is not null) owner.ExceptionCodes.Add(exceptionCode);
                 owner.CommitCount++;
+                if (owner.LosePublishAcknowledgment && run.Status == "MRN_RESUME_PUBLISHED")
+                    throw new TimeoutException("simulated loss of commit acknowledgment");
                 return Task.CompletedTask;
             }
 

@@ -29,8 +29,7 @@
       "applicationUrl": "https://localhost:7090;http://localhost:5089",
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
-        "Ocr__Enabled": "false",
-        "Upload__DevelopmentUploaderId": "1"
+        "Ocr__QueueMode": "Formal"
       }
     },
     "ocr-worker": {

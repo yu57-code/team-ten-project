@@ -29,6 +29,8 @@ Test("Phase52_admin_policy_csrf_endpoint_boundary", Phase52AdminSecurityTests.Ru
 AdminUserContractTests.Register(Test);
 AdminUserReadProjectionTests.Register(Test);
 AdminUserReadEndpointTests.Register(Test);
+ReviewerStructuredOutputTests.Register(Test);
+ReviewerActivityTests.Register(Test);
 AdminUserWriteTests.Register(Test);
 AdminUserStepUpTests.Register(Test);
 void Check(bool value) { if (!value) throw new Exception("Assertion failed (sensitive details suppressed)"); }
@@ -217,22 +219,49 @@ Test("All_exception_statuses_map_explicitly", () =>
             ExceptionId=1,ReportId=1,ExceptionCategory="MRN_MISMATCH",Status=pair.Item1}).Status==pair.Item2);
     return Task.CompletedTask;
 });
-Test("Controller_does_not_open_revalidate_or_unresolvable", () =>
+Test("Reviewer_return_code_is_preserved_and_unknown_codes_remain_filtered", () =>
 {
-    using var db=new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>().Options);
-    var controller=new ExceptionsController(new ExceptionService(db),NullLogger<ExceptionsController>.Instance);
-    Check(controller.ReadOnlyOperation("91") is ObjectResult {StatusCode:501});
+    Check(ExceptionService.ReviewerCode("REVIEW_RETURNED") == "REVIEW_RETURNED");
+    Check(ExceptionService.ReviewerCode("private-code") == "UNKNOWN");
+    Check(ExceptionService.ReviewerCode("MRN_MISMATCH") == "MRN_MISMATCH");
+    Check(ExceptionService.SafeDescription("REVIEW_RETURNED") != ExceptionService.SafeDescription("UNKNOWN"));
+    Check(ExceptionService.MapCategory("REVIEW_RETURNED") == ExceptionCategory.PreParse);
     return Task.CompletedTask;
 });
-Test("Controller_unauthorized_resolve_is_safe_404", async () =>
+Test("Reviewer_return_reason_is_only_projected_for_return_detail", () =>
+{
+    const string reason = "<b>synthetic & plain text</b>\nsecond line";
+    var fallback = ExceptionService.SafeDescription("REVIEW_RETURNED");
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", true, reason) == reason);
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", false, reason) == fallback);
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", true, " \t") == fallback);
+    Check(ExceptionService.ReviewerDescription("MRN_MISMATCH", true, reason) ==
+          ExceptionService.SafeDescription("MRN_MISMATCH"));
+    return Task.CompletedTask;
+});
+Test("Reviewer_closure_accepts_only_safe_blocked_states", () =>
+{
+    Check(ExceptionService.CanClose("OPEN", "EXCEPTION"));
+    Check(ExceptionService.CanClose("FIXED_PENDING_REVALIDATION", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("UNRESOLVABLE", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("RESOLVED", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("OPEN", "MRN_REVALIDATED"));
+    Check(!ExceptionService.CanClose("OPEN", "MRN_DEID_PROCESSING"));
+    Check(!ExceptionService.CanClose("OPEN", "PENDING_REVIEW"));
+    return Task.CompletedTask;
+});
+Test("Controller_resolve_requires_formal_session_and_legacy_service_still_guards_access", async () =>
 {
     await using var f=new Fixture();f.Access.Allowed=false;
     using var db=new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>().Options);
     var controller=new ExceptionsController(new ExceptionService(db),NullLogger<ExceptionsController>.Instance)
         {ControllerContext=new ControllerContext {HttpContext=new DefaultHttpContext()}};
-    var result=await controller.Resolve("91",f.Request,
-        new MrnCorrectionService(f.Access,f.Repository,f.Store),default);
-    Check(result is ObjectResult {StatusCode:404} && f.Repository.BeginCount==0);
+    var service=new MrnCorrectionService(f.Access,f.Repository,f.Store);
+    var result=await controller.Resolve("91",f.Request,service,default);
+    Check(result is ChallengeResult && f.Repository.BeginCount==0);
+    try { await service.SaveAsync(91,f.Request,"test-only",default); throw new Exception("Legacy access was accepted"); }
+    catch (MrnCorrectionException error) when (error.StatusCode == 404) { }
+    Check(f.Repository.BeginCount==0);
 });
 Test("Store_failure_does_not_publish_database_changes", async () =>
 {

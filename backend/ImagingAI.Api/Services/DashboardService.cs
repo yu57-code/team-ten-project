@@ -1,12 +1,115 @@
 using System.Globalization;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Models;
+using ImagingAI.Api.Models.Database;
 using Microsoft.EntityFrameworkCore;
 
 namespace ImagingAI.Api.Services;
 
-public sealed class DashboardService(ImagingAiDbContext db)
+public sealed class DashboardService(ImagingAiDbContext db, ReviewService reviewService)
 {
+    internal const int ReviewerPageSize = 50;
+    internal sealed record ReviewerCaseRow(long ReportId, DateTime UploadedAt, string ProcessingStatus,
+        string ReportType, string? Mask);
+
+    internal async Task<DashboardStatsDto> GetReviewerStatsAsync(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CancellationToken token)
+    {
+        var reports = scope.Reports(db.ClinicalReports.AsNoTracking(), actor);
+        var statuses = await reports.GroupBy(r => r.ProcessingStatus)
+            .Select(group => new { Status = group.Key, Count = group.Count() }).ToListAsync(token);
+        var events = scope.Dependents(db.ClinicalReports, db.ExceptionQueues.AsNoTracking(),
+            row => row.ReportId, actor)
+            .Where(row => row.Status != "RESOLVED" && row.Status != "UNRESOLVABLE" && row.Status != "CLOSED");
+        var counts = await events.GroupBy(row => row.ExceptionCategory.ToUpper())
+            .Select(group => new { Category = group.Key, Count = group.Count(),
+                Assigned = group.Count(row => row.AssignedUserId == actor.UserId) }).ToListAsync(token);
+        var today = DateTime.Today;
+        var tomorrow = today.AddDays(1);
+        var writtenToday = await scope.Dependents(db.ClinicalReports, db.StructuredOutputs.AsNoTracking(),
+            row => row.ReportId, actor)
+            .Where(row => row.CreatedAt >= today && row.CreatedAt < tomorrow &&
+                row.FhirJson != null && row.FhirJson != "")
+            .Select(row => row.ReportId).Distinct().CountAsync(token);
+        var pending = (await reviewService.GetReviewerPendingIdsAsync(scope, actor, token)).Length;
+        var processing = statuses.Where(row => ProcessingStatuses.Contains(row.Status)).Sum(row => row.Count);
+        var cloud = statuses.Where(row => row.Status is "AI_PARSING" or "VALIDATING").Sum(row => row.Count);
+        return new(pending, counts.Sum(row => row.Count),
+            counts.Count(row => !string.IsNullOrWhiteSpace(row.Category)), counts.Sum(row => row.Assigned),
+            processing, processing - cloud, cloud, writtenToday);
+    }
+
+    internal async Task<ReviewerDashboardPageDto> GetReviewerCasesAsync(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, string? search, string? filter, (DateTime At, long Id)? cursor,
+        long? caseId, CancellationToken token)
+    {
+        var reports = scope.Reports(db.ClinicalReports.AsNoTracking(), actor);
+        if (filter == "PendingReview")
+        {
+            var verified = await reviewService.GetReviewerPendingIdsAsync(scope, actor, token);
+            reports = reports.Where(report => verified.Contains(report.ReportId));
+        }
+        var rows = await BuildReviewerCases(reports, search, filter, cursor, caseId).ToListAsync(token);
+        var items = rows.Take(ReviewerPageSize).Select(r =>
+        {
+            var (status, label, index, state) = MapPipelineProgress(r.ProcessingStatus);
+            return new CaseOverviewItemDto(r.ReportId.ToString(CultureInfo.InvariantCulture),
+                r.Mask ?? "未綁定病歷號", string.IsNullOrWhiteSpace(r.ReportType) ? "待分類檢查報告" : r.ReportType,
+                r.UploadedAt, status, label, index, state, []);
+        }).ToArray();
+        string? next = rows.Count > ReviewerPageSize
+            ? FormattableString.Invariant($"{rows[ReviewerPageSize - 1].UploadedAt.Ticks}:{rows[ReviewerPageSize - 1].ReportId}")
+            : null;
+        return new(items, next);
+    }
+
+    internal static IQueryable<ReviewerCaseRow> BuildReviewerCases(IQueryable<ClinicalReport> reports,
+        string? search, string? filter, (DateTime At, long Id)? cursor, long? caseId)
+    {
+        var query = caseId is long id ? reports.Where(r => r.ReportId == id) : reports;
+        if (cursor is { } before)
+        {
+            var at = before.At;
+            var reportId = before.Id;
+            query = query.Where(r => r.UploadedAt < at || (r.UploadedAt == at && r.ReportId < reportId));
+        }
+
+        var states = new[] { "EXCEPTION", "FAILED", "MRN_REVIEW_REQUIRED", "DEID_FAILED", "FIELD_EXTRACTION_FAILED", "FIELD_STORAGE_FAILED" };
+        var done = new[] { "COMPLETED", "DUPLICATE", "CLOSED" };
+        query = filter switch
+        {
+            "PendingReview" => query.Where(r => r.ProcessingStatus == "PENDING_REVIEW"),
+            "Exception" => query.Where(r => states.Contains(r.ProcessingStatus.ToUpper())),
+            "Completed" => query.Where(r => done.Contains(r.ProcessingStatus.ToUpper())),
+            "Processing" => query.Where(r => !states.Contains(r.ProcessingStatus.ToUpper()) &&
+                !done.Contains(r.ProcessingStatus.ToUpper()) && r.ProcessingStatus.ToUpper() != "PENDING_REVIEW"),
+            _ => query
+        };
+        var projection = query.Select(r => new { r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType,
+            Mrn = r.Patient == null || r.Patient.Mrn == null ? null : r.Patient.Mrn.Trim() })
+            .Select(r => new { r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType,
+                Mask = r.Mrn == null || r.Mrn == "" ? null :
+                    r.Mrn.Length <= 5 ? "•".PadLeft(r.Mrn.Length, '•') :
+                    r.Mrn.Substring(0, 3) + "•".PadLeft(r.Mrn.Length - 5, '•') +
+                    r.Mrn.Substring(r.Mrn.Length - 2, 2) });
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim().ToLowerInvariant();
+            projection = projection.Where(r => r.ReportId.ToString().Contains(term) ||
+                (r.Mask != null && r.Mask!.ToLower().Contains(term)));
+        }
+        return projection.OrderByDescending(r => r.UploadedAt).ThenByDescending(r => r.ReportId)
+            .Take(ReviewerPageSize + 1)
+            .Select(r => new ReviewerCaseRow(r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType, r.Mask));
+    }
+
+    private static readonly HashSet<string> ProcessingStatuses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "UPLOADED", "OCR_PROCESSING", "OCR_COMPLETED", "FIELD_EXTRACTION_COMPLETED", "MRN_REVALIDATED",
+        "DEIDENTIFYING", "DEID_PROCESSING", "MRN_DEID_PROCESSING", "AI_PARSING", "VALIDATING", "PROCESSING"
+    };
+
     public async Task<DashboardStatsDto> GetDashboardStatsAsync(string? currentUserName, CancellationToken token)
     {
         var todayStart = DateTime.Today;
@@ -37,12 +140,7 @@ public sealed class DashboardService(ImagingAiDbContext db)
 
         var pendingReviewCount = reports.Count(r => r.ProcessingStatus == "PENDING_REVIEW");
 
-        var processingStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "UPLOADED", "OCR_PROCESSING", "OCR_COMPLETED", "FIELD_EXTRACTION_COMPLETED", "MRN_REVALIDATED",
-            "DEIDENTIFYING", "DEID_PROCESSING", "MRN_DEID_PROCESSING", "AI_PARSING", "VALIDATING", "PROCESSING"
-        };
-        var processingReports = reports.Where(r => processingStatuses.Contains(r.ProcessingStatus ?? "")).ToList();
+        var processingReports = reports.Where(r => ProcessingStatuses.Contains(r.ProcessingStatus ?? "")).ToList();
         var processingCloud = processingReports.Count(r => r.ProcessingStatus is "AI_PARSING" or "VALIDATING");
         var processingLocal = processingReports.Count - processingCloud;
 
@@ -129,7 +227,7 @@ public sealed class DashboardService(ImagingAiDbContext db)
         return result;
     }
 
-    private static (string Status, string Label, int StageIndex, string StageState) MapPipelineProgress(string? rawStatus)
+    internal static (string Status, string Label, int StageIndex, string StageState) MapPipelineProgress(string? rawStatus)
     {
         return (rawStatus ?? string.Empty).ToUpperInvariant() switch
         {
@@ -139,6 +237,7 @@ public sealed class DashboardService(ImagingAiDbContext db)
             "FAILED" => ("Exception", "地端 OCR 異常", 1, "Failed"),
             "DEID_FAILED" => ("Exception", "去識別化異常", 1, "Failed"),
             "FIELD_EXTRACTION_FAILED" => ("Exception", "地端欄位擷取異常", 1, "Failed"),
+            "FIELD_STORAGE_FAILED" => ("Exception", "地端欄位保存異常", 1, "Failed"),
             "EXCEPTION" => ("Exception", "異常處理中", 5, "Failed"),
             "DUPLICATE" => ("Duplicate", "重複病例", 1, "Failed"),
             "CLOSED" => ("Closed", "已結案", 7, "Done"),

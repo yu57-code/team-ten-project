@@ -16,7 +16,35 @@
         {
             case DevAuthPagePolicy.PageKind.Reviewer:
                 <LayoutView Layout="typeof(ReviewerLayout)">
-                    <DevReviewerHome />
+                    @if (InitialTarget == "/reviewer/upload")
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerUpload />
+                    }
+                    else if (InitialTarget == "/reviewer/exceptions")
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerExceptions />
+                    }
+                    else if (InitialTarget == "/reviewer/review" || InitialTarget?.StartsWith("/reviewer/review/", StringComparison.Ordinal) == true)
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview IsFormal="true"
+                            CaseId="@(InitialTarget == "/reviewer/review" ? null : InitialTarget!["/reviewer/review/".Length..])" />
+                    }
+                    else if (InitialTarget == "/reviewer/structured-data")
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerStructuredData />
+                    }
+                    else if (InitialTarget == "/reviewer/history")
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerHistory />
+                    }
+                    else if (InitialTarget == "/reviewer/audit")
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerAudit />
+                    }
+                    else
+                    {
+                        <ImagingAI.Web.Components.Pages.Reviewer.ReviewerOverview />
+                    }
                 </LayoutView>
                 break;
             case DevAuthPagePolicy.PageKind.Admin:

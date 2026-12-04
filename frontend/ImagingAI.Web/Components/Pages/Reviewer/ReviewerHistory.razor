@@ -1,14 +1,18 @@
 @page "/reviewer/history"
-@inject IAuditService AuditService
-@inject ICaseService CaseService
-@inject IAuthService Auth
+@using System.Globalization
+@using ImagingAI.Web.Services.Api
+@using ImagingAI.Web.Services.Auth
+@using Microsoft.AspNetCore.Components.Authorization
+@implements IDisposable
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
 @inject ISnackbar Snackbar
 @inject ImagingAI.Web.Services.BrowserDownloadService Downloader
 
 <PageTitle>個人處理紀錄｜影像病例結構化平台</PageTitle>
 
 <PageHeader Title="個人處理紀錄"
-            Subtitle="您上傳、覆核、修正與處理異常的紀錄（取自稽核軌跡，唯讀）。已寫入 FHIR 的病例可在此匯出 FHIR JSON。">
+            Subtitle="@(_formal is null ? "您上傳、覆核、修正與處理異常的紀錄（取自稽核軌跡，唯讀）。已寫入 FHIR 的病例可在此匯出 FHIR JSON。" : "您上傳、覆核、修正與處理異常的紀錄（唯讀）。符合資格的本機 FHIR JSON 可在此匯出。")">
     <Actions>
         <div class="range">
             <label for="history-range" class="ia-sr-only">時間範圍</label>
@@ -51,12 +55,12 @@
                         <td><StatusBadge Tone="action.Tone" Text="@action.Label" /></td>
                         <td class="ia-mono">@record.CaseId</td>
                         <td class="is-wrap content">@record.Description</td>
-                        <td><StatusBadge Tone="state.Tone" Text="@state.Label" /></td>
+                        <td><StatusBadge Tone="state.Tone" Text="@StateLabel(record, state.Label)" /></td>
                         <td class="right">
-                            @if (record.CaseState == HistoryCaseState.WrittenToFhir)
+                            @if (_formal is null ? record.CaseState == HistoryCaseState.WrittenToFhir : _exports.ContainsKey(record))
                             {
                                 <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" StartIcon="@Icons.Material.Outlined.Download"
-                                           OnClick="() => ExportAsync(record.CaseId)">
+                                           OnClick="() => ExportAsync(record)">
                                     匯出 FHIR JSON
                                 </MudButton>
                             }
@@ -87,7 +91,25 @@
     private HistoryRange _range = HistoryRange.ThisWeek;
     private HistoryAction? _action;
 
-    private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+    private IAuditService AuditService => Services.GetRequiredService<IAuditService>();
+    private string UserName
+    {
+        get
+        {
+            var auth = Services.GetRequiredService<IAuthService>();
+            return auth.CurrentUser?.DisplayName ?? auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+        }
+    }
+    private ReviewerActivityClient? _formal;
+    private ReviewerStructuredOutputClient? _outputs;
+    private DevAuthStateProvider? _auth;
+    private CancellationTokenSource? _request;
+    private readonly CancellationTokenSource _lifetime = new();
+    private bool _ended;
+    private readonly Dictionary<HistoryRecord, (ReviewerActivityClient.HistoryItem Row,
+        ReviewerActivityClient.AuditItem Audit, ReviewerStructuredOutputClient.Summary Output)> _exports =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<HistoryRecord> _completed = new(ReferenceEqualityComparer.Instance);
 
     // 「處理異常」同時包含「標記無法處理」
     private IEnumerable<HistoryRecord> FilteredRecords => (_records ?? []).Where(r => _action switch
@@ -99,8 +121,23 @@
 
     protected override async Task OnInitializedAsync()
     {
+        _formal = Services.GetService<ReviewerActivityClient>();
+        if (_formal is not null)
+        {
+            _outputs = Services.GetRequiredService<ReviewerStructuredOutputClient>();
+            _auth = Services.GetRequiredService<DevAuthStateProvider>();
+            _auth.AuthenticationStateChanged += OnAuthenticationChanged;
+            return;
+        }
         _records = await AuditService.GetHistoryAsync(UserName);
         _stats = await AuditService.GetHistoryStatsAsync(UserName, _range);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _formal is null) return;
+        await LoadFormalAsync();
+        if (!_ended) StateHasChanged();
     }
 
     private async Task OnRangeChangedAsync(ChangeEventArgs e)
@@ -108,14 +145,141 @@
         if (Enum.TryParse<HistoryRange>(e.Value?.ToString(), out var range))
         {
             _range = range;
-            _stats = await AuditService.GetHistoryStatsAsync(UserName, _range);
+            if (_formal is null) _stats = await AuditService.GetHistoryStatsAsync(UserName, _range);
+            else await LoadFormalAsync();
         }
     }
 
-    private async Task ExportAsync(string caseId)
+    private async Task LoadFormalAsync()
     {
-        var json = await CaseService.ExportFhirBundleAsync(caseId);
-        await Downloader.DownloadTextAsync($"{caseId}-fhir-bundle.json", json);
-        Snackbar.Add($"已匯出 {caseId} 的 FHIR JSON", Severity.Success);
+        if (_ended) return;
+        _request?.Cancel();
+        _request?.Dispose();
+        _request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var token = _request.Token;
+        _stats = null;
+        _exports.Clear();
+        try
+        {
+            var result = await _formal!.HistoryAsync(_range, token);
+            token.ThrowIfCancellationRequested();
+            _stats = result.Stats;
+            _completed.Clear();
+            var records = result.Items.Select(row =>
+            {
+                var action = ReviewerActivityClient.Describe(row.Action)!.Value;
+                var record = new HistoryRecord(row.Time, action.History, row.ReportId.ToString(CultureInfo.InvariantCulture),
+                    action.Note, row.CaseState switch
+                    {
+                        "PENDING_REVIEW" => HistoryCaseState.PendingReview,
+                        "DUPLICATE" => HistoryCaseState.Duplicate,
+                        "COMPLETED" or "CLOSED" or "CANCELLED" => HistoryCaseState.Closed,
+                        "EXCEPTION" or "FAILED" or "MRN_REVIEW_REQUIRED" or "DEID_FAILED" or
+                        "DEID_VERIFICATION_FAILED" or "FIELD_EXTRACTION_FAILED" or "FIELD_STORAGE_FAILED" =>
+                            HistoryCaseState.ExceptionInProgress,
+                        _ => HistoryCaseState.Processing
+                    });
+                if (row.CaseState == "COMPLETED") _completed.Add(record);
+                return (Row: row, Record: record);
+            }).ToArray();
+            _records = records.Select(pair => pair.Record).ToArray();
+            if (result.HasMore)
+                Snackbar.Add("處理清單僅顯示最新 200 筆；動作篩選限於已載入紀錄，統計仍依所選期間計算。", Severity.Info);
+
+            var reviewRows = records.Where(pair => pair.Row.Action == ReviewerActivityClient.ApprovedAction &&
+                pair.Row.CaseState == "COMPLETED").ToArray();
+            if (reviewRows.Length == 0) return;
+            try
+            {
+                var approvals = await _formal.AuditAsync("all", token);
+                var outputs = await _outputs!.ListAsync(token);
+                token.ThrowIfCancellationRequested();
+                var byAuditId = approvals.Items.ToDictionary(row => row.AuditId);
+                var byReportId = outputs.ToDictionary(row => row.ReportId);
+                foreach (var (row, record) in reviewRows)
+                    if (byAuditId.TryGetValue(row.EventId, out var audit) &&
+                        byReportId.TryGetValue(row.ReportId, out var output) && ReviewerActivityClient.CanExport(row, audit, output))
+                        _exports.Add(record, (row, audit, output));
+                if (approvals.HasMore && reviewRows.Any(pair => !byAuditId.ContainsKey(pair.Row.EventId)))
+                    Snackbar.Add("部分較舊紀錄無法確認核准版本，暫不提供匯出。", Severity.Info);
+            }
+            catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+            {
+                HandleFailure(error, token, "無法確認 FHIR 匯出資格。");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested) { _records = []; _completed.Clear(); }
+            HandleFailure(error, token, "無法讀取個人處理紀錄。");
+        }
+    }
+
+    private string StateLabel(HistoryRecord record, string fallback) => _formal is null ? fallback :
+        _exports.ContainsKey(record) ? "FHIR JSON 已存本機" :
+        _completed.Contains(record) ? "已完成覆核" : fallback;
+
+    private async Task ExportAsync(HistoryRecord record)
+    {
+        if (_formal is null)
+        {
+            var mockJson = await Services.GetRequiredService<ICaseService>().ExportFhirBundleAsync(record.CaseId);
+            await Downloader.DownloadTextAsync($"{record.CaseId}-fhir-bundle.json", mockJson);
+            Snackbar.Add($"已匯出 {record.CaseId} 的 FHIR JSON", Severity.Success);
+            return;
+        }
+        if (_ended || _request is null || !_exports.TryGetValue(record, out var selected)) return;
+        var token = _request.Token;
+        try
+        {
+            var audit = await _formal.DetailAsync(selected.Audit.AuditId, token);
+            if (!ReviewerActivityClient.CanExport(selected.Row, audit, selected.Output))
+                throw new InvalidDataException("Export approval changed.");
+            var detail = await _outputs!.DetailAsync(selected.Output, token);
+            var json = await _outputs.FhirAsync(detail, token);
+            token.ThrowIfCancellationRequested();
+            if (json is null) throw new InvalidDataException("FHIR is unavailable.");
+            await Downloader.DownloadTextAsync($"{record.CaseId}-fhir-bundle.json", json);
+            if (!token.IsCancellationRequested) Snackbar.Add($"已匯出 {record.CaseId} 的 FHIR JSON", Severity.Success);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested) _exports.Remove(record);
+            HandleFailure(error, token, "無法匯出該紀錄的核准版本，請重新載入後再試。");
+        }
+    }
+
+    private void HandleFailure(Exception error, CancellationToken token, string message)
+    {
+        if (token.IsCancellationRequested) return;
+        if (ReviewerActivityClient.SessionEnded(error))
+        {
+            Clear();
+            Navigation.NavigateTo("/login", forceLoad: true);
+        }
+        else Snackbar.Add(message, Severity.Error);
+    }
+
+    private void OnAuthenticationChanged(Task<AuthenticationState> state) =>
+        _ = InvokeAsync(() => { if (!_ended) { Clear(); StateHasChanged(); } });
+
+    private void Clear()
+    {
+        _ended = true;
+        _lifetime.Cancel();
+        _records = null;
+        _stats = null;
+        _exports.Clear();
+        _completed.Clear();
+    }
+
+    public void Dispose()
+    {
+        if (_auth is not null) _auth.AuthenticationStateChanged -= OnAuthenticationChanged;
+        Clear();
+        _request?.Dispose();
+        _lifetime.Dispose();
     }
 }

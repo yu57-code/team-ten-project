@@ -60,6 +60,7 @@ public sealed class ExceptionItem
 
     // Selected only on the detail endpoint; never includes a private storage path.
     public string? CaseProcessingStatus { get; set; }
+    public string? ExpectedVersion { get; set; }
 
     public int FailedStep { get; init; }
 
@@ -100,8 +101,8 @@ public sealed class MarkUnresolvableRequest
     [Required]
     public string Note { get; init; } = string.Empty;
 
-    [Required]
     public string Actor { get; init; } = string.Empty;
+    public string? ExpectedVersion { get; init; }
 }
 
 // 重新驗證的 API Request

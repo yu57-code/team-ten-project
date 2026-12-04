@@ -1,5 +1,8 @@
 namespace ImagingAI.Api.Models;
 
+public sealed record ReviewerDashboardPageDto(
+    IReadOnlyList<CaseOverviewItemDto> Items, string? NextCursor);
+
 public sealed record DashboardStatsDto(
     int PendingReview,
     int OpenExceptions,

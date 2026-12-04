@@ -2,7 +2,10 @@
 using System.Security.Cryptography;
 using System.Globalization;
 using ImagingAI.Api.Data;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -15,12 +18,13 @@ namespace ImagingAI.Api.Controllers;
 [Route("api/upload")]
 public class UploadController(
     IWebHostEnvironment environment,
-    IConfiguration configuration,
     ImagingAiDbContext database,
     IDataProtectionProvider dataProtection,
     ILogger<UploadController> logger) : ControllerBase
 {
     private const long MaxFileSize = 20 * 1024 * 1024;
+    internal static IReadOnlyList<string> ProvisionalReportTypes { get; } =
+        ["心導管檢查報告", "心臟超音波報告", "電腦斷層（CT）檢查報告", "胸部 X 光檢查報告"];
 
     private static readonly HashSet<string> AllowedExtensions =
         new(StringComparer.OrdinalIgnoreCase)
@@ -32,6 +36,8 @@ public class UploadController(
         };
 
     [HttpPost]
+    [Authorize(Policy = MedicalReviewerAuthorization.PolicyName)]
+    [ServiceFilter(typeof(UploadCsrfFilter))]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxFileSize + 1024 * 1024)]
     public async Task<IActionResult> Upload(
@@ -40,13 +46,9 @@ public class UploadController(
         CancellationToken cancellationToken,
         [FromForm] string? reportType = null)
     {
-        // Until real authentication is available, use an explicitly enabled test account.
-        if (!environment.IsDevelopment() ||
-            !long.TryParse(configuration["Upload:DevelopmentUploaderId"], out var uploaderId) ||
-            uploaderId <= 0)
-        {
-            return NotFound();
-        }
+        if (MedicalReviewerAuthorization.GetActor(User) is not { } actor)
+            return Forbid(AuthRegistration.Scheme);
+        var uploaderId = actor.UserId;
 
         if (string.IsNullOrWhiteSpace(medicalRecordNumber))
         {
@@ -168,21 +170,17 @@ public class UploadController(
 
             NpgsqlCommand Command(string sql) => new(sql, connection, pgTransaction);
 
-            await using (var uploader = Command("""
-                SELECT 1 FROM system.user_account WHERE user_id = @id AND is_active
-                """))
-            {
-                uploader.Parameters.AddWithValue("id", uploaderId);
-                if (await uploader.ExecuteScalarAsync(cancellationToken) is null)
-                    return StatusCode(503, new { message = "測試上傳帳號未啟用" });
-            }
-
             // A transaction-scoped lock serializes submissions for the same file.
-            await using (var dedupLock = Command("SELECT pg_advisory_xact_lock(hashtextextended(@hash, 0))"))
+            await using (var dedupLock = Command("SELECT pg_advisory_xact_lock(hashtextextended(@key, 0))"))
             {
-                dedupLock.Parameters.AddWithValue("hash", sha256);
+                dedupLock.Parameters.AddWithValue("key", FormattableString.Invariant($"reviewer-upload:{uploaderId}:{sha256}"));
                 await dedupLock.ExecuteNonQueryAsync(cancellationToken);
             }
+
+            if (!await AuthRegistration.RevalidateCurrentSessionAsync(HttpContext, User))
+                return AuthRegistration.IsAccountStoreUnavailable(HttpContext)
+                    ? StatusCode(503, AuthRegistration.Problem(503, "account_store_unavailable"))
+                    : Challenge(AuthRegistration.Scheme);
 
             var protector = dataProtection.CreateProtector("ImagingAI.Upload.Mrn.v1");
             string MetadataPath(long id) => Path.Combine(
@@ -223,7 +221,7 @@ public class UploadController(
             // Auto-detection and the existing UI label are provisional text values.
             // Explicit report-type codes must resolve to an active catalog entry.
             long? reportTypeId = null;
-            if (requestedType is not ("自動辨識" or "心導管檢查報告"))
+            if (requestedType != "自動辨識" && !ProvisionalReportTypes.Contains(requestedType, StringComparer.Ordinal))
             {
                 await using var type = Command("""
                     SELECT report_type_id FROM clinical.report_type WHERE type_code = @code AND is_active
@@ -364,5 +362,19 @@ public class UploadController(
 
             _ => false
         };
+    }
+}
+
+internal sealed class UploadCsrfFilter(ReviewerSessionAntiforgery csrf) : IAsyncResourceFilter
+{
+    public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
+    {
+        if (!await csrf.ValidateAsync(context.HttpContext))
+        {
+            context.Result = new ObjectResult(AuthRegistration.Problem(403, "invalid_csrf")) { StatusCode = 403 };
+            return;
+        }
+
+        await next();
     }
 }

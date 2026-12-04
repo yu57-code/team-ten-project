@@ -32,6 +32,12 @@ builder.Services.AddMudServices(config =>
 if (developmentWebIdentityEnabled)
 {
     builder.Services.AddScoped<ImagingAI.Web.Services.Api.ApiUserService>();
+    builder.Services.AddScoped<IUploadService, ImagingAI.Web.Services.Api.ApiUploadService>();
+    builder.Services.AddScoped<ImagingAI.Web.Services.Api.ApiCaseService.ReviewerDashboard>();
+    builder.Services.AddScoped<ImagingAI.Web.Services.Api.ReviewerStructuredOutputClient>();
+    builder.Services.AddScoped<ImagingAI.Web.Services.Api.ReviewerActivityClient>();
+    builder.Services.AddScoped<ImagingAI.Web.Services.Api.ApiNavBadgeService.ReviewerDashboardBadges>();
+    builder.Services.AddScoped<ImagingAI.Web.Services.Api.ApiExceptionService.ReviewerQueue>();
     builder.Services.AddReverseProxy().LoadFromMemory(
         DevAuthWebRegistration.AuthProxyRoutes,
         [new ClusterConfig

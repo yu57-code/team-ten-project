@@ -50,6 +50,7 @@ public sealed class ExceptionItem
 
     /// <summary>病例處理進度（僅異常詳細 API 提供）。</summary>
     public string? CaseProcessingStatus { get; set; }
+    public string? ExpectedVersion { get; set; }
 
     /// <summary>失敗位置：ValidationSteps 的索引。</summary>
     public int FailedStep { get; init; }

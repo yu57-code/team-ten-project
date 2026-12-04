@@ -47,12 +47,16 @@ public sealed class ReviewExtractedFieldDto
     public string Value { get; set; } = string.Empty;
     public double? Confidence { get; init; }
     public string Hint { get; init; } = string.Empty;
+    public IReadOnlyList<ReviewSourceCandidateDto> Sources { get; init; } = [];
     public bool HintPositive { get; init; }
     public ReviewFieldKind Kind { get; init; } = ReviewFieldKind.Text;
     public IReadOnlyList<string> Options { get; set; } = [];
     public int Rows { get; init; } = 2;
     public bool Wide => Kind == ReviewFieldKind.TextArea;
 }
+
+public sealed record ReviewSourceCandidateDto(string Source, int Page, string BlockId,
+    IReadOnlyList<int> Bbox, double Confidence);
 
 public sealed class ReviewImportantResultDto
 {
@@ -89,6 +93,9 @@ public sealed record ReviewDocPageDto(int Number, IReadOnlyList<ReviewDocLineDto
 
 public sealed class CaseReviewDetailDto
 {
+    public string? PublicationVersion { get; init; }
+    public string? FieldSourceVersion { get; init; }
+    public Guid OcrAttemptId { get; init; }
     public required string CaseId { get; init; }
     public required string MaskedMrn { get; init; }
     public string ReportType { get; init; } = "心導管檢查報告";
@@ -109,11 +116,16 @@ public sealed class CaseReviewDetailDto
     public string? FhirErrorMessage { get; set; }
     public DateTime? LastFhirSubmitAt { get; set; }
     public string Comment { get; set; } = string.Empty;
+    public bool DraftSourceConflict { get; set; }
 }
 
 public sealed record SaveReviewRequest(CaseReviewDetailDto Detail, string ReviewerName);
 
+public sealed record ReviewerSaveRequest(CaseReviewDetailDto Detail);
+
 public sealed record ReturnReviewRequest(string Reason, string ReviewerName);
+
+public sealed record ReviewerReturnRequest(string Reason, int ExpectedVersion, string PublicationVersion);
 
 public sealed record ReviewOperationResponse(bool Succeeded, string Message);
 
@@ -136,5 +148,5 @@ public sealed record PendingReviewSummaryDto(
     string ReportType,
     string? Specialty,
     DateTime UploadedAt,
-    int ResultCount,
+    int? ResultCount,
     bool HasLowConfidence);

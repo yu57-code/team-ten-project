@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ImagingAI.Api.Models;
+using ImagingAI.Api.Auth;
 
 namespace ImagingAI.Api.Services;
 
@@ -12,11 +13,34 @@ public sealed class MrnRevalidationService(IMrnCorrectionAccess access, IMrnWork
         MrnRevalidationRequest request, string credential, CancellationToken token)
     {
         if (!access.IsAuthorized(credential)) throw new MrnWorkflowException(404, "NOT_AVAILABLE");
+        return await RevalidateCoreAsync(id, request, repository.OpenAsync, token);
+    }
+
+    internal Task<(MrnRevalidationResponse Result, int Status)> RevalidateFormalAsync(long id,
+        MrnRevalidationRequest request, MedicalReviewerAuthorization.Actor actor, FormalMrnWorkJournal journal,
+        IConfiguration configuration, Func<CancellationToken, Task> revalidateActor, CancellationToken token)
+    {
+        if (repository is not MrnWorkflowRepository formal) throw new InvalidOperationException();
+        return RevalidateCoreAsync(id, request,
+            (exceptionId, ct) =>
+            {
+                if (!configuration.GetValue("Ocr:Enabled", false) || !configuration.GetValue("Ocr:DeidEnabled", true) ||
+                    !string.Equals(configuration["Ocr:QueueMode"], "Formal", StringComparison.OrdinalIgnoreCase) ||
+                    configuration.GetValue<long?>("Ocr:CaseId").HasValue)
+                    throw new MrnWorkflowException(503, "FORMAL_WORKER_NOT_READY");
+                return formal.OpenFormalAsync(exceptionId, actor, journal, revalidateActor, ct);
+            }, token);
+    }
+
+    private async Task<(MrnRevalidationResponse Result, int Status)> RevalidateCoreAsync(long id,
+        MrnRevalidationRequest request, Func<long, CancellationToken, Task<IMrnWorkflowSession?>> open,
+        CancellationToken token)
+    {
         if (request is null || request.RequestId == Guid.Empty || request.CorrectionRequestId == Guid.Empty || request.OcrAttemptId == Guid.Empty ||
             request.ExpectedCorrectionVersion < 1 || !Hash(request.OriginalSha256) || !Hash(request.CandidateSha256))
             throw new MrnWorkflowException(400, "INVALID_REQUEST");
         request = request with { OriginalSha256 = request.OriginalSha256.ToUpperInvariant(), CandidateSha256 = request.CandidateSha256.ToUpperInvariant() };
-        await using var session = await repository.OpenAsync(id, token) ?? throw new MrnWorkflowException(404, "NOT_AVAILABLE");
+        await using var session = await open(id, token) ?? throw new MrnWorkflowException(404, "NOT_AVAILABLE");
         var latest = session.Corrections.OrderByDescending(c => c.Version).FirstOrDefault() ?? throw new MrnWorkflowException(409, "CORRECTION_REQUIRED");
         if (latest.Version != request.ExpectedCorrectionVersion || latest.RequestId != request.CorrectionRequestId || latest.OcrAttemptId != request.OcrAttemptId ||
             latest.OriginalSha256 != request.OriginalSha256 || latest.CandidateSha256 != request.CandidateSha256) throw new MrnWorkflowException(409, "VERSION_CONFLICT");

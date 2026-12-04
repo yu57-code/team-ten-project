@@ -22,6 +22,8 @@ public sealed class PdfOcrWorker(
     private bool mrnResumeSqlFailed;
     private const long WorkerLock = 6152456921939523001L;
     private const string ImageWorkingPdfName = "source_image.pdf";
+    private const string MainQueueOwnerPredicate =
+        "((@formal AND uploaded_by <> @uploader) OR (NOT @formal AND uploaded_by = @uploader))";
 
     private string ResolveUploadPath(string storageUri)
     {
@@ -45,8 +47,12 @@ public sealed class PdfOcrWorker(
         var timeout = TimeSpan.FromSeconds(configuration.GetValue("Ocr:TimeoutSeconds", 1800));
         var uploader = configuration.GetValue<long>("Upload:DevelopmentUploaderId");
         var onlyCase = configuration.GetValue<long?>("Ocr:CaseId");
+        var queueMode = configuration["Ocr:QueueMode"] ?? "Legacy";
+        var formal = string.Equals(queueMode, "Formal", StringComparison.OrdinalIgnoreCase);
 
-        if (uploader <= 0 || !File.Exists(python) || !File.Exists(script) || timeout <= TimeSpan.Zero ||
+        if ((!formal && !string.Equals(queueMode, "Legacy", StringComparison.OrdinalIgnoreCase)) ||
+            (!formal && uploader <= 0) || onlyCase is <= 0 ||
+            !File.Exists(python) || !File.Exists(script) || timeout <= TimeSpan.Zero ||
             timeout.TotalMilliseconds > uint.MaxValue - 1)
         {
             logger.LogError("OCR worker disabled because its development settings are invalid");
@@ -57,13 +63,19 @@ public sealed class PdfOcrWorker(
             logger.LogWarning("De-identification worker disabled because its local scripts or environment are missing");
             deidEnabled = false;
         }
+        if (formal && (!deidEnabled || !environment.IsDevelopment() ||
+            !configuration.GetValue("Auth:EnableDevelopmentLogin", false)))
+        {
+            logger.LogError("Formal OCR queue requires development authentication and local de-identification");
+            return;
+        }
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 if (await ProcessNextAsync(uploader, python, script, timeout, stoppingToken,
-                    deidEnabled, powerShell, deidScript, deidPython, onlyCase))
+                    deidEnabled, powerShell, deidScript, deidPython, onlyCase, formal))
                     continue;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -90,7 +102,7 @@ public sealed class PdfOcrWorker(
 
     private async Task<bool> ProcessNextAsync(long uploader, string python, string script,
         TimeSpan timeout, CancellationToken cancellationToken, bool deidEnabled,
-        string powerShell, string deidScript, string deidPython, long? onlyCase)
+        string powerShell, string deidScript, string deidPython, long? onlyCase, bool formal)
     {
         await using var scope = scopes.CreateAsyncScope();
         var database = scope.ServiceProvider.GetRequiredService<ImagingAiDbContext>();
@@ -105,16 +117,34 @@ public sealed class PdfOcrWorker(
 
         try
         {
-            if (deidEnabled && await ProcessMrnResumeNextAsync(scope.ServiceProvider, connection,
+            if (formal)
+            {
+                await using var owner = new NpgsqlCommand("""
+                    SELECT user_id FROM system.user_account
+                    WHERE lower(username COLLATE "C") = 'dev_uploader'
+                    """, connection);
+                if (await owner.ExecuteScalarAsync(cancellationToken) is not long protectedId ||
+                    !IsFormalQueueOwnerValid(protectedId, uploader))
+                {
+                    logger.LogError("Formal OCR queue could not verify the protected legacy account");
+                    return false;
+                }
+                uploader = protectedId;
+            }
+
+            if (!formal && deidEnabled && await ProcessMrnResumeNextAsync(scope.ServiceProvider, connection,
+                    uploader, onlyCase, powerShell, deidScript, python, deidPython, timeout, cancellationToken))
+                return true;
+            if (formal && deidEnabled && await ProcessFormalMrnResumeNextAsync(scope.ServiceProvider, connection,
                     uploader, onlyCase, powerShell, deidScript, python, deidPython, timeout, cancellationToken))
                 return true;
 
             long caseId;
             string storageUri;
             string status;
-            await using (var next = new NpgsqlCommand("""
+            await using (var next = new NpgsqlCommand($"""
                 SELECT report_id, storage_uri, processing_status FROM clinical.clinical_report
-                WHERE uploaded_by = @uploader AND NOT is_deleted
+                WHERE {MainQueueOwnerPredicate} AND NOT is_deleted
                   AND (@caseId IS NULL OR report_id = @caseId)
                   AND (processing_status IN ('UPLOADED', 'OCR_PROCESSING', 'OCR_COMPLETED')
                     OR (@deid AND processing_status IN ('FIELD_EXTRACTION_COMPLETED', 'DEID_PROCESSING')))
@@ -123,6 +153,7 @@ public sealed class PdfOcrWorker(
                 """, connection))
             {
                 next.Parameters.AddWithValue("uploader", uploader);
+                next.Parameters.AddWithValue("formal", formal);
                 next.Parameters.AddWithValue("caseId", NpgsqlTypes.NpgsqlDbType.Bigint,
                     (object?)onlyCase ?? DBNull.Value);
                 next.Parameters.AddWithValue("deid", deidEnabled);
@@ -142,7 +173,7 @@ public sealed class PdfOcrWorker(
             if (status is "FIELD_EXTRACTION_COMPLETED" or "DEID_PROCESSING")
             {
                 await DeidentifyAsync(connection, caseId, status, storageUri,
-                    powerShell, deidScript, python, deidPython, timeout, cancellationToken);
+                    powerShell, deidScript, python, deidPython, timeout, formal, cancellationToken);
                 return true;
             }
 
@@ -155,7 +186,7 @@ public sealed class PdfOcrWorker(
             var reason = "success";
             try
             {
-                exitCode = await RunOcrAsync(caseId, storageUri, python, script, timeout, cancellationToken);
+                exitCode = await RunOcrAsync(connection, caseId, storageUri, python, script, timeout, cancellationToken);
                 if (exitCode != 0)
                 {
                     outcome = "FAILED";
@@ -168,12 +199,13 @@ public sealed class PdfOcrWorker(
                     caseId, timer.ElapsedMilliseconds);
                 throw;
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not MrnResumeLeaseLostException)
             {
                 outcome = "FAILED";
                 reason = exception.GetType().Name;
             }
 
+            await CheckResumeLeaseAsync(connection, WorkerLock, null, cancellationToken);
             await SetStatusAsync(connection, caseId, outcome, cancellationToken, ["OCR_PROCESSING"]);
             logger.LogInformation("OCR case {CaseId}: {Status}, {Reason}, exit {ExitCode}, {ElapsedMs} ms",
                 caseId, outcome, reason, exitCode, timer.ElapsedMilliseconds);
@@ -190,7 +222,66 @@ public sealed class PdfOcrWorker(
         }
     }
 
+    internal static bool IsFormalQueueOwnerValid(long protectedId, long configuredLegacyId) =>
+        protectedId > 0 && (configuredLegacyId == 0 || configuredLegacyId == protectedId);
+
     private const string VerifiedDeidStatus = "AUTO_REDACTED_PENDING_REVIEW";
+    private async Task<bool> ProcessFormalMrnResumeNextAsync(IServiceProvider services, NpgsqlConnection connection,
+        long protectedUploader, long? onlyCase, string powerShell, string deidScript, string ocrPython, string deidPython,
+        TimeSpan timeout, CancellationToken token)
+    {
+        var candidates = new List<(long ExceptionId, long ReportId, long Owner)>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT e.exception_id, r.report_id, r.uploaded_by FROM clinical.clinical_report r
+            JOIN system.exception_queue e ON e.report_id=r.report_id
+            WHERE NOT r.is_deleted AND r.uploaded_by<>@protected
+              AND (@case IS NULL OR r.report_id=@case)
+              AND r.processing_status IN ('MRN_REVALIDATED','MRN_DEID_PROCESSING')
+              AND e.exception_category='MRN_MISMATCH' AND e.status='RESOLVED'
+              AND EXISTS (SELECT 1 FROM system.processing_log l
+                          WHERE l.report_id=r.report_id AND l.status='FORMAL_MRN_QUEUED')
+            ORDER BY r.report_id, e.exception_id
+            """, connection))
+        {
+            command.Parameters.AddWithValue("protected", protectedUploader);
+            command.Parameters.AddWithValue("case", NpgsqlTypes.NpgsqlDbType.Bigint, (object?)onlyCase ?? DBNull.Value);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) candidates.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)));
+        }
+        if (candidates.Count == 0) return false;
+        var repository = (MrnWorkflowRepository)services.GetRequiredService<IMrnWorkflowRepository>();
+        var journal = services.GetRequiredService<FormalMrnWorkJournal>();
+        var resume = services.GetRequiredService<MrnResumeService>();
+        foreach (var (exceptionId, reportId, owner) in candidates)
+        {
+            var lockKey = ResumeLockKey(reportId);
+            await using (var claim = new NpgsqlCommand("SELECT pg_try_advisory_lock(@key)", connection))
+            {
+                claim.Parameters.AddWithValue("key", lockKey);
+                if (await claim.ExecuteScalarAsync(token) is not true) continue;
+            }
+            try
+            {
+                if (await resume.ProcessAsync(exceptionId,
+                        (work, correction, directory, ct) => RunMrnResumeDeidAsync(work, correction, directory,
+                            powerShell, deidScript, ocrPython, deidPython, timeout, ct, formal: true), token,
+                        (runId, ct) => CheckResumeLeaseAsync(connection, lockKey, runId, ct),
+                        (id, ct) => repository.OpenFormalWorkerAsync(connection, id, owner, journal, ct)))
+                    return true;
+            }
+            finally
+            {
+                if (connection.State == System.Data.ConnectionState.Open)
+                {
+                    await using var release = new NpgsqlCommand("SELECT pg_advisory_unlock(@key)", connection);
+                    release.Parameters.AddWithValue("key", lockKey);
+                    await release.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+            }
+        }
+        return false;
+    }
+
     private async Task<bool> ProcessMrnResumeNextAsync(IServiceProvider services, NpgsqlConnection connection,
         long uploader, long? onlyCase, string powerShell, string deidScript, string ocrPython, string deidPython,
         TimeSpan timeout, CancellationToken cancellationToken)
@@ -421,15 +512,16 @@ public sealed class PdfOcrWorker(
                 using var prepared = JsonDocument.Parse(result.ToJsonString());
                 var extracted = OcrCandidateBatch.Read(prepared.RootElement, caseId, attemptId);
                 category = "FIELD_STORAGE_FAILED";
+                await CheckResumeLeaseAsync(connection, WorkerLock, null, cancellationToken);
                 await fieldsStore.WriteAsync(attempt, result, cancellationToken);
                 batch = extracted;
             }
             category = batch.MrnValidation;
             status = "FIELD_EXTRACTION_COMPLETED";
         }
-        catch (Exception exception) when (exception is IOException or InvalidDataException or
+        catch (Exception exception) when (exception is not MrnResumeLeaseLostException && (exception is IOException or InvalidDataException or
             JsonException or InvalidOperationException or KeyNotFoundException or TimeoutException or UnauthorizedAccessException or
-            System.Security.Cryptography.CryptographicException or System.ComponentModel.Win32Exception)
+            System.Security.Cryptography.CryptographicException or System.ComponentModel.Win32Exception))
         {
             logger.LogWarning("Field extraction case {CaseId}: {Category} ({ErrorType})",
                 caseId, category, exception.GetType().Name);
@@ -446,6 +538,7 @@ public sealed class PdfOcrWorker(
             }
         }
 
+        await CheckResumeLeaseAsync(connection, WorkerLock, null, cancellationToken);
         if (!await CommitCandidateStageAsync(connection, caseId, status, "OCR_COMPLETED",
                 category == "MATCH" ? null : category, batch, cancellationToken))
             return;
@@ -454,7 +547,7 @@ public sealed class PdfOcrWorker(
 
     private async Task DeidentifyAsync(NpgsqlConnection connection, long caseId, string previous,
         string storageUri, string powerShell, string script, string ocrPython, string deidPython,
-        TimeSpan timeout, CancellationToken cancellationToken)
+        TimeSpan timeout, bool formal, CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
         var outcome = "DEID_FAILED";
@@ -474,10 +567,6 @@ public sealed class PdfOcrWorker(
                 Path.Combine(source, "extracted_fields.json"), cancellationToken));
             var extraction = fields.RootElement;
             var batch = OcrCandidateBatch.Read(extraction, caseId, ocrId);
-            if (!await CommitCandidateStageAsync(connection, caseId, "DEID_PROCESSING", previous,
-                    null, batch, cancellationToken))
-                return;
-
             var match = extraction.GetProperty("mrn_validation").GetString();
             if (match is "MRN_MISMATCH" or "MRN_MISSING" or "MRN_AMBIGUOUS" or "MRN_INVALID_FORMAT")
             {
@@ -486,7 +575,12 @@ public sealed class PdfOcrWorker(
             }
             else if (match == "MATCH")
             {
-                await TryWriteTestPatientAsync(connection, caseId, extraction, cancellationToken);
+                await CheckResumeLeaseAsync(connection, WorkerLock, null, cancellationToken);
+                if (!await CommitCandidateStageAsync(connection, caseId, "DEID_PROCESSING", previous,
+                        null, batch, cancellationToken))
+                    return;
+                if (!formal)
+                    await TryWriteTestPatientAsync(connection, caseId, extraction, cancellationToken);
                 var pdf = Path.GetExtension(upload) == ".pdf"
                     ? upload : Path.Combine(source, ImageWorkingPdfName);
                 if (!File.Exists(pdf))
@@ -503,21 +597,22 @@ public sealed class PdfOcrWorker(
 
                 if (exitCode == 0)
                 {
-                    await VerifyAndPublishDeidAsync(attempt, source, pageCount, cancellationToken);
+                    await VerifyAndPublishDeidAsync(connection, caseId, attempt, source, pageCount, cancellationToken);
                     outcome = "PENDING_REVIEW";
                     deidStatus = VerifiedDeidStatus;
                     category = null;
                 }
             }
         }
-        catch (Exception exception) when (exception is IOException or JsonException or InvalidDataException or
+        catch (Exception exception) when (exception is not MrnResumeLeaseLostException && (exception is IOException or JsonException or InvalidDataException or
             InvalidOperationException or KeyNotFoundException or TimeoutException or UnauthorizedAccessException or
-            System.ComponentModel.Win32Exception or FormatException)
+            System.ComponentModel.Win32Exception or FormatException))
         {
             logger.LogWarning("De-identification case {CaseId} failed ({ErrorType})",
                 caseId, exception.GetType().Name);
         }
 
+        await CheckResumeLeaseAsync(connection, WorkerLock, null, cancellationToken);
         await SetStatusAsync(connection, caseId, outcome, cancellationToken, [previous, "DEID_PROCESSING"],
             category, deidStatus: deidStatus);
         logger.LogInformation("De-identification case {CaseId}: {Status}, exit {ExitCode}, {ElapsedMs} ms",
@@ -595,12 +690,13 @@ public sealed class PdfOcrWorker(
         }
     }
 
-    private static async Task VerifyAndPublishDeidAsync(string attempt, string source, int pageCount,
+    private static async Task VerifyAndPublishDeidAsync(NpgsqlConnection connection, long caseId, string attempt, string source, int pageCount,
         CancellationToken cancellationToken)
     {
         await ValidateDeidResultAsync(attempt, pageCount, cancellationToken);
         var pointer = Path.Combine(attempt, "current.txt");
         await File.WriteAllTextAsync(pointer, Path.GetFileName(attempt), cancellationToken);
+        await CheckMainPublicationAsync(connection, caseId, "DEID_PROCESSING", cancellationToken);
         File.Move(pointer, Path.Combine(source, "deid", "current.txt"), overwrite: true);
     }
 
@@ -628,9 +724,25 @@ public sealed class PdfOcrWorker(
         }
     }
 
+    private static async Task CheckMainPublicationAsync(NpgsqlConnection connection, long caseId, string expectedStatus,
+        CancellationToken token)
+    {
+        await CheckResumeLeaseAsync(connection, WorkerLock, null, token);
+        await using var current = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM clinical.clinical_report
+                WHERE report_id = @id AND NOT is_deleted AND processing_status = @status
+            )
+            """, connection);
+        current.Parameters.AddWithValue("id", caseId);
+        current.Parameters.AddWithValue("status", expectedStatus);
+        if (await current.ExecuteScalarAsync(token) is not true)
+            throw new MrnResumeLeaseLostException("CaseUnavailable", null);
+    }
+
     private async Task RunMrnResumeDeidAsync(MrnResumeWork work, ProtectedMrnCorrection correction,
         string resultDirectory, string powerShell, string script, string ocrPython, string deidPython,
-        TimeSpan timeout, CancellationToken cancellationToken)
+        TimeSpan timeout, CancellationToken cancellationToken, bool formal = false)
     {
         var caseDirectory = CaseDirectory(work.ReportId);
         var currentAttempt = (await File.ReadAllTextAsync(Path.Combine(caseDirectory, "current.txt"), cancellationToken)).Trim();
@@ -661,6 +773,42 @@ public sealed class PdfOcrWorker(
             resultDirectory, extraction, uploadedMrn, correction, ocrPython, deidPython, timeout,
             resumeProcessTree: true, cancellationToken);
         if (exit != 0) throw new InvalidDataException("De-identification process did not complete successfully");
+        if (!formal) return;
+
+        await ValidateDeidResultAsync(resultDirectory, pageCount, cancellationToken);
+        var extractor = Path.Combine(Path.GetDirectoryName(script)!, "extract_report_fields.py");
+        var temporary = Path.Combine(resultDirectory, "formal-field-extraction.tmp");
+        var input = Path.Combine(resultDirectory, "formal-field-input.tmp");
+        try
+        {
+            using var verified = JsonDocument.Parse(await File.ReadAllBytesAsync(
+                Path.Combine(resultDirectory, "result_deidentified.json"), cancellationToken));
+            var pages = Enumerable.Range(1, pageCount).Select(page => new
+            {
+                page,
+                blocks = verified.RootElement.GetProperty("blocks").EnumerateArray()
+                    .Where(block => block.GetProperty("page").GetInt32() == page).ToArray()
+            }).ToArray();
+            await using (var inputStream = new FileStream(input, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await JsonSerializer.SerializeAsync(inputStream, new { total_pages = pageCount, pages },
+                    cancellationToken: cancellationToken);
+            exit = await LocalDeidProcessRunner.RunAsync(ocrPython, resultDirectory,
+                [extractor, "--input", input, "--output", temporary],
+                timeout, cancellationToken);
+            if (exit != 0) throw new InvalidDataException("FORMAL_FIELDS_EXTRACTION_FAILED");
+            var projection = ReviewService.CreateFormalFieldsProjection(
+                await File.ReadAllTextAsync(temporary, cancellationToken));
+            await using var output = new FileStream(Path.Combine(resultDirectory, ReviewService.FormalFieldsFilename),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            await JsonSerializer.SerializeAsync(output, projection, cancellationToken: cancellationToken);
+            await output.FlushAsync(cancellationToken);
+            output.Flush(flushToDisk: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+            if (File.Exists(input)) File.Delete(input);
+        }
     }
 
     public static async Task CheckResumeLeaseAsync(NpgsqlConnection connection, long key, Guid? runId,
@@ -798,7 +946,7 @@ public sealed class PdfOcrWorker(
             known_values = known, evidence };
     }
 
-    private async Task<int> RunOcrAsync(long caseId, string storageUri, string python,
+    private async Task<int> RunOcrAsync(NpgsqlConnection connection, long caseId, string storageUri, string python,
         string script, TimeSpan timeout, CancellationToken stoppingToken)
     {
         var upload = ResolveUploadPath(storageUri);
@@ -832,6 +980,7 @@ public sealed class PdfOcrWorker(
 
         var pendingPointer = Path.Combine(attempt, "current.txt");
         await File.WriteAllTextAsync(pendingPointer, Path.GetFileName(attempt), stoppingToken);
+        await CheckMainPublicationAsync(connection, caseId, "OCR_PROCESSING", stoppingToken);
         File.Move(pendingPointer, Path.Combine(caseDirectory, "current.txt"), overwrite: true);
         return 0;
     }

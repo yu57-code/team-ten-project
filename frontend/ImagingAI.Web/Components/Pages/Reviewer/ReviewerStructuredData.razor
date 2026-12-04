@@ -1,11 +1,21 @@
 @page "/reviewer/structured-data"
-@inject ICaseService CaseService
+@using System.Globalization
+@using System.Net
+@using System.Text.Json
+@using ImagingAI.Web.Services.Api
+@using ImagingAI.Web.Services.Auth
+@using Microsoft.AspNetCore.Components.Authorization
+@using Microsoft.JSInterop
+@implements IDisposable
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
+@inject ISnackbar Snackbar
 
 <PageTitle>結構化資料｜影像病例結構化平台</PageTitle>
 
 @* ---------- 頂部標頭列：使用原生 PageHeader 統一標題大小，並將搜尋框對齊同一排右側 ---------- *@
 <div class="d-flex flex-wrap align-start justify-space-between gap-3">
-    <PageHeader Title="結構化資料" Subtitle="檢視已完成覆核存檔之結構化欄位定案與 TW Core FHIR 寫入結果。" />
+    <PageHeader Title="結構化資料" Subtitle="@(_formal is null ? "檢視已完成覆核存檔之結構化欄位定案與 TW Core FHIR 寫入結果。" : "檢視已完成覆核存檔之結構化欄位定案、本機 FHIR JSON 與狀態。")" />
 
     <div class="mt-1" style="width: 280px;">
         <input class="ia-field" type="text" placeholder="搜尋病例 ID、病歷號、檢查項目"
@@ -24,12 +34,12 @@
         <MudButton Variant="@(_filter == "fhir" ? Variant.Filled : Variant.Outlined)"
                    Color="@(_filter == "fhir" ? Color.Primary : Color.Default)"
                    DropShadow="false" Size="Size.Small" OnClick="@(() => _filter = "fhir")">
-            已寫入 FHIR
+            @(_formal is null ? "已寫入 FHIR" : "本機有 FHIR JSON")
         </MudButton>
         <MudButton Variant="@(_filter == "local" ? Variant.Filled : Variant.Outlined)"
                    Color="@(_filter == "local" ? Color.Primary : Color.Default)"
                    DropShadow="false" Size="Size.Small" OnClick="@(() => _filter = "local")">
-            僅本地存檔
+            @(_formal is null ? "僅本地存檔" : "本機無 FHIR JSON")
         </MudButton>
     </div>
 
@@ -83,12 +93,12 @@ else
                                 <button type="button"
                                         class="pa-3 rounded-lg"
                                         style="@($"width: 100%; display: flex; flex-direction: column; align-items: stretch; text-align: left; border: 1px solid {(isSelected ? "#1E3A8A" : "#E5E7EB")}; background-color: {(isSelected ? "#EFF6FF" : "#FFFFFF")}; transition: all 0.15s;")"
-                                        @onclick="() => _selected = item">
+                                        @onclick="() => SelectAsync(item)">
                                     @* 第一列：左側病例 ID、右側狀態徽章 *@
                                     <div class="d-flex align-center justify-space-between gap-2">
                                         <span class="ia-mono" style="font-weight: 700; font-size: 0.88rem; color: #0F172A; white-space: nowrap;">@item.CaseId</span>
                                         <StatusBadge Tone="@(item.IsFhirSynced ? BadgeTone.Man : BadgeTone.Mute)"
-                                                     Text="@(item.IsFhirSynced ? "FHIR 已寫入" : "已存檔")" />
+                                                     Text="@ListStatus(item)" />
                                     </div>
 
                                     @* 第二列：報告類型（與上方病例 ID 完美左切齊） *@
@@ -134,7 +144,7 @@ else
                             </span>
                         </div>
                         <StatusBadge Tone="@(_selected.IsFhirSynced ? BadgeTone.Man : BadgeTone.Info)"
-                                     Text="@(_selected.IsFhirSynced ? "TW Core 驗證通過並寫入" : "已完成本地結構化存檔")" />
+                                     Text="@DetailStatus(_selected)" />
                     </div>
 
                     @* ---------- 明顯的分段切換按鈕組 ---------- *@
@@ -147,7 +157,7 @@ else
                                    Size="Size.Medium"
                                    StartIcon="@Icons.Material.Outlined.TableChart"
                                    Style="@(_activeView == "fields" ? "font-weight: 600;" : "background-color: #FFFFFF; border-color: #CBD5E1; color: #334155; font-weight: 500;")"
-                                   OnClick="@(() => _activeView = "fields")">
+                                   OnClick="@(() => SetViewAsync("fields"))">
                             結構化欄位定案
                         </MudButton>
 
@@ -157,7 +167,7 @@ else
                                    Size="Size.Medium"
                                    StartIcon="@Icons.Material.Outlined.DataObject"
                                    Style="@(_activeView == "fhir" ? "font-weight: 600;" : "background-color: #FFFFFF; border-color: #CBD5E1; color: #334155; font-weight: 500;")"
-                                   OnClick="@(() => _activeView = "fhir")">
+                                   OnClick="@(() => SetViewAsync("fhir"))">
                             TW Core FHIR 資源
                         </MudButton>
                     </div>
@@ -191,7 +201,7 @@ else
                     else
                     {
                         <div class="d-flex justify-space-between align-center mb-2">
-                            <span class="muted small">格式標準：HL7 FHIR R4（TW Core IG）</span>
+                            <span class="muted small">@(_formal is null ? "格式標準：HL7 FHIR R4（TW Core IG）" : "本機保存的 FHIR JSON")</span>
                             <span class="muted small">ResourceType: Bundle</span>
                         </div>
                         <pre class="pa-4 rounded-lg ia-mono"
@@ -211,11 +221,27 @@ else
     private bool _loading = true;
     private ArchivedCaseViewModel? _selected;
     private IReadOnlyList<ArchivedCaseViewModel> _items = [];
+    private readonly CancellationTokenSource _lifetime = new();
+    private ReviewerStructuredOutputClient? _formal;
+    private DevAuthStateProvider? _authState;
+    private Dictionary<string, ReviewerStructuredOutputClient.Summary> _summaries = new();
+    private CancellationTokenSource? _selection;
+    private ReviewerStructuredOutputClient.Detail? _detail;
+    private bool _fhirLoading;
+    private bool _accessEnded;
 
     private IEnumerable<ArchivedCaseViewModel> FilteredItems => _items.Where(item =>
     {
-        if (_filter == "fhir" && !item.IsFhirSynced) return false;
-        if (_filter == "local" && item.IsFhirSynced) return false;
+        if (_formal is null)
+        {
+            if (_filter == "fhir" && !item.IsFhirSynced) return false;
+            if (_filter == "local" && item.IsFhirSynced) return false;
+        }
+        else if (_filter is "fhir" or "local")
+        {
+            var state = GetSummaryFhir(item);
+            if (state is null || state.SavedLocally != (_filter == "fhir")) return false;
+        }
 
         if (string.IsNullOrWhiteSpace(_searchText)) return true;
         var kw = _searchText.Trim();
@@ -224,11 +250,202 @@ else
             || item.ReportType.Contains(kw, StringComparison.OrdinalIgnoreCase);
     });
 
+    private ReviewerStructuredOutputClient.FhirState? GetSummaryFhir(ArchivedCaseViewModel item) =>
+        _summaries.TryGetValue(item.CaseId, out var summary) ? summary.Fhir : null;
+
+    private string ListStatus(ArchivedCaseViewModel item) => _formal is null
+        ? item.IsFhirSynced ? "FHIR 已寫入" : "已存檔"
+        : GetSummaryFhir(item)?.SavedLocally switch
+        {
+            true => "FHIR JSON 已存本機",
+            false => "本機無 FHIR JSON",
+            null => "FHIR 狀態未確認"
+        };
+
+    private string DetailStatus(ArchivedCaseViewModel item)
+    {
+        if (_formal is null)
+            return item.IsFhirSynced ? "TW Core 驗證通過並寫入" : "已完成本地結構化存檔";
+        if (_detail?.Fhir is not { } state) return "FHIR 狀態未確認";
+        var saved = state.SavedLocally ? "FHIR JSON 已存本機" : "本機無 FHIR JSON";
+        var format = state.SavedLocally
+            ? state.BasicBundleFormatValid ? "・Bundle 基本格式有效" : "・Bundle 基本格式無效"
+            : string.Empty;
+        return $"{saved}{format}・TW Core 驗證未確認・外部同步未確認";
+    }
+
     protected override async Task OnInitializedAsync()
     {
+        _formal = Services.GetService<ReviewerStructuredOutputClient>();
+        if (_formal is not null)
+        {
+            _authState = Services.GetRequiredService<DevAuthStateProvider>();
+            _authState.AuthenticationStateChanged += OnAuthenticationChanged;
+            return;
+        }
         _loading = true;
-        _items = await CaseService.GetCompletedStructuredCasesAsync();
+        _items = await Services.GetRequiredService<ICaseService>().GetCompletedStructuredCasesAsync();
         _selected = _items.FirstOrDefault();
         _loading = false;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _formal is null || _accessEnded) return;
+        var token = _lifetime.Token;
+        try
+        {
+            var rows = await _formal.ListAsync(token);
+            token.ThrowIfCancellationRequested();
+            _summaries = rows.ToDictionary(row => row.ReportId.ToString(CultureInfo.InvariantCulture));
+            _items = rows.Select(row => ToViewModel(row, [], string.Empty)).ToArray();
+            if (_items.FirstOrDefault() is { } first) await SelectAsync(first);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (IsReadFailure(error)) { HandleFailure(error, token); }
+        finally
+        {
+            _loading = false;
+            if (!token.IsCancellationRequested) StateHasChanged();
+        }
+    }
+
+    private async Task SelectAsync(ArchivedCaseViewModel item)
+    {
+        if (_formal is null)
+        {
+            _selected = item;
+            return;
+        }
+        if (_accessEnded || !_summaries.TryGetValue(item.CaseId, out var summary)) return;
+        CancelSelection();
+        _selected = null;
+        _detail = null;
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _selection = request;
+        var token = request.Token;
+        try
+        {
+            var detail = await _formal.DetailAsync(summary, token);
+            token.ThrowIfCancellationRequested();
+            _detail = detail;
+            _selected = ToViewModel(detail.Summary, ReadFields(detail.Structured), string.Empty);
+            if (_activeView == "fhir") await LoadFhirAsync();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (IsReadFailure(error)) { HandleFailure(error, token); }
+    }
+
+    private async Task SetViewAsync(string view)
+    {
+        _activeView = view;
+        if (_formal is not null && view == "fhir") await LoadFhirAsync();
+    }
+
+    private async Task LoadFhirAsync()
+    {
+        if (_detail is not { } detail || _selection is null || _selected is null ||
+            _selected.FhirJson.Length > 0 || _fhirLoading) return;
+        var token = _selection.Token;
+        _fhirLoading = true;
+        try
+        {
+            var json = await _formal!.FhirAsync(detail, token);
+            token.ThrowIfCancellationRequested();
+            if (json is not null) _selected = _selected with { FhirJson = json };
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested && error is HttpRequestException { StatusCode: HttpStatusCode.NotFound })
+            {
+                _selected = null;
+                _detail = null;
+            }
+            HandleFailure(error, token);
+        }
+        finally { if (!token.IsCancellationRequested) _fhirLoading = false; }
+    }
+
+    private static ArchivedCaseViewModel ToViewModel(ReviewerStructuredOutputClient.Summary row,
+        List<StructuredFieldItem> fields, string fhir) =>
+        new(row.ReportId.ToString(CultureInfo.InvariantCulture), row.MaskedMrn ?? "—",
+            row.ReportType ?? "—", row.ArchivedAt, row.ReviewerDisplayName ?? "—", false, fields, fhir);
+
+    private static List<StructuredFieldItem> ReadFields(JsonElement snapshot)
+    {
+        var fields = new List<StructuredFieldItem>();
+        foreach (var (key, label) in new[]
+        {
+            ("studyNumber", "檢查單號"), ("studyDate", "檢查日期"), ("reportType", "報告類型"),
+            ("physicianSpecialty", "科別"), ("caseSummary", "檢查摘要 / 結論"), ("comment", "審核意見")
+        })
+            if (snapshot.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String)
+                fields.Add(new(label, value.GetString() ?? "—", false));
+        if (snapshot.TryGetProperty("importantResults", out var results) && results.ValueKind == JsonValueKind.Array)
+            foreach (var result in results.EnumerateArray())
+                if (ReadText(result, "title") is { } title &&
+                    result.TryGetProperty("confirmed", out var confirmed) && confirmed.ValueKind == JsonValueKind.True)
+                    fields.Add(new("確認重要結果", title, false));
+        if (snapshot.TryGetProperty("observations", out var observations) && observations.ValueKind == JsonValueKind.Array)
+            foreach (var observation in observations.EnumerateArray())
+                if (ReadText(observation, "item") is { } item && ReadText(observation, "value") is { } reading)
+                    fields.Add(new($"檢查數值・{item}", $"{reading} {ReadText(observation, "unit")}".TrimEnd(), false));
+        return fields;
+
+        static string? ReadText(JsonElement element, string key) =>
+            element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) &&
+            value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
+    private static bool IsReadFailure(Exception error) =>
+        error is HttpRequestException or JSException or JsonException or InvalidDataException;
+
+    private void HandleFailure(Exception error, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return;
+        if (error is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden })
+        {
+            ClearProtectedData();
+            Navigation.NavigateTo("/login", forceLoad: true);
+        }
+        else
+        {
+            Snackbar.Add("無法更新結構化資料，請重新載入頁面後再試。", Severity.Error);
+        }
+    }
+
+    private void OnAuthenticationChanged(Task<AuthenticationState> state) => _ = InvokeAsync(() =>
+    {
+        if (_accessEnded) return;
+        ClearProtectedData();
+        StateHasChanged();
+    });
+
+    private void CancelSelection()
+    {
+        _selection?.Cancel();
+        _selection?.Dispose();
+        _selection = null;
+        _fhirLoading = false;
+    }
+
+    private void ClearProtectedData()
+    {
+        _accessEnded = true;
+        _lifetime.Cancel();
+        CancelSelection();
+        _selected = null;
+        _detail = null;
+        _items = [];
+        _summaries.Clear();
+        _loading = false;
+    }
+
+    public void Dispose()
+    {
+        if (_authState is not null) _authState.AuthenticationStateChanged -= OnAuthenticationChanged;
+        ClearProtectedData();
+        _lifetime.Dispose();
     }
 }

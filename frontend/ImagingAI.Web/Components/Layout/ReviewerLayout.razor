@@ -2,9 +2,11 @@
    Components/Pages/Reviewer 底下的頁面透過該資料夾的 _Imports.razor 自動套用。 *@
 @inherits LayoutComponentBase
 @using ImagingAI.Web.Services.Auth
+@using ImagingAI.Web.Services.Api
 @using Microsoft.AspNetCore.Components.Authorization
 @implements IDisposable
 @inject IServiceProvider Services
+@inject NavigationManager Navigation
 
 @{ var current = CurrentUser; }
 @if (current is { } user)
@@ -26,6 +28,8 @@
     private IReadOnlyList<NavItem> _items = [];
     private DevAuthStateProvider? _trustedState;
     private INavBadgeService? _badges;
+    private ApiNavBadgeService.ReviewerDashboardBadges? _formalBadges;
+    private readonly CancellationTokenSource _badgeLifetime = new();
     private bool _realMode;
     private bool _disposed;
 
@@ -49,6 +53,8 @@
         {
             _trustedState = Services.GetRequiredService<DevAuthStateProvider>();
             _trustedState.AuthenticationStateChanged += OnIdentityChanged;
+            _formalBadges = Services.GetRequiredService<ApiNavBadgeService.ReviewerDashboardBadges>();
+            _formalBadges.Changed += OnBadgesChanged;
         }
 
         if (!_realMode)
@@ -57,6 +63,41 @@
             _badges.OnChange += OnBadgesChanged;
         }
         await RefreshNavItemsAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || !_realMode ||
+            Navigation.ToBaseRelativePath(Navigation.Uri).Split('?')[0] is not ("reviewer/upload" or "reviewer/exceptions"))
+            return;
+        var dashboard = Services.GetRequiredService<ApiCaseService.ReviewerDashboard>();
+        var token = _badgeLifetime.Token;
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        try
+        {
+            do
+            {
+                if (CurrentUser is null) break;
+                try
+                {
+                    var stats = await dashboard.GetStatsAsync(token);
+                    if (!token.IsCancellationRequested && CurrentUser is not null) _formalBadges?.Publish(stats);
+                }
+                catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                {
+                    _formalBadges?.Publish(null);
+                    if (!token.IsCancellationRequested &&
+                        Navigation.ToBaseRelativePath(Navigation.Uri).Split('?')[0] == "reviewer/exceptions")
+                        Navigation.NavigateTo("/login", forceLoad: true);
+                    return;
+                }
+                catch (Exception error) when (error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException or InvalidDataException)
+                {
+                    _formalBadges?.Publish(null);
+                }
+            } while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private void OnBadgesChanged() => _ = InvokeAsync(async () =>
@@ -68,7 +109,9 @@
 
     private async Task RefreshNavItemsAsync()
     {
-        var counts = _badges is null ? null : await _badges.GetReviewerCountsAsync();
+        var counts = _realMode
+            ? (_formalBadges?.Stats is { } stats ? new ReviewerNavCounts(stats.PendingReview, stats.OpenExceptions) : null)
+            : _badges is null ? null : await _badges.GetReviewerCountsAsync();
 
         _items =
         [
@@ -84,18 +127,24 @@
         ];
     }
 
-    private void OnIdentityChanged(Task<AuthenticationState> state) => _ = InvokeAsync(() =>
+    private void OnIdentityChanged(Task<AuthenticationState> state) => _ = InvokeAsync(async () =>
     {
-        if (!_disposed)
-            StateHasChanged();
+        if (_disposed) return;
+        if (CurrentUser is null) _formalBadges?.Publish(null);
+        await RefreshNavItemsAsync();
+        if (!_disposed) StateHasChanged();
     });
 
     public void Dispose()
     {
         _disposed = true;
+        _badgeLifetime.Cancel();
+        _badgeLifetime.Dispose();
         if (_trustedState is not null)
             _trustedState.AuthenticationStateChanged -= OnIdentityChanged;
         if (_badges is not null)
             _badges.OnChange -= OnBadgesChanged;
+        if (_formalBadges is not null)
+            _formalBadges.Changed -= OnBadgesChanged;
     }
 }

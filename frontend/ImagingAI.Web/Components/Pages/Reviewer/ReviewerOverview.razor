@@ -1,8 +1,12 @@
 @page "/reviewer"
 @implements IAsyncDisposable
-@inject ICaseService CaseService
+@using ImagingAI.Web.Services.Api
+@using Microsoft.AspNetCore.Components.Routing
+@using Microsoft.AspNetCore.WebUtilities
+@inject IServiceProvider Services
 @inject IUploadService UploadService
-@inject IAuthService Auth
+@inject ISnackbar Snackbar
+@inject NavigationManager Navigation
 
 <PageTitle>總覽｜影像病例結構化平台</PageTitle>
 
@@ -11,7 +15,7 @@
         <div class="search">
             <label for="overview-search" class="ia-sr-only">搜尋病例</label>
             <input id="overview-search" class="ia-field search-input" type="search" placeholder="搜尋病例 ID、病歷號"
-                   @bind="_keyword" @bind:event="oninput" />
+                   @bind="_keyword" @bind:event="oninput" @bind:after="OnQueryChangedAsync" />
             <MudIcon Icon="@Icons.Material.Outlined.Search" Class="search-icon" />
         </div>
         <MudButton Href="/reviewer/upload" Variant="Variant.Filled" Color="Color.Primary" DropShadow="false"
@@ -40,7 +44,7 @@
     <section class="ia-card cases">
         <div class="cases-head">
             <h2 id="overview-cases-title" class="ia-card-title">病例處理進度</h2>
-            <FilterChips TValue="CaseFilter" Options="FilterOptions" @bind-Value="_filter" AriaLabel="依狀態篩選" />
+            <FilterChips TValue="CaseFilter" Options="FilterOptions" @bind-Value="_filter" @bind-Value:after="OnQueryChangedAsync" AriaLabel="依狀態篩選" />
         </div>
         <div class="ia-table-wrap cases-table-scroll" role="region" aria-labelledby="overview-cases-title" tabindex="0">
             <table class="ia-table">
@@ -57,14 +61,14 @@
                 <tbody>
                     @foreach (var c in FilteredCases)
                     {
-                        <tr class="@(c.CaseId == _selected?.CaseId ? "is-selected" : null)">
+                        <tr @key="c.CaseId" class="@(c.CaseId == _selected?.CaseId ? "is-selected" : null)">
                             <td class="ia-mono">@c.CaseId</td>
                             <td class="ia-mono">@c.MaskedMrn</td>
                             <td class="muted">@c.UploadedAt.ToString("MM/dd HH:mm")</td>
                             <td class="stage">@StatusStyles.StageText(c)</td>
                             <td><StatusBadge Tone="StatusStyles.Tone(c.Status)" Text="@c.StatusLabel" /></td>
                             <td class="right">
-                                <button type="button" class="pick" @onclick="() => _selected = c">查看進度</button>
+                                <button type="button" class="pick" @onclick="() => SelectAsync(c)">查看進度</button>
                             </td>
                         </tr>
                     }
@@ -72,7 +76,7 @@
                     {
                         <tr>
                             <td colspan="6" class="empty">
-                                @if (_cases.Count == 0)
+                                @if (_cases.Count == 0 && (!IsFormal || (_filter == CaseFilter.All && string.IsNullOrWhiteSpace(_keyword))))
                                 {
                                     <span>目前還沒有病例，請先到<a href="/reviewer/upload">上傳病例</a>上傳。</span>
                                 }
@@ -139,12 +143,18 @@
     private DashboardStats? _stats;
     private CaseRecord? _selected;
     private CaseFilter _filter = CaseFilter.All;
+    private bool _pendingFromUrl;
     private string _keyword = string.Empty;
     private readonly CancellationTokenSource _lifetime = new();
     private Task? _refreshLoop;
     private bool _refreshing;
+    private ApiCaseService.ReviewerDashboard? _formal;
+    private ApiNavBadgeService.ReviewerDashboardBadges? _formalBadges;
+    private CancellationTokenSource? _formalRequest;
+    private bool _formalFailureShown;
+    private bool IsFormal => _formal is not null;
 
-    private IEnumerable<CaseRecord> FilteredCases => (_cases ?? [])
+    private IEnumerable<CaseRecord> FilteredCases => IsFormal ? (_cases ?? []) : (_cases ?? [])
         .Where(c => _filter switch
         {
             CaseFilter.PendingReview => c.Status == CaseStatus.PendingReview,
@@ -159,6 +169,46 @@
 
     protected override async Task OnInitializedAsync()
     {
+        _formal = Services.GetService<ApiCaseService.ReviewerDashboard>();
+        _formalBadges = Services.GetService<ApiNavBadgeService.ReviewerDashboardBadges>();
+        if (IsFormal)
+        {
+            _pendingFromUrl = HasPendingFilter(Navigation.ToAbsoluteUri(Navigation.Uri));
+            if (_pendingFromUrl) _filter = CaseFilter.PendingReview;
+            return;
+        }
+        await StartRefreshAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && IsFormal)
+        {
+            Navigation.LocationChanged += OnFormalLocationChanged;
+            await StartRefreshAsync();
+        }
+    }
+
+    internal static bool HasPendingFilter(Uri uri) =>
+        uri.AbsolutePath == "/reviewer" &&
+        QueryHelpers.ParseQuery(uri.Query).TryGetValue("pending", out var values) &&
+        values.Count == 1 && values[0] == "true";
+
+    private void OnFormalLocationChanged(object? sender, LocationChangedEventArgs args) => _ = InvokeAsync(async () =>
+    {
+        if (_lifetime.IsCancellationRequested) return;
+        var uri = Navigation.ToAbsoluteUri(args.Location);
+        if (uri.AbsolutePath != "/reviewer") return;
+        var pending = HasPendingFilter(uri);
+        if (_pendingFromUrl == pending) return;
+        _pendingFromUrl = pending;
+        _filter = pending ? CaseFilter.PendingReview : CaseFilter.All;
+        _selected = null;
+        await RefreshFormalAsync(reset: true);
+    });
+
+    private async Task StartRefreshAsync()
+    {
         var token = _lifetime.Token;
         await RefreshAsync(token);
         if (token.IsCancellationRequested) return;
@@ -169,9 +219,11 @@
 
     private async Task LoadAsync(CancellationToken token)
     {
-        var userName = Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
-        var cases = await CaseService.GetCasesAsync().WaitAsync(token);
-        var stats = await CaseService.GetDashboardStatsAsync(userName).WaitAsync(token);
+        var auth = Services.GetRequiredService<IAuthService>();
+        var casesService = Services.GetRequiredService<ICaseService>();
+        var userName = auth.CurrentUser?.DisplayName ?? auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+        var cases = await casesService.GetCasesAsync().WaitAsync(token);
+        var stats = await casesService.GetDashboardStatsAsync(userName).WaitAsync(token);
         token.ThrowIfCancellationRequested();
 
         _cases = cases;
@@ -194,6 +246,11 @@
 
     private async Task RefreshAsync(CancellationToken token)
     {
+        if (IsFormal)
+        {
+            await RefreshFormalAsync(reset: false);
+            return;
+        }
         if (_refreshing || token.IsCancellationRequested) return;
         _refreshing = true;
         try
@@ -208,13 +265,114 @@
         }
     }
 
+    private Task OnQueryChangedAsync() => IsFormal ? RefreshFormalAsync(reset: true) : Task.CompletedTask;
+
+    private async Task RefreshFormalAsync(bool reset)
+    {
+        if (_formal is not { } formal || _lifetime.IsCancellationRequested) return;
+        if (_formalRequest is not null)
+        {
+            if (!reset) return;
+            _formalRequest.Cancel();
+        }
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _formalRequest = request;
+        var token = request.Token;
+        var search = _keyword.Trim();
+        var filter = _filter.ToString();
+        try
+        {
+            if (reset) await Task.Delay(180, token);
+            var rows = new List<CaseRecord>();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var cursors = new HashSet<string>(StringComparer.Ordinal);
+            string? cursor = null;
+            do
+            {
+                var page = await formal.GetPageAsync(search, filter, cursor, token);
+                rows.AddRange(page.Items.Where(row => ids.Add(row.CaseId)));
+                cursor = page.NextCursor;
+            } while (cursor is not null && cursors.Add(cursor));
+
+            var stats = await formal.GetStatsAsync(token);
+            var selectedId = _selected?.CaseId;
+            var selected = selectedId is null ? null : await formal.GetCaseAsync(selectedId, token);
+            token.ThrowIfCancellationRequested();
+            if (selectedId is not null && selected is null) rows.RemoveAll(row => row.CaseId == selectedId);
+            _cases = rows;
+            _stats = stats;
+            _formalBadges?.Publish(stats);
+            if (_selected?.CaseId == selectedId)
+                _selected = selected ?? rows.FirstOrDefault(c => c.Status == CaseStatus.PendingReview) ?? rows.FirstOrDefault();
+            _formalFailureShown = false;
+            StateHasChanged();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+        {
+            if (!token.IsCancellationRequested) LoseFormalSession();
+        }
+        catch (Exception error) when (error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            if (!token.IsCancellationRequested) ShowFormalFailure();
+        }
+        finally
+        {
+            if (ReferenceEquals(_formalRequest, request)) _formalRequest = null;
+        }
+    }
+
+    private async Task SelectAsync(CaseRecord row)
+    {
+        _selected = row;
+        if (_formal is null) return;
+        var token = _lifetime.Token;
+        try
+        {
+            var selected = await _formal.GetCaseAsync(row.CaseId, token);
+            if (!token.IsCancellationRequested && ReferenceEquals(_selected, row))
+            {
+                _selected = selected;
+                if (selected is null) _cases = _cases?.Where(item => item.CaseId != row.CaseId).ToList();
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+        {
+            if (!token.IsCancellationRequested) LoseFormalSession();
+        }
+        catch (Exception error) when (error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            if (!token.IsCancellationRequested) ShowFormalFailure();
+        }
+    }
+
+    private void ShowFormalFailure()
+    {
+        if (_formalFailureShown) return;
+        _formalFailureShown = true;
+        Snackbar.Add("無法更新病例總覽，請稍後再試。", Severity.Error);
+    }
+
+    private void LoseFormalSession()
+    {
+        _lifetime.Cancel();
+        _cases = null;
+        _selected = null;
+        _stats = null;
+        _formalBadges?.Publish(null);
+        Navigation.NavigateTo("/login", forceLoad: true);
+    }
+
     private void OnJobChanged(UploadJob job) => _ = InvokeAsync(() =>
         _lifetime.IsCancellationRequested ? Task.CompletedTask : RefreshAsync(_lifetime.Token));
 
     public async ValueTask DisposeAsync()
     {
+        Navigation.LocationChanged -= OnFormalLocationChanged;
         UploadService.JobChanged -= OnJobChanged;
         await _lifetime.CancelAsync();
+        _formalBadges?.Publish(null);
         if (_refreshLoop is not null)
             await _refreshLoop;
         _lifetime.Dispose();

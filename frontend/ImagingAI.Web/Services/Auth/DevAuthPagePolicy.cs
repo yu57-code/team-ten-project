@@ -23,9 +23,8 @@ public static class DevAuthPagePolicy
         var routes = new Dictionary<string, Target>(StringComparer.OrdinalIgnoreCase);
         Add(PageKind.Login, null, true, "/", "/login");
         Add(PageKind.Initialization, null, true, "/initialize-account");
-        Add(PageKind.Reviewer, Reviewer, true, "/reviewer");
-        Add(PageKind.Reviewer, Reviewer, false, "/reviewer/upload", "/reviewer/review",
-            "/reviewer/exceptions", "/reviewer/structured-data", "/reviewer/history", "/reviewer/audit");
+        Add(PageKind.Reviewer, Reviewer, true, "/reviewer", "/reviewer/upload", "/reviewer/exceptions", "/reviewer/review",
+            "/reviewer/structured-data", "/reviewer/history", "/reviewer/audit");
         Add(PageKind.Admin, Admin, true, "/admin", "/admin/users");
         Add(PageKind.Admin, Admin, false, "/admin/audit", "/admin/settings");
         Add(PageKind.Closed, null, false, "/home", "/counter", "/weather", "/api-test", "/upload", "/Error");
@@ -93,7 +92,9 @@ public static class DevAuthPagePolicy
         {
             var caseId = path[ReviewDetailPrefix.Length..];
             if (caseId.Length is > 0 and <= 128 && !caseId.Contains('/'))
-                return new(ReviewDetailPrefix + caseId, PageKind.Reviewer, Reviewer, false);
+                return new(ReviewDetailPrefix + caseId, PageKind.Reviewer, Reviewer,
+                    long.TryParse(caseId, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var id) && id > 0);
         }
 
         return default;

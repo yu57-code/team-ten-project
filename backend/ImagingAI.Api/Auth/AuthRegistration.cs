@@ -185,27 +185,36 @@ internal static class AuthRegistration
         if (IsPost(context.HttpContext, "logout"))
             return;
 
+        if (!await RevalidateCurrentSessionAsync(context.HttpContext, principal))
+            context.RejectPrincipal();
+    }
+
+    internal static async Task<bool> RevalidateCurrentSessionAsync(HttpContext context, ClaimsPrincipal principal)
+    {
+        var services = context.RequestServices;
+        var store = services.GetRequiredService<AuthSessionStore>();
+        var session = store.FindSession(principal.FindFirstValue(SessionClaim));
+        if (session is null)
+            return false;
+
         var auth = services.GetRequiredService<AuthService>();
         var otp = services.GetRequiredService<EmailOtpService>();
-        var status = await auth.RevalidateSessionAsync(session, context.HttpContext.RequestAborted, otp);
+        var status = await auth.RevalidateSessionAsync(session, context.RequestAborted, otp);
         if (status == RoleConfirmationStatus.RoleConfirmed)
         {
-            status = await otp.RevalidateAsync(session.OtpBinding, context.HttpContext.RequestAborted);
+            status = await otp.RevalidateAsync(session.OtpBinding, context.RequestAborted);
         }
         if (status == RoleConfirmationStatus.AccountStoreUnavailable)
         {
-            context.HttpContext.Items[StoreUnavailable] = true;
-            context.RejectPrincipal();
+            context.Items[StoreUnavailable] = true;
+            return false;
         }
         else if (status != RoleConfirmationStatus.RoleConfirmed)
         {
             store.RevokeSession(session.Id);
-            context.RejectPrincipal();
+            return false;
         }
-        else if (!ReferenceEquals(store.FindSession(session.Id), session))
-        {
-            context.RejectPrincipal();
-        }
+        return ReferenceEquals(store.FindSession(session.Id), session);
     }
 
     internal static bool IsLocalHttps(HttpContext context) =>

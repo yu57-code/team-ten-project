@@ -10,6 +10,19 @@ public sealed class ApiNavBadgeService(
     IExceptionService exceptionService,
     MockDataStore mockStore) : INavBadgeService
 {
+    internal sealed class ReviewerDashboardBadges
+    {
+        internal DashboardStats? Stats { get; private set; }
+        internal event Action? Changed;
+
+        internal void Publish(DashboardStats? stats)
+        {
+            if (Equals(Stats, stats)) return;
+            Stats = stats;
+            Changed?.Invoke();
+        }
+    }
+
     public event Action? OnChange;
 
     public void NotifyStateChanged() => OnChange?.Invoke();

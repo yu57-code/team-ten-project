@@ -1,6 +1,12 @@
 @page "/reviewer/audit"
-@inject IAuditService AuditService
-@inject IAuthService Auth
+@using System.Globalization
+@using ImagingAI.Web.Services.Api
+@using ImagingAI.Web.Services.Auth
+@using Microsoft.AspNetCore.Components.Authorization
+@implements IDisposable
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
+@inject ISnackbar Snackbar
 
 <PageTitle>稽核軌跡｜影像病例結構化平台</PageTitle>
 
@@ -51,7 +57,7 @@
                             <td><StatusBadge Tone="kind.Tone" Text="@kind.Label" /></td>
                             <td class="ia-mono">@(entry.CaseId ?? "—")</td>
                             <td class="ia-mono">@entry.Version</td>
-                            <td><button type="button" class="pick" @onclick="() => _selected = entry">詳細</button></td>
+                            <td><button type="button" class="pick" @onclick="() => SelectAsync(entry)">詳細</button></td>
                         </tr>
                     }
                     @if (_entries.Count == 0)
@@ -112,12 +118,46 @@
     private AuditKind? _kind;
     private string _caseKeyword = string.Empty;
 
-    private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+    private IAuditService AuditService => Services.GetRequiredService<IAuditService>();
+    private ReviewerActivityClient? _formal;
+    private DevAuthStateProvider? _auth;
+    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _listRequest;
+    private CancellationTokenSource? _detailRequest;
+    private bool _ended;
 
-    protected override Task OnInitializedAsync() => LoadAsync();
+    private string UserName
+    {
+        get
+        {
+            var auth = Services.GetRequiredService<IAuthService>();
+            return auth.CurrentUser?.DisplayName ?? auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+        }
+    }
+
+    protected override Task OnInitializedAsync()
+    {
+        _formal = Services.GetService<ReviewerActivityClient>();
+        if (_formal is null) return LoadAsync();
+        _auth = Services.GetRequiredService<DevAuthStateProvider>();
+        _auth.AuthenticationStateChanged += OnAuthenticationChanged;
+        return Task.CompletedTask;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _formal is null) return;
+        await LoadAsync();
+        if (!_ended) StateHasChanged();
+    }
 
     private async Task LoadAsync()
     {
+        if (_formal is not null)
+        {
+            await LoadFormalAsync();
+            return;
+        }
         DateTime? since = _range switch
         {
             AuditRange.Last24Hours => AuditService.Now.AddHours(-24),
@@ -135,6 +175,120 @@
             CaseRelatedOnly: true));
 
         _selected = _entries.FirstOrDefault(e => e.Id == _selected?.Id) ?? _entries.FirstOrDefault();
+    }
+
+    private async Task LoadFormalAsync()
+    {
+        if (_ended) return;
+        var previousId = _selected?.Id;
+        Cancel(ref _listRequest);
+        Cancel(ref _detailRequest);
+        _entries = [];
+        _selected = null;
+        if (_actor == AuditActorFilter.System) return;
+        _listRequest = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var token = _listRequest.Token;
+        var kind = _kind;
+        var keyword = _caseKeyword.Trim();
+        try
+        {
+            var result = await _formal!.AuditAsync(_range switch
+            {
+                AuditRange.Last7Days => "last7Days", AuditRange.All => "all", _ => "last24Hours"
+            }, token);
+            token.ThrowIfCancellationRequested();
+            _entries = result.Items.Select(ToAuditEntry)
+                .Where(entry => (!kind.HasValue || entry.Kind == kind) &&
+                    (keyword.Length == 0 || entry.CaseId?.Contains(keyword, StringComparison.Ordinal) == true))
+                .ToArray();
+            if (result.HasMore)
+                Snackbar.Add("此期間僅顯示最新 200 筆可見事件；動作與病例篩選限於已載入紀錄。", Severity.Info);
+            if ((_entries.FirstOrDefault(item => item.Id == previousId) ?? _entries.FirstOrDefault()) is { } entry)
+                await SelectAsync(entry);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+        {
+            HandleFailure(error, token, "無法讀取稽核清單。");
+        }
+    }
+
+    private async Task SelectAsync(AuditEntry entry)
+    {
+        if (_formal is null)
+        {
+            _selected = entry;
+            return;
+        }
+        if (_ended || !_entries.Contains(entry) ||
+            !long.TryParse(entry.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var id)) return;
+        Cancel(ref _detailRequest);
+        _selected = null;
+        _detailRequest = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var token = _detailRequest.Token;
+        try
+        {
+            var detail = ToAuditEntry(await _formal.DetailAsync(id, token));
+            token.ThrowIfCancellationRequested();
+            if (detail.CaseId != entry.CaseId || detail.ActionCode != entry.ActionCode ||
+                detail.Version != entry.Version || detail.Actor != entry.Actor || detail.Time != entry.Time)
+                throw new InvalidDataException("Audit selection changed.");
+            _selected = detail;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+        {
+            if (!token.IsCancellationRequested && error is HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
+                _entries = _entries.Where(item => item.Id != entry.Id).ToArray();
+            HandleFailure(error, token, "無法讀取稽核明細。");
+        }
+    }
+
+    private static AuditEntry ToAuditEntry(ReviewerActivityClient.AuditItem item)
+    {
+        var action = ReviewerActivityClient.Describe(item.Action)!.Value;
+        return new(item.AuditId.ToString(CultureInfo.InvariantCulture), item.Time,
+            item.ActorId.ToString(CultureInfo.InvariantCulture), action.Audit, item.Action,
+            item.ReportId.ToString(CultureInfo.InvariantCulture), item.DataVersion?.ToString(CultureInfo.InvariantCulture) ?? "—",
+            action.Note, string.Empty, string.Empty);
+    }
+
+    private void HandleFailure(Exception error, CancellationToken token, string message)
+    {
+        if (token.IsCancellationRequested) return;
+        if (ReviewerActivityClient.SessionEnded(error))
+        {
+            Clear();
+            Navigation.NavigateTo("/login", forceLoad: true);
+        }
+        else Snackbar.Add(message, Severity.Error);
+    }
+
+    private void OnAuthenticationChanged(Task<AuthenticationState> state) =>
+        _ = InvokeAsync(() => { if (!_ended) { Clear(); StateHasChanged(); } });
+
+    private static void Cancel(ref CancellationTokenSource? request)
+    {
+        request?.Cancel();
+        request?.Dispose();
+        request = null;
+    }
+
+    private void Clear()
+    {
+        _ended = true;
+        _lifetime.Cancel();
+        Cancel(ref _listRequest);
+        Cancel(ref _detailRequest);
+        _entries = [];
+        _selected = null;
+    }
+
+    public void Dispose()
+    {
+        if (_auth is not null) _auth.AuthenticationStateChanged -= OnAuthenticationChanged;
+        Clear();
+        _lifetime.Dispose();
     }
 
     private async Task OnRangeChangedAsync(ChangeEventArgs e)

@@ -17,6 +17,23 @@ public static class DevAuthWebRegistration
 
     public const string IdentityPath = "/login?view=identity";
     private const string SecurityStepRoute = "/api/admin/users/{userId:long:min(1)}/step-up";
+    private const string UploadStatusRoute = "/api/reviewer/uploads/{reportId:long:min(1)}/status";
+    private const string DashboardCaseRoute = "/api/dashboard/cases/{caseId:long:min(1)}";
+    private const string ExceptionDetailRoute = "/api/exceptions/{id:long:min(1)}";
+    private const string ExceptionEvidenceRoute = ExceptionDetailRoute + "/evidence";
+    private const string ExceptionOriginalRoute = ExceptionDetailRoute + "/original-file";
+    private const string ExceptionCorrectionRoute = ExceptionDetailRoute + "/resolve";
+    private const string ExceptionRevalidationRoute = ExceptionDetailRoute + "/revalidate";
+    private const string ExceptionClosureRoute = ExceptionDetailRoute + "/unresolvable";
+    private const string ReviewerPageImageRoute = "/api/ocr/reviews/{caseId:long:min(1)}/pages/{pageNumber:int:min(1)}/image";
+    private const string ReviewerDetailRoute = "/api/ocr/reviews/{caseId:long:min(1)}";
+    private const string ReviewerDraftRoute = ReviewerDetailRoute + "/draft";
+    private const string ReviewerSubmitRoute = ReviewerDetailRoute + "/submit";
+    private const string ReviewerReturnRoute = ReviewerDetailRoute + "/return";
+    private const string StructuredOutputsRoute = "/api/reviewer/structured-outputs";
+    private const string StructuredOutputDetailRoute = StructuredOutputsRoute + "/{reportId:long:min(1)}";
+    private const string StructuredOutputFhirRoute = StructuredOutputDetailRoute + "/versions/{version:int:min(1)}/fhir";
+    private const string ReviewerAuditDetailRoute = "/api/reviewer/audit/{id:long:min(1)}";
     private const string SecurityWriteRoute = "/api/admin/users/{userId:long:min(1)}/security";
 
     private static bool IsEnabled(IHostEnvironment environment, IConfiguration configuration) =>
@@ -225,6 +242,34 @@ public static class DevAuthWebRegistration
         AuthRoute("/api/auth/select-role", HttpMethods.Post),
         AuthRoute("/api/auth/me", HttpMethods.Get),
         AuthRoute("/api/auth/logout", HttpMethods.Post),
+        AuthRoute("/api/reviewer/csrf", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/upload", HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute("/api/reviewer/uploads/report-types", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(UploadStatusRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/dashboard/cases", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(DashboardCaseRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/dashboard/stats", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/exceptions", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/exceptions/summary", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ExceptionDetailRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ExceptionEvidenceRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ExceptionOriginalRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ExceptionCorrectionRoute, HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute(ExceptionRevalidationRoute, HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute(ExceptionClosureRoute, HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute("/api/ocr/reviews/pending-ids", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/ocr/reviews/pending-summaries", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ReviewerPageImageRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ReviewerDetailRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(StructuredOutputsRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(StructuredOutputDetailRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(StructuredOutputFhirRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/reviewer/history", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute("/api/reviewer/audit", HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ReviewerAuditDetailRoute, HttpMethods.Get, preserveOriginalHost: true),
+        AuthRoute(ReviewerDraftRoute, HttpMethods.Put, preserveOriginalHost: true),
+        AuthRoute(ReviewerSubmitRoute, HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute(ReviewerReturnRoute, HttpMethods.Post, preserveOriginalHost: true),
         AuthRoute("/api/admin/users", HttpMethods.Get),
         AuthRoute("/api/admin/users/{userId}", HttpMethods.Get),
         AuthRoute("/api/admin/roles", HttpMethods.Get),
@@ -266,7 +311,10 @@ public static class DevAuthWebRegistration
         return AuthProxyRoutes.Any(route =>
             (string.Equals(request.Path.Value, route.Match.Path, StringComparison.OrdinalIgnoreCase) ||
              (route.Match.Path is "/api/admin/users/{userId}" or "/api/admin/users/{userId:long:min(1)}" or
-                 SecurityStepRoute or SecurityWriteRoute &&
+                 SecurityStepRoute or SecurityWriteRoute or UploadStatusRoute or DashboardCaseRoute or ExceptionDetailRoute or
+                 ExceptionEvidenceRoute or ExceptionOriginalRoute or ExceptionCorrectionRoute or ExceptionRevalidationRoute or ExceptionClosureRoute or
+                 ReviewerPageImageRoute or ReviewerDetailRoute or ReviewerDraftRoute or ReviewerSubmitRoute or ReviewerReturnRoute or
+                 StructuredOutputDetailRoute or StructuredOutputFhirRoute or ReviewerAuditDetailRoute &&
               path == route.Match.Path)) &&
             string.Equals(request.Method, route.Match.Methods![0], StringComparison.Ordinal) &&
             (!route.Match.Path!.StartsWith("/api/account-initialization/", StringComparison.Ordinal) ||

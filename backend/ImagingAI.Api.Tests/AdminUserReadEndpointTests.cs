@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using ImagingAI.Api.Models.Database;
 using ImagingAI.Api.Auth;
 using ImagingAI.Api.Contracts.AdminUsers;
 using ImagingAI.Api.Services.AdminUsers;
@@ -70,6 +71,7 @@ internal static class AdminUserReadEndpointTests
         var assertions = 0;
         var unavailable = false;
         var currentRole = role;
+        var reviewerVersion = 1L;
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var names = new SubjectAlternativeNameBuilder();
@@ -110,11 +112,31 @@ internal static class AdminUserReadEndpointTests
             services.GetRequiredService<AuthSessionStore>()));
         builder.Services.AddSystemAdminAuthorization();
         builder.Services.AddSingleton<AdminSessionAntiforgery>();
+        builder.Services.AddMedicalReviewerAuthorization();
+        builder.Services.AddSingleton<ReviewerSessionAntiforgery>();
+        builder.Services.AddScoped<UploadCsrfFilter>();
+        builder.Services.AddScoped<ReviewerCaseScope>();
+        builder.Services.AddScoped<ReviewerStructuredOutputService>();
+        builder.Services.AddScoped<ReviewerActivityService>();
+        builder.Services.AddScoped<DashboardService>();
+        builder.Services.AddScoped<ExceptionService>();
+        builder.Services.AddScoped<ReviewService>();
+        builder.Services.AddScoped<OcrReviewService>();
+        builder.Services.AddScoped<MrnEvidenceService>();
+        builder.Services.AddScoped<IMrnCorrectionAccess>(services => services.GetRequiredService<MrnEvidenceService>());
+        builder.Services.AddScoped<IMrnCorrectionRepository, NpgsqlMrnCorrectionRepository>();
+        builder.Services.AddScoped<IProtectedMrnCorrectionStore, ProtectedMrnCorrectionStore>();
+        builder.Services.AddScoped<MrnCorrectionService>();
+        builder.Services.AddScoped<IMrnWorkflowRepository, MrnWorkflowRepository>();
+        builder.Services.AddScoped<MrnSourceCheckpoint>();
+        builder.Services.AddScoped<MrnRevalidationService>();
+        builder.Services.AddScoped<ProtectedFormalMrnWorkStore>();
+        builder.Services.AddScoped<FormalMrnWorkJournal>();
+        builder.Services.AddDbContext<ImagingAiDbContext>(options =>
+            options.UseNpgsql("Host=127.0.0.1;Port=1;Database=disabled;Username=disabled;Timeout=1"));
         if (enableAdminWrites)
         {
             builder.Configuration["AdminUsers:EnableLifecycle"] = "true";
-            builder.Services.AddDbContext<ImagingAiDbContext>(options =>
-                options.UseNpgsql("Host=127.0.0.1;Port=1;Database=disabled;Username=disabled;Timeout=1"));
             builder.Services.AddSingleton<AdminUserWriteEndpoints.CreateIntents>();
             builder.Services.AddScoped<AdminUserStepUpStore>();
             builder.Services.AddScoped<AdminUserCreateService>();
@@ -130,7 +152,7 @@ internal static class AdminUserReadEndpointTests
                 var binding = TestOtpSender.Binding(accounts[accountId.ToString()]);
                 return Task.FromResult<EmailOtpAccount?>(accountId == id
                     ? binding with { Active = active, PrimaryRole = currentRole, VerifiedAt = verified ? DateTime.UnixEpoch : null }
-                    : binding);
+                    : accountId == long.Parse(reviewer) ? binding with { AuthVersion = reviewerVersion } : binding);
             },
             services.GetRequiredService<EmailOtpChallengeStore>(), sender, clock, services.GetRequiredService<EmailOtpOptions>()));
 
@@ -152,11 +174,18 @@ internal static class AdminUserReadEndpointTests
 
         await using var app = builder.Build();
         app.UseRouting();
-        app.UseApiSecurityBoundary(true);
+        const string reviewerProbe = "/__test/reviewer-csrf";
+        app.UseWhen(context => context.Request.Path != reviewerProbe, branch => branch.UseApiSecurityBoundary(true));
         app.UseDevelopmentAuthBoundary(true);
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapControllers();
+        app.MapReviewerSecurity();
+        app.MapReviewerStructuredOutputs();
+        app.MapReviewerActivity();
+        app.MapPost(reviewerProbe, async (HttpContext context, ReviewerSessionAntiforgery csrf) =>
+                await csrf.ValidateAsync(context) ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(MedicalReviewerAuthorization.PolicyName);
         if (enableAdminReads)
             app.MapAdminUserReads();
         if (enableAdminWrites)
@@ -467,6 +496,303 @@ internal static class AdminUserReadEndpointTests
         await SelectRole(dualAdmin, role);
         await Matrix(dualAdmin, 200, 1);
 
+        const string reviewerCsrf = "/api/reviewer/csrf";
+        await Expect(() => Send(forged, HttpMethod.Get, reviewerCsrf), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Get, reviewerCsrf), 403, 0, boundary: true);
+        await Expect(() => Send(dualReviewer, HttpMethod.Get, reviewerCsrf), 200, 0);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, reviewerCsrf), 404, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/reviewer/cases"), 404, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, reviewerCsrf, origin: "https://other.example"), 403, 0,
+            boundary: true);
+        var payload = await Expect(() => Send(reviewerClient, HttpMethod.Get, reviewerCsrf), 200, 0);
+        using var reviewerJson = JsonDocument.Parse(payload);
+        var reviewerToken = reviewerJson.RootElement.GetProperty("requestToken").GetString()!;
+        var ownOrigin = reviewerClient.BaseAddress!.GetLeftPart(UriPartial.Authority);
+        async Task UploadBoundary(HttpClient client, int status, string? token, string origin)
+        {
+            using var malformed = new StringContent("", System.Text.Encoding.UTF8, "multipart/form-data");
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/upload") { Content = malformed };
+            request.Headers.Add("Origin", origin);
+            if (token is not null) request.Headers.Add(ReviewerSessionAntiforgery.HeaderName, token);
+            using var response = await client.SendAsync(request);
+            Check((int)response.StatusCode == status, $"Upload boundary expected {status}, actual {(int)response.StatusCode}");
+        }
+        await UploadBoundary(forged, 401, null, ownOrigin);
+        await UploadBoundary(dualAdmin, 403, null, ownOrigin);
+        await UploadBoundary(reviewerClient, 403, null, ownOrigin);
+        await UploadBoundary(reviewerClient, 403, "invalid", ownOrigin);
+        await UploadBoundary(reviewerClient, 403, reviewerToken, "https://other.example");
+        await UploadBoundary(reviewerClient, 400, reviewerToken, ownOrigin);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/upload"), 404, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Get, "/api/reviewer/uploads/1/status"), 403, 0, boundary: true);
+        await Expect(() => Send(forged, HttpMethod.Get, "/api/reviewer/uploads/report-types"), 401, 0, boundary: true);
+        foreach (var (client, token, source, expected) in new[]
+        {
+            (reviewerClient, reviewerToken, ownOrigin, 204),
+            (reviewerClient, (string?)null, ownOrigin, 403),
+            (reviewerClient, "invalid", ownOrigin, 403),
+            (reviewerClient, reviewerToken, "https://other.example", 403),
+            (dualReviewer, reviewerToken, ownOrigin, 403)
+        })
+        {
+            using var result = await Send(client, HttpMethod.Post, reviewerProbe,
+                token is null ? null : ReviewerSessionAntiforgery.HeaderName, token, origin: source);
+            Check((int)result.StatusCode == expected, "Reviewer CSRF probe status mismatch");
+        }
+        using var secondReviewer = NewClient();
+        await Password(secondReviewer, reviewer);
+        await Otp(secondReviewer);
+        var firstCsrfCookie = cookies[reviewerClient].GetCookies(reviewerClient.BaseAddress!)
+            [ReviewerSessionAntiforgery.CookieName]!.Value;
+        using (var replay = await Send(forged, HttpMethod.Post, reviewerProbe,
+                   ReviewerSessionAntiforgery.HeaderName, reviewerToken, origin: ownOrigin,
+                   rawCookie: $"{CookieName}={SessionCookie(secondReviewer)}; {ReviewerSessionAntiforgery.CookieName}={firstCsrfCookie}"))
+            Check((int)replay.StatusCode == 403, "Reviewer CSRF cookie and token were accepted in another session");
+        var ticketFormat = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(Scheme).TicketDataFormat;
+        var adminContext = new DefaultHttpContext { User = ticketFormat.Unprotect(SessionCookie(admin))!.Principal };
+        adminContext.Request.Scheme = "https";
+        adminContext.Request.Host = new HostString(reviewerClient.BaseAddress!.Authority);
+        adminContext.Connection.LocalIpAddress = IPAddress.Loopback;
+        adminContext.Connection.RemoteIpAddress = IPAddress.Loopback;
+        var adminToken = app.Services.GetRequiredService<AdminSessionAntiforgery>().Issue(adminContext);
+        var adminCookie = Microsoft.Net.Http.Headers.SetCookieHeaderValue.Parse(
+            adminContext.Response.Headers.SetCookie.Single()!).Value;
+        using (var wrongPurpose = await Send(forged, HttpMethod.Post, reviewerProbe,
+                   ReviewerSessionAntiforgery.HeaderName, adminToken, origin: ownOrigin,
+                   rawCookie: $"{CookieName}={SessionCookie(reviewerClient)}; {ReviewerSessionAntiforgery.CookieName}={adminCookie}"))
+            Check((int)wrongPurpose.StatusCode == 403, "An admin antiforgery cookie and token were accepted");
+        var reviewerTicket = ticketFormat.Unprotect(SessionCookie(reviewerClient));
+        var reviewerActor = MedicalReviewerAuthorization.GetActor(reviewerTicket!.Principal)!;
+        await Expect(() => Send(forged, HttpMethod.Get, "/api/exceptions"), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Get, "/api/exceptions/summary"), 403, 0, boundary: true);
+        foreach (var suffix in new[] { "original-file", "evidence" })
+        {
+            await Expect(() => Send(forged, HttpMethod.Get, "/api/exceptions/1/" + suffix), 401, 0, boundary: true);
+            await Expect(() => Send(dualAdmin, HttpMethod.Get, "/api/exceptions/1/" + suffix), 403, 0, boundary: true);
+            await Expect(() => Send(dualReviewer, HttpMethod.Post, "/api/exceptions/1/" + suffix), 404, 0, boundary: true);
+            using var response = await Send(dualReviewer, HttpMethod.Get, "/api/exceptions/1/" + suffix);
+            Check((int)response.StatusCode == 503 && response.Headers.CacheControl?.NoStore == true,
+                "Unavailable evidence store must not transmit material");
+        }
+        const string closurePath = "/api/exceptions/1/unresolvable";
+        foreach (var path in new[] { "/api/ocr/reviews/pending-ids", "/api/ocr/reviews/pending-summaries",
+                     "/api/ocr/reviews/1/pages/1/image", "/api/ocr/reviews/1" })
+        {
+            await Expect(() => Send(forged, HttpMethod.Get, path), 401, 0, boundary: true);
+            await Expect(() => Send(dualAdmin, HttpMethod.Get, path), 403, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, HttpMethod.Post, path, body: new { }), 404, 0, boundary: true);
+        }
+        foreach (var path in new[] { "/api/ocr/reviews/1/fhir", "/api/ocr/reviews/completed" })
+            await Expect(() => Send(reviewerClient, HttpMethod.Get, path), 404, 0, boundary: true);
+        foreach (var path in new[] { "/api/reviewer/structured-outputs",
+            "/api/reviewer/structured-outputs/1", "/api/reviewer/structured-outputs/1/versions/1/fhir" })
+        {
+            await Expect(() => Send(forged, HttpMethod.Get, path), 401, 0, boundary: true);
+            await Expect(() => Send(dualAdmin, HttpMethod.Get, path), 403, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, HttpMethod.Post, path, body: new { }), 404, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, HttpMethod.Get, path, origin: "https://other.example"),
+                403, 0, boundary: true);
+        }
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/reviewer/structured-outputs/0"),
+            404, 0, boundary: true);
+        foreach (var path in new[] { "/api/reviewer/history", "/api/reviewer/audit", "/api/reviewer/audit/1" })
+        {
+            await Expect(() => Send(forged, HttpMethod.Get, path), 401, 0, boundary: true);
+            await Expect(() => Send(dualAdmin, HttpMethod.Get, path), 403, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, HttpMethod.Post, path, body: new { }), 404, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, HttpMethod.Get, path, origin: "https://other.example"),
+                403, 0, boundary: true);
+        }
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/reviewer/audit/0"), 404, 0, boundary: true);
+        await Expect(() => Send(forged, HttpMethod.Post, closurePath, body: new { }), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Post, closurePath, body: new { }), 403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, closurePath), 404, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, closurePath, body: new { }, origin: ownOrigin),
+            403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, closurePath, ReviewerSessionAntiforgery.HeaderName,
+            reviewerToken, new { }, "https://example.invalid"), 403, 0, boundary: true);
+        foreach (var body in new object[] { new { note = "synthetic" }, new { note = "", expectedVersion = "1:2:3" } })
+        {
+            using var invalidClosure = await Send(reviewerClient, HttpMethod.Post, closurePath,
+                ReviewerSessionAntiforgery.HeaderName, reviewerToken, body, ownOrigin);
+            Check((int)invalidClosure.StatusCode == 400 && invalidClosure.Headers.CacheControl?.NoStore == true,
+                "Closure must reject a missing reason or version after CSRF validation");
+        }
+        const string revalidationPath = "/api/exceptions/1/revalidate";
+        await Expect(() => Send(forged, HttpMethod.Post, revalidationPath, body: new { }), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Post, revalidationPath, body: new { }), 403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, revalidationPath), 404, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, revalidationPath, body: new { }, origin: ownOrigin),
+            403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, revalidationPath, ReviewerSessionAntiforgery.HeaderName,
+            reviewerToken, new { }, "https://example.invalid"), 403, 0, boundary: true);
+        using (var invalid = await Send(reviewerClient, HttpMethod.Post, revalidationPath,
+                   ReviewerSessionAntiforgery.HeaderName, reviewerToken, new { }, ownOrigin))
+            Check((int)invalid.StatusCode == 400 && invalid.Headers.CacheControl?.NoStore == true,
+                "Formal revalidation must reject invalid input after CSRF validation");
+        using (var workerUnavailable = await Send(reviewerClient, HttpMethod.Post, revalidationPath,
+                   ReviewerSessionAntiforgery.HeaderName, reviewerToken,
+                   new ImagingAI.Api.Models.MrnRevalidationRequest(Guid.NewGuid(), 1, Guid.NewGuid(), Guid.NewGuid(),
+                       new string('A', 64), new string('B', 64)), ownOrigin))
+            Check((int)workerUnavailable.StatusCode == 503 && workerUnavailable.Headers.CacheControl?.NoStore == true,
+                "Formal revalidation must refuse scheduling when no formal worker is configured");
+        foreach (var (method, path) in new[]
+        {
+            (HttpMethod.Put, "/api/ocr/reviews/1/draft"),
+            (HttpMethod.Post, "/api/ocr/reviews/1/submit"),
+            (HttpMethod.Post, "/api/ocr/reviews/1/return")
+        })
+        {
+            object validBody = path.EndsWith("/return", StringComparison.Ordinal)
+                ? new ImagingAI.Api.Models.ReviewerReturnRequest("synthetic reason", 1, "synthetic-publication")
+                : new ImagingAI.Api.Models.ReviewerSaveRequest(new ImagingAI.Api.Models.CaseReviewDetailDto
+                {
+                    CaseId = "1", MaskedMrn = "***"
+                });
+            await Expect(() => Send(forged, method, path, body: new { }), 401, 0, boundary: true);
+            await Expect(() => Send(dualAdmin, method, path, body: new { }), 403, 0, boundary: true);
+            await Expect(() => Send(reviewerClient, method, path, body: validBody), 403, 0, boundary: true);
+            await Expect(() => Send(reviewerClient,
+                method == HttpMethod.Put ? HttpMethod.Post : HttpMethod.Put, path, body: new { }),
+                404, 0, boundary: true);
+        }
+        const string correctionPath = "/api/exceptions/1/resolve";
+        await Expect(() => Send(forged, HttpMethod.Post, correctionPath, body: new { }), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Post, correctionPath, body: new { }), 403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, correctionPath, body: new { }, origin: ownOrigin),
+            403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, correctionPath, ReviewerSessionAntiforgery.HeaderName,
+            "invalid", new { }, ownOrigin), 403, 0, boundary: true);
+        await Expect(() => Send(forged, HttpMethod.Post, correctionPath, ReviewerSessionAntiforgery.HeaderName,
+            reviewerToken, new { }, ownOrigin,
+            rawCookie: $"{CookieName}={SessionCookie(secondReviewer)}; {ReviewerSessionAntiforgery.CookieName}={firstCsrfCookie}"),
+            403, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, correctionPath, ReviewerSessionAntiforgery.HeaderName,
+            reviewerToken, new { }, ownOrigin), 400, 0, boundary: true);
+        using (var response = await Send(dualReviewer, HttpMethod.Get, "/api/exceptions?user_id=999"))
+            Check((int)response.StatusCode == 503 && response.Headers.CacheControl?.NoStore == true,
+                "Exception queue failure must not be returned as an empty success");
+        await Expect(() => Send(forged, HttpMethod.Get, "/api/dashboard/cases"), 401, 0, boundary: true);
+        await Expect(() => Send(dualAdmin, HttpMethod.Get, "/api/dashboard/cases"), 403, 0, boundary: true);
+        await Expect(() => Send(dualReviewer, HttpMethod.Post, "/api/dashboard/cases"), 404, 0, boundary: true);
+        await Expect(() => Send(dualReviewer, HttpMethod.Get, "/api/dashboard/cases?cursor=invalid"), 400, 0, boundary: true);
+        using (var dbScope = app.Services.CreateScope())
+        {
+            var db = dbScope.ServiceProvider.GetRequiredService<ImagingAiDbContext>();
+            var scoped = new ReviewerCaseScope().Reports(db.ClinicalReports.AsNoTracking(), reviewerActor);
+            var sql = DashboardService.BuildReviewerCases(scoped, "%_", "Exception",
+                (DateTime.SpecifyKind(DateTime.UnixEpoch.Date, DateTimeKind.Unspecified), 30), null).ToQueryString();
+            Check(sql.Contains("uploaded_by") && sql.Contains("is_deleted") && sql.Contains("ORDER BY") &&
+                sql.Contains("LIMIT") && !sql.Contains("password_hash") && !sql.Contains("storage_uri"));
+            var outputsSql = ReviewerStructuredOutputService.Query(new ReviewerCaseScope(), reviewerActor,
+                    db.ClinicalReports, db.StructuredOutputs, db.ReviewRecords)
+                .Where(row => row.ReportId == 1 && row.Version == 2).ToQueryString();
+            Check(outputsSql.Contains("uploaded_by") && outputsSql.Contains("is_deleted") &&
+                  outputsSql.Contains("version_no") && outputsSql.Contains("data_version") &&
+                  outputsSql.Contains("approval_status") && outputsSql.Contains("review_status") &&
+                  outputsSql.Contains("patient_id") && outputsSql.Contains("mrn") &&
+                  outputsSql.Contains("display_name") && !outputsSql.Contains("password_hash") &&
+                  !outputsSql.Contains("email"));
+            var historyQuery = ReviewerActivityService.HistoryQuery(new ReviewerCaseScope(), reviewerActor,
+                db.ClinicalReports, db.ProcessingLogs, db.AuditTrails);
+            var historySql = historyQuery.OrderByDescending(row => row.Time).Take(200).ToQueryString();
+            var statsSql = historyQuery.Where(row => row.Time >= DateTime.UnixEpoch.Date)
+                .GroupBy(row => row.Action).Select(group => new { Action = group.Key, Count = group.Count() })
+                .ToQueryString();
+            Check(historySql.Contains("uploaded_by") && historySql.Contains("actor_id") &&
+                historySql.Contains("UNION ALL") && statsSql.Contains("GROUP BY") &&
+                !historySql.Contains("before_json") && !historySql.Contains("after_json") &&
+                !historySql.Contains("error_message"));
+        }
+        var caseScope = new ReviewerCaseScope();
+        var reports = new[]
+        {
+            new ClinicalReport { ReportId = 1, UploadedBy = long.Parse(reviewer) },
+            new ClinicalReport { ReportId = 2, UploadedBy = id },
+            new ClinicalReport { ReportId = 3, UploadedBy = long.Parse(reviewer), IsDeleted = true }
+        }.AsQueryable();
+        var dualTicket = ticketFormat.Unprotect(SessionCookie(dualReviewer));
+        var dualActor = MedicalReviewerAuthorization.GetActor(dualTicket!.Principal)!;
+        var exceptionReports = reports.Append(new ClinicalReport
+            { ReportId = 4, UploadedBy = dualActor.UserId }).AsQueryable();
+        var exceptionRows = new[]
+        {
+            new ExceptionQueue { ExceptionId = 1, ReportId = 1, Status = "OPEN", ExceptionCategory = "MRN_MISMATCH" },
+            new ExceptionQueue { ExceptionId = 2, ReportId = 1, Status = "IN_PROGRESS", ExceptionCategory = "DEID_VERIFICATION_FAILED" },
+            new ExceptionQueue { ExceptionId = 3, ReportId = 1, Status = "RESOLVED", ExceptionCategory = "MRN_MISSING" },
+            new ExceptionQueue { ExceptionId = 4, ReportId = 1, Status = "UNRESOLVABLE", ExceptionCategory = "MRN_MISSING" },
+            new ExceptionQueue { ExceptionId = 5, ReportId = 1, Status = "CLOSED", ExceptionCategory = "MRN_MISSING" },
+            new ExceptionQueue { ExceptionId = 6, ReportId = 3, Status = "OPEN", ExceptionCategory = "MRN_MISSING" },
+            new ExceptionQueue { ExceptionId = 7, ReportId = 4, Status = "OPEN", AssignedUserId = reviewerActor.UserId,
+                ExceptionCategory = "REPORT_TYPE_MISSING" }
+        }.AsQueryable();
+        var reviewerEvents = ExceptionService.ReviewerEvents(caseScope, exceptionReports, exceptionRows, reviewerActor, true);
+        Check(reviewerEvents.Select(row => row.ExceptionId).SequenceEqual([1L, 2L]));
+        var dualEvents = ExceptionService.ReviewerEvents(caseScope, exceptionReports, exceptionRows, dualActor, true);
+        Check(dualEvents.Select(row => row.ExceptionId).SequenceEqual([7L]));
+        var reviewerDetails = ExceptionService.ReviewerEvents(caseScope, exceptionReports, exceptionRows, reviewerActor, false);
+        Check(reviewerDetails.Select(row => row.ExceptionId).SequenceEqual([1L, 2L, 3L, 4L, 5L]));
+        var summary = JsonSerializer.SerializeToElement(ExceptionService.Summarize(reviewerEvents.Select(ExceptionService.Map).ToList()));
+        Check(summary.GetProperty("Total").GetInt32() == 2 &&
+              summary.GetProperty("MedicalRecordNumber").GetInt32() == 1 &&
+              summary.GetProperty("PreParse").GetInt32() == 1 &&
+              summary.GetProperty("ReportType").GetInt32() == 0 &&
+              summary.GetProperty("AiResult").GetInt32() == 0 &&
+              summary.GetProperty("Fhir").GetInt32() == 0);
+        Check(ExceptionService.MapCategory("REPORT_TYPE_MISSING") == ImagingAI.Api.Models.ExceptionCategory.ReportType);
+        Check(caseScope.Reports(reports, reviewerActor).Select(row => row.ReportId).SequenceEqual([1L]));
+        var pendingFixture = Enumerable.Range(1, 8).Select(number => new ClinicalReport
+        {
+            ReportId = number,
+            UploadedBy = number == 2 ? id : reviewerActor.UserId,
+            IsDeleted = number == 3,
+            ProcessingStatus = number == 4 ? "MRN_DEID_PROCESSING" : "PENDING_REVIEW",
+            DeidStatus = number == 5 ? "NOT_STARTED" : "AUTO_REDACTED_PENDING_REVIEW"
+        }).AsQueryable();
+        var pendingExceptions = new[]
+        {
+            new ExceptionQueue { ReportId = 1, Status = "RESOLVED" },
+            new ExceptionQueue { ReportId = 6, Status = "UNRESOLVABLE" },
+            new ExceptionQueue { ReportId = 7, Status = "OPEN" }
+        }.AsQueryable();
+        var pendingReviews = new[] { new ReviewRecord { ReportId = 8, ReviewStatus = "CONFIRMED" } }.AsQueryable();
+        Check(ReviewService.ReviewerPendingReports(caseScope.Reports(pendingFixture, reviewerActor),
+            pendingExceptions, pendingReviews).Select(report => report.ReportId).SequenceEqual([1L]),
+            "Formal review eligibility must exclude other owners, deleted and unverified reports, blockers, and confirmations");
+        var syntheticRows = Enumerable.Range(1, 52).Select(number => new ClinicalReport
+        {
+            ReportId = number, UploadedBy = reviewerActor.UserId, UploadedAt = DateTime.UnixEpoch.Date,
+            ProcessingStatus = "UPLOADED", ReportType = "fixture",
+            Patient = new Patient { Mrn = $"A{number:00}%_TEST" }
+        }).Concat([
+            new ClinicalReport { ReportId = 53, UploadedBy = id, ProcessingStatus = "UPLOADED", ReportType = "fixture" },
+            new ClinicalReport { ReportId = 54, UploadedBy = reviewerActor.UserId, IsDeleted = true, ProcessingStatus = "UPLOADED", ReportType = "fixture" }
+        ]).AsQueryable();
+        var owned = caseScope.Reports(syntheticRows, reviewerActor);
+        var firstPage = DashboardService.BuildReviewerCases(owned, null, "Processing", null, null).Take(50).ToArray();
+        var secondPage = DashboardService.BuildReviewerCases(owned, null, "Processing",
+            (firstPage[^1].UploadedAt, firstPage[^1].ReportId), null).ToArray();
+        Check(firstPage.Length == 50 && secondPage.Select(row => row.ReportId).SequenceEqual([2L, 1L]));
+        Check(DashboardService.BuildReviewerCases(owned, "A01", "All", null, null).Single().ReportId == 1);
+        Check(!DashboardService.BuildReviewerCases(owned, "%_", "All", null, null).Any());
+        Check(!DashboardService.BuildReviewerCases(owned, null, "All", null, 53).Any());
+        Check(!DashboardService.BuildReviewerCases(owned, null, "All", null, 54).Any());
+        Check(!DashboardService.BuildReviewerCases(owned, null, "All", null, 55).Any());
+        Check(firstPage[^1].Mask == "A03••••ST");
+        Check(caseScope.Dependents(reports, new[] { 1L, 2L, 3L, 4L }.AsQueryable(), reportId => reportId,
+            reviewerActor).SequenceEqual([1L]));
+        reviewerVersion++;
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/reviewer/audit/1"),
+            401, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/reviewer/structured-outputs"),
+            401, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Post, correctionPath, body: new { }), 401, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, reviewerCsrf), 401, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/exceptions/1"), 401, 0, boundary: true);
+        await Expect(() => Send(reviewerClient, HttpMethod.Get, "/api/exceptions/1/original-file"), 401, 0, boundary: true);
+        await UploadBoundary(reviewerClient, 401, reviewerToken, ownOrigin);
+
         var loggedOutCookie = SessionCookie(dualAdmin);
         using (var logout = await Send(dualAdmin, HttpMethod.Post, "/api/auth/logout", CsrfHeaderName,
                    await Csrf(dualAdmin)))
@@ -659,7 +985,10 @@ internal static class AdminUserReadEndpointTests
     {
         public void PopulateFeature(IEnumerable<ApplicationPart> parts, ControllerFeature feature)
         {
-            foreach (var controller in feature.Controllers.Where(c => c.AsType() != typeof(AuthController)).ToArray())
+            foreach (var controller in feature.Controllers.Where(c =>
+                         c.AsType() != typeof(AuthController) && c.AsType() != typeof(UploadController) &&
+                         c.AsType() != typeof(DashboardController) && c.AsType() != typeof(ExceptionsController) &&
+                         c.AsType() != typeof(OcrReviewsController)).ToArray())
                 feature.Controllers.Remove(controller);
         }
     }

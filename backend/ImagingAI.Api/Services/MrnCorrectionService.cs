@@ -2,8 +2,10 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ImagingAI.Api.Data;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 
 namespace ImagingAI.Api.Services;
@@ -32,8 +34,21 @@ public sealed class MrnCorrectionService(IMrnCorrectionAccess access, IMrnCorrec
         string credential, CancellationToken token)
     {
         if (!access.IsAuthorized(credential)) throw new MrnCorrectionException(404, "找不到可處置的異常。");
+        return await SaveCoreAsync(exceptionId, request, ct => repository.BeginAsync(exceptionId, ct), token);
+    }
+
+    internal Task<MrnCorrectionResponse> SaveReviewerAsync(long exceptionId, MrnCorrectionRequest request,
+        ReviewerCaseScope scope, MedicalReviewerAuthorization.Actor actor, Func<Task> requireSession, CancellationToken token)
+    {
+        var formal = (NpgsqlMrnCorrectionRepository)repository;
+        return SaveCoreAsync(exceptionId, request, ct => formal.BeginReviewerAsync(exceptionId, scope, actor, requireSession, ct), token);
+    }
+
+    internal async Task<MrnCorrectionResponse> SaveCoreAsync(long exceptionId, MrnCorrectionRequest request,
+        Func<CancellationToken, Task<IMrnCorrectionSession?>> begin, CancellationToken token)
+    {
         request = Validate(request);
-        await using var session = await repository.BeginAsync(exceptionId, token)
+        await using var session = await begin(token)
             ?? throw new MrnCorrectionException(404, "找不到可處置的異常。");
         var evidence = session.Evidence;
         if (session.ProcessingStatus != "MRN_REVIEW_REQUIRED" ||
@@ -54,10 +69,13 @@ public sealed class MrnCorrectionService(IMrnCorrectionAccess access, IMrnCorrec
         if (request.ExpectedCorrectionVersion != current) throw Conflict();
         if (current > 0)
             await store.ReadAsync(session.Corrections.Single(c => c.Version == current), token);
-        var next = checked(current + 1);
+        if (current == int.MaxValue) throw Conflict();
+        var next = current + 1;
         var report = long.Parse(evidence.ReportId, CultureInfo.InvariantCulture);
         var savedAt = DateTimeOffset.UtcNow;
         var payload = new ProtectedMrnCorrection(exceptionId, report, next, evidence.ReviewerId, savedAt, request);
+        // Only committed database metadata makes a file authoritative. Retain encrypted orphans
+        // for reconciliation so an ambiguous COMMIT never loses the referenced payload.
         var file = await store.WriteAsync(payload, token);
         await session.RecheckEvidenceAsync(token);
         var metadata = new MrnCorrectionMetadata("mrn_correction/v1", exceptionId, report,
@@ -116,34 +134,66 @@ public sealed class MrnCorrectionService(IMrnCorrectionAccess access, IMrnCorrec
 public sealed class NpgsqlMrnCorrectionRepository(ImagingAiDbContext database, MrnEvidenceService evidence)
     : IMrnCorrectionRepository
 {
-    public async Task<IMrnCorrectionSession?> BeginAsync(long exceptionId, CancellationToken token)
+    public Task<IMrnCorrectionSession?> BeginAsync(long exceptionId, CancellationToken token) =>
+        BeginCoreAsync(exceptionId, null, null, null, token);
+
+    internal Task<IMrnCorrectionSession?> BeginReviewerAsync(long exceptionId, ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, Func<Task> requireSession, CancellationToken token) =>
+        BeginCoreAsync(exceptionId, scope, actor, requireSession, token);
+
+    private async Task<IMrnCorrectionSession?> BeginCoreAsync(long exceptionId, ReviewerCaseScope? scope,
+        MedicalReviewerAuthorization.Actor? actor, Func<Task>? requireSession, CancellationToken token)
     {
+        var source = actor is null ? null : await evidence.FindReviewerSourceAsync(exceptionId, scope!, actor, token);
+        if (actor is not null && source?.Code != "MRN_MISMATCH") return null;
         await database.Database.OpenConnectionAsync(token);
         var connection = (NpgsqlConnection)database.Database.GetDbConnection();
-        var transaction = await connection.BeginTransactionAsync(token);
+        var transactionScope = await database.Database.BeginTransactionAsync(token);
+        var transaction = (NpgsqlTransaction)transactionScope.GetDbTransaction();
         try
         {
             await using (var limits = new NpgsqlCommand("SET LOCAL lock_timeout = '5s'", connection, transaction))
                 await limits.ExecuteNonQueryAsync(token);
             // Authorize the case before acquiring a write lock or inspecting correction records.
-            var initial = await evidence.ReadInTransactionAsync(exceptionId, connection, transaction, token);
-            if (initial is null) { await transaction.DisposeAsync(); return null; }
-            var report = long.Parse(initial.ReportId, CultureInfo.InvariantCulture);
+            var initial = actor is null ? await evidence.ReadInTransactionAsync(exceptionId, connection, transaction, token) : null;
+            if (initial is null && source is null) { await transactionScope.DisposeAsync(); return null; }
+            var report = source?.ReportId ?? long.Parse(initial!.ReportId, CultureInfo.InvariantCulture);
             await using var reportLock = new NpgsqlCommand("""
                 SELECT processing_status FROM clinical.clinical_report
-                WHERE report_id=@report AND NOT is_deleted FOR UPDATE
+                WHERE report_id=@report AND NOT is_deleted AND (@actor IS NULL OR uploaded_by=@actor) FOR UPDATE
                 """, connection, transaction);
             reportLock.Parameters.AddWithValue("report", report);
-            var status = await reportLock.ExecuteScalarAsync(token) as string ?? throw MrnCorrectionService.Conflict();
+            reportLock.Parameters.AddWithValue("actor", NpgsqlTypes.NpgsqlDbType.Bigint, (object?)actor?.UserId ?? DBNull.Value);
+            var status = await reportLock.ExecuteScalarAsync(token) as string;
+            if (status is null)
+            {
+                if (actor is null) throw MrnCorrectionService.Conflict();
+                await transactionScope.DisposeAsync();
+                return null;
+            }
             await using var exceptionLock = new NpgsqlCommand("""
                 SELECT status FROM system.exception_queue WHERE exception_id=@id
                   AND report_id=@report AND exception_category='MRN_MISMATCH' FOR UPDATE
                 """, connection, transaction);
             exceptionLock.Parameters.AddWithValue("id", exceptionId);
             exceptionLock.Parameters.AddWithValue("report", report);
-            var exceptionStatus = await exceptionLock.ExecuteScalarAsync(token) as string ?? throw MrnCorrectionService.Conflict();
-            var locked = await evidence.ReadInTransactionAsync(exceptionId, connection, transaction, token)
-                ?? throw MrnCorrectionService.Conflict();
+            var exceptionStatus = await exceptionLock.ExecuteScalarAsync(token) as string;
+            if (exceptionStatus is null)
+            {
+                if (actor is null) throw MrnCorrectionService.Conflict();
+                await transactionScope.DisposeAsync();
+                return null;
+            }
+            if (requireSession is not null) await requireSession();
+            async Task<MrnEvidence?> ReadLockedAsync(CancellationToken ct)
+            {
+                if (actor is null) return await evidence.ReadInTransactionAsync(exceptionId, connection, transaction, ct);
+                var currentSource = await evidence.FindReviewerSourceAsync(exceptionId, scope!, actor, ct);
+                if (currentSource is null || currentSource.ReportId != report || currentSource.Code != "MRN_MISMATCH")
+                    return null;
+                return await evidence.ReadReviewerEvidenceAsync(exceptionId, currentSource, actor, ct, includeVersion: false);
+            }
+            var locked = await ReadLockedAsync(token) ?? throw MrnCorrectionService.Conflict();
             var corrections = new List<MrnCorrectionMetadata>();
             await using var history = new NpgsqlCommand("""
                 SELECT review_comment, data_version, reviewer_id FROM system.review_record
@@ -162,13 +212,15 @@ public sealed class NpgsqlMrnCorrectionRepository(ImagingAiDbContext database, M
                 }
             if (corrections.Select(c => c.Version).Distinct().Count() != corrections.Count)
                 throw new InvalidDataException();
-            return new Session(connection, transaction, evidence, exceptionId, locked, exceptionStatus, status, corrections);
+            return new Session(connection, transaction, transactionScope, ReadLockedAsync, requireSession,
+                locked, exceptionStatus, status, corrections);
         }
-        catch { await transaction.DisposeAsync(); throw; }
+        catch { await transactionScope.DisposeAsync(); throw; }
     }
 
     private sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        MrnEvidenceService evidenceService, long exceptionId, MrnEvidence evidence,
+        IDbContextTransaction transactionScope, Func<CancellationToken, Task<MrnEvidence?>> readLocked,
+        Func<Task>? requireSession, MrnEvidence evidence,
         string exceptionStatus, string processingStatus, IReadOnlyList<MrnCorrectionMetadata> corrections)
         : IMrnCorrectionSession
     {
@@ -178,10 +230,12 @@ public sealed class NpgsqlMrnCorrectionRepository(ImagingAiDbContext database, M
         public IReadOnlyList<MrnCorrectionMetadata> Corrections => corrections;
         public async Task RecheckEvidenceAsync(CancellationToken token)
         {
-            var latest = await evidenceService.ReadInTransactionAsync(exceptionId, connection, transaction, token);
+            if (requireSession is not null) await requireSession();
+            var latest = await readLocked(token);
             if (latest is null || latest.ReviewerId != evidence.ReviewerId ||
                 latest.OcrAttemptId != evidence.OcrAttemptId || latest.OriginalSha256 != evidence.OriginalSha256 ||
-                latest.CandidateSha256 != evidence.CandidateSha256) throw MrnCorrectionService.Conflict();
+                latest.CandidateSha256 != evidence.CandidateSha256 || latest.UploadedMrn != evidence.UploadedMrn)
+                throw MrnCorrectionService.Conflict();
         }
 
         public async Task CommitAsync(MrnCorrectionMetadata metadata, CancellationToken token)
@@ -206,8 +260,9 @@ public sealed class NpgsqlMrnCorrectionRepository(ImagingAiDbContext database, M
             command.Parameters.AddWithValue("id", metadata.ExceptionId);
             command.Parameters.AddWithValue("previous", exceptionStatus);
             if (await command.ExecuteNonQueryAsync(token) != 4) throw MrnCorrectionService.Conflict();
-            await transaction.CommitAsync(token);
+            if (requireSession is not null) await requireSession();
+            await transactionScope.CommitAsync(token);
         }
-        public ValueTask DisposeAsync() => transaction.DisposeAsync();
+        public ValueTask DisposeAsync() => transactionScope.DisposeAsync();
     }
 }

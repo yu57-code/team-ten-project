@@ -7,7 +7,11 @@ public sealed record MrnRevalidationResponse(bool Success, bool Passed, string M
     Guid? ResumeJobId, bool ResumeQueued, bool CloudUploadAllowed = false);
 public sealed record MrnRevalidationRecord(string Schema, long ExceptionId, long ReportId, long ReviewerId,
     DateTimeOffset At, MrnRevalidationRequest Request, MrnRevalidationResponse Result, int HttpStatus,
-    MrnResumeWork? Work);
+    MrnResumeWork? Work)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? FormalQueueEventId { get; init; }
+}
 public sealed class MrnWorkflowException(int status, string code) : Exception("MRN workflow rejected")
 {
     public int Status { get; } = status;

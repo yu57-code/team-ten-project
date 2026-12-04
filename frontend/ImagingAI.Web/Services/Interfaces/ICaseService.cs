@@ -51,5 +51,5 @@ public sealed record PendingReviewSummary(
     string ReportType,
     string? Specialty,
     DateTime UploadedAt,
-    int ResultCount,
+    int? ResultCount,
     bool HasLowConfidence);
