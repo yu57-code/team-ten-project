@@ -26,14 +26,24 @@ public sealed class ReviewerStructuredOutputClient(IJSRuntime js)
         return rows;
     }
 
-    public async Task<Detail> DetailAsync(Summary selected, CancellationToken token)
+    public Task<Detail> DetailAsync(Summary selected, CancellationToken token)
     {
-        var result = Deserialize<Detail>(await ReadAsync(ReportPath(selected), token));
-        if (!IsValid(result.Summary) || result.Summary.ReportId != selected.ReportId ||
-            result.Summary.Version != selected.Version || result.Fhir is null ||
+        if (!IsValid(selected)) throw new InvalidDataException("Invalid structured output selection.");
+        return ReadDetailAsync(selected.ReportId, selected.Version, token);
+    }
+
+    internal Task<Detail> ApprovedDetailAsync(long reportId, CancellationToken token) =>
+        ReadDetailAsync(reportId, null, token);
+
+    private async Task<Detail> ReadDetailAsync(long reportId, int? expectedVersion, CancellationToken token)
+    {
+        if (reportId <= 0) throw new InvalidDataException("Invalid structured output selection.");
+        var result = Deserialize<Detail>(await ReadAsync(Root + "/" + reportId.ToString(CultureInfo.InvariantCulture), token));
+        if (!IsValid(result.Summary) || result.Summary.ReportId != reportId ||
+            (expectedVersion is int version && result.Summary.Version != version) || result.Fhir is null ||
             result.Structured.ValueKind != JsonValueKind.Object ||
             !result.Structured.TryGetProperty("reportId", out var id) ||
-            id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out var reportId) || reportId != selected.ReportId)
+            id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out var embeddedId) || embeddedId != reportId)
             throw new InvalidDataException("Structured output selection changed or is invalid.");
         return result;
     }

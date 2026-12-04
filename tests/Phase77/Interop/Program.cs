@@ -13,6 +13,27 @@ using static ImagingAI.Web.Models.UserRole;
 
 var tests = new List<(string, Func<Task>)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("formal upload conflict codes distinguish mismatch from missing link without exposing identifiers", () =>
+{
+    var parse = typeof(ApiUploadService)
+        .GetMethod("BuildConflictException", BindingFlags.NonPublic | BindingFlags.Static)!;
+    foreach (var (code, expected) in new[]
+    {
+        ("MRN_MISMATCH", UploadConflictType.PatientIdMismatch),
+        ("MRN_LINK_MISSING", UploadConflictType.MissingPatientLinkRecord)
+    })
+    {
+        var body = JsonSerializer.Serialize(new
+        {
+            conflictCode = code, message = "generic",
+            existingCaseId = "999", existingMedicalRecordNumber = "synthetic-sensitive"
+        });
+        var conflict = (UploadConflictException)parse.Invoke(null, [body, "test.pdf", "test-mrn"])!;
+        Check(conflict.ConflictType == expected && conflict.ExistingCaseId is null &&
+            conflict.ExistingMedicalRecordNumber is null);
+    }
+    return Task.CompletedTask;
+});
 Test("review summary distinguishes unknown, zero and nonzero important result counts", () =>
 {
     var format = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview)
@@ -244,6 +265,14 @@ Test("structured output reads bind FHIR to the selected detail and reject versio
     ReplyBody(new { resourceType = "Bundle" });
     Check(await client.FhirAsync(selected, default) is not null);
     Check((string?)js.Module.Calls.Last().Args[1] == "/api/reviewer/structured-outputs/8/versions/2/fhir");
+    var approvedLookup = typeof(ReviewerStructuredOutputClient)
+        .GetMethod("ApprovedDetailAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    ReplyBody(detail with { Summary = row with { Version = 4 } });
+    var approved = await (Task<ReviewerStructuredOutputClient.Detail>)approvedLookup.Invoke(client, [8L, CancellationToken.None])!;
+    Check((string?)js.Module.Calls.Last().Args[1] == "/api/reviewer/structured-outputs/8");
+    ReplyBody(new { resourceType = "Bundle" });
+    Check(await client.FhirAsync(approved, default) is not null);
+    Check((string?)js.Module.Calls.Last().Args[1] == "/api/reviewer/structured-outputs/8/versions/4/fhir");
     Check(await client.FhirAsync(selected with { Fhir = new(false, false, "unconfirmed", "unconfirmed") }, default) is null);
     ReplyBody(detail with { Summary = row with { Version = 3 } });
     try { await client.DetailAsync(row, default); throw new Exception("Unexpected version accepted."); }

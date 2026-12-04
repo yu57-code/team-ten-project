@@ -53,6 +53,8 @@ internal enum ReviewFieldsError
 
 internal sealed record ReviewFieldsResult(ReviewFieldsDto? Data, ReviewFieldsError? Error)
 {
+    internal string? FormalPublicationKey { get; init; }
+
     public static ReviewFieldsResult Failed(ReviewFieldsError error) => new(null, error);
 }
 

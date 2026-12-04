@@ -142,6 +142,11 @@ public sealed class ReviewService(
 
     internal async Task<long[]> GetReviewerPendingIdsAsync(ReviewerCaseScope scope,
         MedicalReviewerAuthorization.Actor actor, CancellationToken token)
+        => await ReadReviewerPendingIdsAsync(scope, actor, token, null);
+
+    internal async Task<long[]> ReadReviewerPendingIdsAsync(ReviewerCaseScope scope,
+        MedicalReviewerAuthorization.Actor actor, CancellationToken token,
+        Func<ReviewFieldsDto, byte[], Task>? readVerifiedManifest)
     {
         var eligible = ReviewerPendingReports(scope, actor);
         var candidates = await eligible.OrderByDescending(report => report.UploadedAt)
@@ -153,7 +158,8 @@ public sealed class ReviewService(
             if (fields.Error == ReviewFieldsError.DatabaseFailure)
                 throw new InvalidOperationException("Reviewer field store unavailable.");
             if (fields.Data is null) continue;
-            var preview = await GetPreviewAsync(id, 1, token);
+            var preview = await GetPreviewAsync(id, 1, token, summaryFields: readVerifiedManifest is null ? null : fields,
+                readVerifiedManifest: readVerifiedManifest);
             if (preview.Status is ReviewPreviewStatus.DatabaseFailure or ReviewPreviewStatus.StorageFailure)
                 throw new InvalidOperationException("Reviewer preview store unavailable.");
             if (preview.Status == ReviewPreviewStatus.Success) verified.Add(id);
@@ -606,7 +612,8 @@ public sealed class ReviewService(
             DraftETag(draftId, draft.Version));
 
     internal async Task<ReviewPreviewResult> GetPreviewAsync(
-        long reportId, int page, CancellationToken cancellationToken, string? expectedPublication = null)
+        long reportId, int page, CancellationToken cancellationToken, string? expectedPublication = null,
+        ReviewFieldsResult? summaryFields = null, Func<ReviewFieldsDto, byte[], Task>? readVerifiedManifest = null)
     {
         if (page < 1)
             return new(ReviewPreviewStatus.InvalidPage);
@@ -634,12 +641,15 @@ public sealed class ReviewService(
             var root = Path.GetFullPath(environment.ContentRootPath);
             var reportDirectory = Path.Combine(root, "PrivateUploads", "ocr",
                 reportId.ToString(CultureInfo.InvariantCulture));
-            var published = await ResolveFormalPreviewAsync(reportId, cancellationToken);
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            var published = formal?.Directory;
+            var attemptId = formal?.OcrAttemptId;
             if (published is null)
             {
                 var ocrAttempt = await ReadPreviewAttemptAsync(root, reportDirectory, cancellationToken);
                 if (ocrAttempt is null)
                     return new(ReviewPreviewStatus.CurrentOcrAttemptMissing);
+                attemptId = ocrAttempt;
                 var deidDirectory = Path.Combine(reportDirectory, ocrAttempt.Value.ToString("N"), "deid");
                 var deidAttempt = await ReadPreviewAttemptAsync(root, deidDirectory, cancellationToken);
                 if (deidAttempt is null)
@@ -661,9 +671,15 @@ public sealed class ReviewService(
                 var png = await ReadPreviewFileAsync(root,
                     Path.Combine(published, "result_deidentified_pages", filename),
                     MaxPreviewBytes, cancellationToken);
-                return IsPreviewPng(png, dimensions.Value.Width, dimensions.Value.Height)
-                    ? new(ReviewPreviewStatus.Success, png)
-                    : new(ReviewPreviewStatus.PreviewImageInvalid);
+                if (!IsPreviewPng(png, dimensions.Value.Width, dimensions.Value.Height))
+                    return new(ReviewPreviewStatus.PreviewImageInvalid);
+                if (readVerifiedManifest is not null && summaryFields?.Data is { } fields &&
+                    fields.OcrAttemptId != Guid.Empty && fields.OcrAttemptId == attemptId &&
+                    summaryFields.FormalPublicationKey == FormalPublicationKey(formal) &&
+                    (formal is null || Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifestBytes)) ==
+                        formal.ManifestSha256))
+                    await readVerifiedManifest(fields, manifestBytes);
+                return new(ReviewPreviewStatus.Success, png);
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -716,6 +732,9 @@ public sealed class ReviewService(
 
     private static string PublicationVersion(string directory, byte[] manifest) =>
         Path.GetFileName(directory) + "." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifest));
+
+    private static string? FormalPublicationKey(MrnResumeService.FormalPublication? publication) =>
+        publication is null ? null : $"{publication.RunId:N}.{publication.ManifestSha256}.{publication.FieldsSha256}";
 
     internal async Task<bool> HasValidFormalPublicationAsync(long reportId, CancellationToken token)
     {
@@ -933,7 +952,10 @@ public sealed class ReviewService(
             {
                 var fields = await ReadFormalFieldsAsync(formal, cancellationToken);
                 return new(new ReviewFieldsDto(reportId, formal.OcrAttemptId, formal.PublishedAt,
-                    CandidateSchema, Unverified, "FORMALLY_REVALIDATED", fields), null);
+                    CandidateSchema, Unverified, "FORMALLY_REVALIDATED", fields), null)
+                {
+                    FormalPublicationKey = FormalPublicationKey(formal)
+                };
             }
 
             var (attemptId, pointerError) = await ReadCurrentAttemptAsync(

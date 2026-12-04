@@ -84,7 +84,7 @@ else
             {
                 <MudButton Variant="Variant.Outlined" Class="ia-btn" OnClick="() => _showReturn = !_showReturn">退回異常佇列</MudButton>
             }
-            <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(IsFormal || _detail.Status != CaseStatus.Completed)"
+            <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(_detail.Status != CaseStatus.Completed || (IsFormal && _busy))"
                        OnClick="ExportAsync" StartIcon="@Icons.Material.Outlined.Download">
                 匯出 FHIR JSON
             </MudButton>
@@ -1032,6 +1032,36 @@ else
 
     private async Task ExportAsync()
     {
+        if (IsFormal)
+        {
+            if (_busy || _detail is not { Status: CaseStatus.Completed } completed ||
+                !long.TryParse(completed.CaseId, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var reportId)) return;
+            _busy = true;
+            var token = _lifetime.Token;
+            try
+            {
+                var client = Services.GetRequiredService<ReviewerStructuredOutputClient>();
+                var approved = await client.ApprovedDetailAsync(reportId, token);
+                var bundle = await client.FhirAsync(approved, token);
+                if (!token.IsCancellationRequested && ReferenceEquals(_detail, completed))
+                {
+                    if (bundle is null) Snackbar.Add("無法取得該病例的核准 FHIR 成果。", Severity.Warning);
+                    else await Downloader.DownloadTextAsync($"{completed.CaseId}-fhir-bundle.json", bundle);
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception error) when (ReviewerActivityClient.IsReadFailure(error))
+            {
+                if (!token.IsCancellationRequested && ReferenceEquals(_detail, completed))
+                {
+                    if (ReviewerActivityClient.SessionEnded(error)) ExpireFormalSession();
+                    else Snackbar.Add("無法取得該病例的核准 FHIR 成果。", Severity.Error);
+                }
+            }
+            finally { _busy = false; }
+            return;
+        }
         var json = await CaseService.ExportFhirBundleAsync(_detail!.CaseId);
         await Downloader.DownloadTextAsync($"{_detail.CaseId}-fhir-bundle.json", json);
     }

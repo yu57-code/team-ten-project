@@ -25,7 +25,7 @@ public sealed class OcrReviewService(
         WriteIndented = true
     };
 
-    private sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence);
+    private sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence, bool HasMeasuredConfidence);
 
     internal sealed record ReviewerDraftSnapshot(
         int SchemaVersion,
@@ -133,13 +133,48 @@ public sealed class OcrReviewService(
     internal async Task<IReadOnlyList<PendingReviewSummaryDto>> GetReviewerPendingSummariesAsync(
         ReviewerCaseScope scope, MedicalReviewerAuthorization.Actor actor, CancellationToken token)
     {
-        var ids = await reviewService.GetReviewerPendingIdsAsync(scope, actor, token);
+        var metrics = new Dictionary<long, (int Count, bool LowConfidence)>();
+        var ids = await reviewService.ReadReviewerPendingIdsAsync(scope, actor, token, async (fields, manifest) =>
+        {
+            if (await ProjectVerifiedSummaryAsync(fields, manifest, token) is { } summary)
+                metrics[fields.ReportId] = summary;
+        });
         return ids.Length == 0 ? [] : await ReadPendingSummariesAsync(
-            reviewService.ReviewerPendingReports(scope, actor).Where(report => ids.Contains(report.ReportId)), token);
+            reviewService.ReviewerPendingReports(scope, actor).Where(report => ids.Contains(report.ReportId)), token, metrics);
     }
 
+    internal async Task<(int Count, bool LowConfidence)?> ProjectVerifiedSummaryAsync(
+        ReviewFieldsDto fields, byte[] manifest, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var payload = await TryLoadDeidPayloadFromDiskAsync(fields.ReportId, token, manifest);
+        if (payload is null || payload.Pages.Count == 0) return null;
+        var candidates = fields.Fields;
+        double?[] required = fields.MrnValidation == "FORMALLY_REVALIDATED"
+            ? [CandidateConfidence(candidates.Gender), CandidateConfidence(candidates.ReportDate),
+                CandidateConfidence(candidates.ReportType)]
+            : [StudyDateConfidence(payload, candidates.ReportDate), CandidateConfidence(candidates.ReportType),
+                payload.SpecialtyConf, payload.ClinicalSummaryConf];
+        return (payload.DiagnosisItems.Count,
+            HasLowSummaryConfidence(required.Concat(payload.DiagnosisItems
+                .Select(item => item.HasMeasuredConfidence ? (double?)item.Confidence : null))));
+    }
+
+    internal static bool HasLowSummaryConfidence(IEnumerable<double?> values) =>
+        values.Any(value => value is >= 0 and < 0.85);
+
+    private static double? CandidateConfidence(ReviewFieldDto field) =>
+        field.Candidates.Count == 1 ? field.Candidates[0].Confidence : null;
+
+    private static ReviewFieldCandidateDto? MatchingStudyDate(DeidDiskPayload payload, ReviewFieldDto date) =>
+        date.Candidates.Count == 1 && date.Candidates[0].Value == payload.StudyDate ? date.Candidates[0] : null;
+
+    private static double? StudyDateConfidence(DeidDiskPayload payload, ReviewFieldDto date) =>
+        MatchingStudyDate(payload, date)?.Confidence ?? payload.StudyDateConf;
+
     private async Task<IReadOnlyList<PendingReviewSummaryDto>> ReadPendingSummariesAsync(
-        IQueryable<ClinicalReport> reports, CancellationToken token)
+        IQueryable<ClinicalReport> reports, CancellationToken token,
+        IReadOnlyDictionary<long, (int Count, bool LowConfidence)>? metrics = null)
     {
         var items = await reports
             .OrderByDescending(r => r.UploadedAt)
@@ -151,8 +186,8 @@ public sealed class OcrReviewService(
                 r.ReportType,
                 r.PhysicianSpecialty,
                 r.UploadedAt,
-                ResultCount = r.CaseResults.Count,
-                HasLowConfidence = r.CaseResults.Any(cr => cr.ConfidenceScore != null && cr.ConfidenceScore < 0.85m)
+                ResultCount = metrics == null ? r.CaseResults.Count : 0,
+                HasLowConfidence = metrics == null && r.CaseResults.Any(cr => cr.ConfidenceScore != null && cr.ConfidenceScore < 0.85m)
             })
             .ToListAsync(token);
 
@@ -160,14 +195,16 @@ public sealed class OcrReviewService(
             .Select(r =>
             {
                 var resolvedType = ResolveReportType(r.ReportType, null);
+                var verified = metrics is not null && metrics.TryGetValue(r.ReportId, out var value)
+                    ? ((int Count, bool LowConfidence)?)value : null;
                 return new PendingReviewSummaryDto(
                     CaseId: r.ReportId.ToString(CultureInfo.InvariantCulture),
                     MaskedMrn: MaskMrn(r.Mrn),
                     ReportType: resolvedType == "自動辨識" ? "待分類檢查報告" : resolvedType,
                     Specialty: r.PhysicianSpecialty,
                     UploadedAt: r.UploadedAt,
-                    ResultCount: r.ResultCount,
-                    HasLowConfidence: r.HasLowConfidence);
+                    ResultCount: metrics is null ? r.ResultCount : verified?.Count,
+                    HasLowConfidence: metrics is null ? r.HasLowConfidence : verified?.LowConfidence == true);
             })
             .ToList();
     }
@@ -209,8 +246,7 @@ public sealed class OcrReviewService(
         else
         {
             var dateEvidence = fieldEvidence.Data.Fields.ReportDate;
-            var dateSource = dateEvidence.Candidates.Count == 1 &&
-                dateEvidence.Candidates[0].Value == payload.StudyDate ? dateEvidence.Candidates[0] : null;
+            var dateSource = MatchingStudyDate(payload, dateEvidence);
             fields.Add(new()
             {
                 Key = "studyDate", Label = "檢查日期",
@@ -1331,12 +1367,14 @@ public sealed class OcrReviewService(
 
             if (root.TryGetProperty("blocks", out var blocksArray) && blocksArray.ValueKind == JsonValueKind.Array)
             {
-                var parsedBlocks = new List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf)>();
+                var parsedBlocks = new List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf, bool Measured)>();
                 foreach (var b in blocksArray.EnumerateArray())
                 {
                     var page = b.TryGetProperty("page", out var pEl) ? pEl.GetInt32() : 1;
                     var text = b.TryGetProperty("text", out var tEl) ? tEl.GetString() ?? string.Empty : string.Empty;
-                    var conf = b.TryGetProperty("confidence", out var cEl) ? cEl.GetDouble() : 0.95;
+                    var conf = b.TryGetProperty("confidence", out var cEl) && cEl.ValueKind == JsonValueKind.Number
+                        ? cEl.GetDouble() : double.NaN;
+                    var measured = conf is >= 0 and <= 1;
                     var x = 0;
                     var y = 0;
                     if (b.TryGetProperty("bbox", out var bboxEl) && bboxEl.ValueKind == JsonValueKind.Array && bboxEl.GetArrayLength() >= 2)
@@ -1355,7 +1393,7 @@ public sealed class OcrReviewService(
 
                     if (!string.IsNullOrWhiteSpace(displayText))
                     {
-                        parsedBlocks.Add((page, x, y, text.Trim(), displayText, conf));
+                        parsedBlocks.Add((page, x, y, text.Trim(), displayText, measured ? conf : 0.95, measured));
                     }
                 }
 
@@ -1366,14 +1404,14 @@ public sealed class OcrReviewService(
 
                 if (verifiedManifest is not null)
                     (studyDate, studyDateConf) = ReadVerifiedStudyDate(
-                        parsedBlocks.Select(b => (b.Page, b.X, b.Y, b.RawText, b.Conf)));
+                        parsedBlocks.Select(b => (b.Page, b.X, b.Y, b.RawText, b.Measured ? b.Conf : double.NaN)));
 
                 foreach (var pageGroup in parsedBlocks.GroupBy(b => b.Page).OrderBy(g => g.Key))
                 {
                     var lines = new List<ReviewDocLineDto>();
                     var sorted = pageGroup.OrderBy(b => b.Y).ThenBy(b => b.X).ToList();
 
-                    var rowGroups = new List<List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf)>>();
+                    var rowGroups = new List<List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf, bool Measured)>>();
                     foreach (var blk in sorted)
                     {
                         var existingRow = rowGroups.LastOrDefault(r => Math.Abs(r[0].Y - blk.Y) <= 18);
@@ -1425,7 +1463,7 @@ public sealed class OcrReviewService(
                             {
                                 case "科別" when specialty is null:
                                     specialty = nextBlock.RawText;
-                                    specialtyConf = Math.Round(nextBlock.Conf, 2);
+                                    specialtyConf = verifiedManifest is not null && !nextBlock.Measured ? null : Math.Round(nextBlock.Conf, 2);
                                     break;
                                 case "檢查日期" when verifiedManifest is null && studyDate is null:
                                     studyDate = NormalizeDateString(nextBlock.RawText);
@@ -1472,7 +1510,8 @@ public sealed class OcrReviewService(
 
                         if (inDiagnosisSection && !string.IsNullOrWhiteSpace(rawRowText))
                         {
-                            diagnosisItems.Add(new ExtractedDiagnosisItem(rawRowText, lineKey, rowAvgConf));
+                            diagnosisItems.Add(new ExtractedDiagnosisItem(rawRowText, lineKey, rowAvgConf,
+                                orderedRow.All(block => block.Measured)));
                         }
                         else if (inSymptomSection && !string.IsNullOrWhiteSpace(rawRowText))
                         {
@@ -1493,7 +1532,8 @@ public sealed class OcrReviewService(
                 clinicalSummary = symptomItems.Count > 0
                     ? $"【診斷結論】{diagSummary}\n【臨床主訴】{string.Join("、", symptomItems)}"
                     : diagSummary;
-                clinicalSummaryConf = Math.Round(diagnosisItems.Average(d => d.Confidence), 2);
+                clinicalSummaryConf = verifiedManifest is not null && diagnosisItems.Any(d => !d.HasMeasuredConfidence)
+                    ? null : Math.Round(diagnosisItems.Average(d => d.Confidence), 2);
             }
 
             return new DeidDiskPayload(
@@ -1566,7 +1606,8 @@ public sealed class OcrReviewService(
         if (right.Length == 0 || !ParseDate(right[0].Text, out var date) ||
             (right.Length > 1 && (right[1].X == right[0].X || ParseDate(right[1].Text, out _))))
             return (null, null);
-        return (date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Math.Round(right[0].Confidence, 2));
+        return (date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            right[0].Confidence is >= 0 and <= 1 ? Math.Round(right[0].Confidence, 2) : null);
 
         static bool ParseDate(string text, out DateOnly date) => DateOnly.TryParseExact(
             text.Trim(), ["yyyy-M-d", "yyyy/M/d", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out date);

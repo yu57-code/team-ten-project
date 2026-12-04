@@ -190,6 +190,16 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
         var parsed = ParseConflictPayload(rawContent);
         var msg = parsed.Message ?? rawContent;
 
+        // These formal responses deliberately carry no existing MRN or case identifier.
+        if (parsed.ConflictCode is "MRN_MISMATCH" or "MRN_LINK_MISSING")
+        {
+            var mismatch = parsed.ConflictCode == "MRN_MISMATCH";
+            return new UploadConflictException(
+                mismatch ? UploadConflictType.PatientIdMismatch : UploadConflictType.MissingPatientLinkRecord,
+                fileName, null, null, null,
+                mismatch ? "相同檔案的病歷號不符。" : "此檔案的既有病歷號關聯無法比對。");
+        }
+
         // 情境 C：原紀錄的病歷號關聯檔遺失導致無法比對
         if (string.IsNullOrWhiteSpace(parsed.ExistingMrn) &&
             (msg.Contains("遺失") ||
@@ -234,10 +244,10 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
             $"系統偵測到此報告檔案與既有紀錄{existingCaseLabel}內容完全相同，但輸入的病歷號不符。");
     }
 
-    private static (string? CaseId, string? ExistingMrn, DateTime? UploadedAt, string? Message) ParseConflictPayload(string json)
+    private static (string? CaseId, string? ExistingMrn, DateTime? UploadedAt, string? Message, string? ConflictCode) ParseConflictPayload(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
-            return (null, null, null, null);
+            return (null, null, null, null, null);
 
         try
         {
@@ -265,12 +275,12 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
                        ?? TryGetStringOrNumber(root, "detail")
                        ?? TryGetStringOrNumber(root, "title");
 
-            return (caseId, existingMrn, uploadedAt, message);
+            return (caseId, existingMrn, uploadedAt, message, TryGetStringOrNumber(root, "conflictCode"));
         }
         catch
         {
             // 若後端直接回傳純文字而非 JSON，將原文當作 message 解析
-            return (null, null, null, json);
+            return (null, null, null, json, null);
         }
     }
 

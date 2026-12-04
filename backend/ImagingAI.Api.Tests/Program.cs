@@ -18,6 +18,39 @@ if (args.Length > 0 && args[0] == "--admin-user-write-live")
 // Dependency-free, isolated tests. No connection string, live PostgreSQL or production files.
 var tests = new List<(string Name, Func<Task> Run)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("Reviewer summary low confidence requires a measured value below the threshold", () =>
+{
+    if (!OcrReviewService.HasLowSummaryConfidence([null, 0.84, 0.85]) ||
+        OcrReviewService.HasLowSummaryConfidence([null, double.NaN, -1, 0.85, 1, double.PositiveInfinity]))
+        throw new InvalidOperationException("Incorrect reviewer summary confidence classification.");
+    return Task.CompletedTask;
+});
+Test("Verified MATCH and formal MRN summary projection counts the same diagnosis items", async () =>
+{
+    var missing = new ReviewFieldDto("missing", null, []);
+    var evidence = new ReviewFieldsDto(1, Guid.NewGuid(), DateTimeOffset.UnixEpoch,
+        "synthetic", "UNVERIFIED", "MATCH", new(missing, missing, missing, missing, missing));
+    var service = new OcrReviewService(null!, null!, new TestEnvironment(Path.GetTempPath()), null!);
+    static byte[] Manifest(params (string Text, double? Confidence)[] rows) =>
+        JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            blocks = rows.Select((row, index) => new
+            {
+                page = 1, text = row.Text, confidence = row.Confidence, bbox = new[] { 0, index * 40 }
+            })
+        });
+    foreach (var branch in new[] { evidence, evidence with { MrnValidation = "FORMALLY_REVALIDATED" } })
+    {
+        var results = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Diagnosis", 0.9), ("One", 0.9), ("Two", 0.84), ("Three", null), ("Four", 0.85)), default);
+        var boundary = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Diagnosis", 0.9), ("One", 0.85), ("Two", null)), default);
+        var empty = await service.ProjectVerifiedSummaryAsync(branch, Manifest(("Header", 0.9)), default);
+        var unknown = await service.ProjectVerifiedSummaryAsync(branch, "{}"u8.ToArray(), default);
+        if (results != (4, true) || boundary != (2, false) || empty != (0, false) || unknown is not null)
+            throw new InvalidOperationException("Incorrect diagnosis count or confidence projection.");
+    }
+});
 AuthServiceTests.Register(Test);
 AuthVersionTests.Register(Test);
 AuthRoleSelectionTests.Register(Test);

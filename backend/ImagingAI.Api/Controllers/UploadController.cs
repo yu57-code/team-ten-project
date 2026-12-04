@@ -207,12 +207,14 @@ public class UploadController(
             if (previousId is long duplicateId)
             {
                 var existingPath = MetadataPath(duplicateId);
-                if (!System.IO.File.Exists(existingPath) ||
-                    !string.Equals(mrn, protector.Unprotect(
+                if (!System.IO.File.Exists(existingPath))
+                    return Conflict(new { conflictCode = "MRN_LINK_MISSING", message = "相同檔案的病歷關聯需確認" });
+
+                if (!string.Equals(mrn, protector.Unprotect(
                         await System.IO.File.ReadAllTextAsync(existingPath, cancellationToken)),
                         StringComparison.Ordinal))
                 {
-                    return Conflict(new { message = "相同檔案的病歷關聯需確認" });
+                    return Conflict(new { conflictCode = "MRN_MISMATCH", message = "相同檔案的病歷號不符" });
                 }
 
                 return Accepted(Result(duplicateId, previousStatus!, true, file.Length, extension));
