@@ -3,6 +3,7 @@ using System.Data;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ImagingAI.Api.Data;
+using ImagingAI.Api.Auth;
 using ImagingAI.Api.Models;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -33,19 +34,37 @@ public interface IMrnWorkflowSession : IAsyncDisposable
 public sealed class MrnWorkflowRepository(ImagingAiDbContext database, MrnEvidenceService evidence,
     IConfiguration configuration) : IMrnWorkflowRepository
 {
+    private const string FormalValidationSchema = "mrn_formal_revalidation/v1";
     public async Task<IMrnWorkflowSession?> OpenAsync(long id, CancellationToken token)
     {
         await database.Database.OpenConnectionAsync(token);
         return await OpenOnConnectionAsync((NpgsqlConnection)database.Database.GetDbConnection(), id, token);
     }
-    internal async Task<IMrnWorkflowSession?> OpenOnConnectionAsync(NpgsqlConnection connection, long id, CancellationToken token)
+    internal Task<IMrnWorkflowSession?> OpenOnConnectionAsync(NpgsqlConnection connection, long id, CancellationToken token) =>
+        OpenCoreAsync(connection, id, null, null, null, token);
+
+    internal Task<IMrnWorkflowSession?> OpenFormalWorkerAsync(NpgsqlConnection connection, long id,
+        long owner, FormalMrnWorkJournal journal, CancellationToken token, NpgsqlTransaction? existingTransaction = null) =>
+        OpenCoreAsync(connection, id, owner, journal, null, token, existingTransaction);
+
+    internal async Task<IMrnWorkflowSession?> OpenFormalAsync(long id, MedicalReviewerAuthorization.Actor actor,
+        FormalMrnWorkJournal journal, Func<CancellationToken, Task> revalidateActor, CancellationToken token)
     {
-        var reviewer = configuration.GetValue<long>("MrnReview:ReviewerId");
-        var allowAll = configuration.GetValue("MrnReview:AllowAllInDevelopment", false);
-var allowed = configuration.GetSection("MrnReview:AllowedSyntheticCaseIds").Get<long[]>() ?? [];
-if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
+        await database.Database.OpenConnectionAsync(token);
+        return await OpenCoreAsync((NpgsqlConnection)database.Database.GetDbConnection(), id,
+            actor.UserId, journal, revalidateActor, token);
+    }
+
+    private async Task<IMrnWorkflowSession?> OpenCoreAsync(NpgsqlConnection connection, long id, long? owner,
+        FormalMrnWorkJournal? journal, Func<CancellationToken, Task>? revalidateActor, CancellationToken token,
+        NpgsqlTransaction? existingTransaction = null)
+    {
+        var reviewer = owner ?? configuration.GetValue<long>("MrnReview:ReviewerId");
+        var allowAll = owner.HasValue || configuration.GetValue("MrnReview:AllowAllInDevelopment", false);
+        var allowed = configuration.GetSection("MrnReview:AllowedSyntheticCaseIds").Get<long[]>() ?? [];
+        if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
         // Exception inserts can race with validation; serialize the blocker predicate with the queue decision.
-        var tx = await connection.BeginTransactionAsync(IsolationLevel.Serializable, token);
+        var tx = existingTransaction ?? await connection.BeginTransactionAsync(IsolationLevel.Serializable, token);
         try
         {
             await using (var limits = new NpgsqlCommand("SET LOCAL lock_timeout='5s'", connection, tx)) await limits.ExecuteNonQueryAsync(token);
@@ -53,16 +72,24 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
     SELECT e.report_id FROM system.exception_queue e JOIN clinical.clinical_report r ON r.report_id=e.report_id
     WHERE e.exception_id=@id AND e.exception_category='MRN_MISMATCH' AND NOT r.is_deleted
       AND (@allowAll OR e.report_id=ANY(@allowed))
+      AND (NOT @formal OR r.uploaded_by=@reviewer)
     """, connection, tx);
             lookup.Parameters.AddWithValue("id", id); lookup.Parameters.AddWithValue("allowed", allowed); lookup.Parameters.AddWithValue("reviewer", reviewer);
             lookup.Parameters.AddWithValue("allowAll", allowAll);
-            if (await lookup.ExecuteScalarAsync(token) is not long report) { await tx.DisposeAsync(); return null; }
+            lookup.Parameters.AddWithValue("formal", owner.HasValue);
+            if (await lookup.ExecuteScalarAsync(token) is not long report)
+            {
+                if (existingTransaction is null) await tx.DisposeAsync();
+                return null;
+            }
             string processing, storage, state;
-            await using (var command = new NpgsqlCommand("SELECT processing_status, storage_uri FROM clinical.clinical_report WHERE report_id=@report AND NOT is_deleted FOR UPDATE", connection, tx))
+            await using (var command = new NpgsqlCommand("SELECT processing_status, storage_uri FROM clinical.clinical_report WHERE report_id=@report AND NOT is_deleted AND (NOT @formal OR uploaded_by=@reviewer) FOR UPDATE", connection, tx))
             {
                 command.Parameters.AddWithValue("report", report);
+                command.Parameters.AddWithValue("formal", owner.HasValue);
+                command.Parameters.AddWithValue("reviewer", reviewer);
                 await using var reader = await command.ExecuteReaderAsync(token);
-                if (!await reader.ReadAsync(token)) throw new InvalidDataException();
+                if (!await reader.ReadAsync(token)) throw new MrnWorkflowException(404, "NOT_AVAILABLE");
                 processing = reader.GetString(0); storage = reader.GetString(1);
             }
             await using (var command = new NpgsqlCommand("SELECT status FROM system.exception_queue WHERE exception_id=@id AND report_id=@report AND exception_category='MRN_MISMATCH' FOR UPDATE", connection, tx))
@@ -70,6 +97,7 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
                 command.Parameters.AddWithValue("report", report); command.Parameters.AddWithValue("id", id);
                 state = await command.ExecuteScalarAsync(token) as string ?? throw new InvalidDataException();
             }
+            if (revalidateActor is not null) await revalidateActor(token);
             var corrections = new List<MrnCorrectionMetadata>(); var validations = new List<MrnRevalidationRecord>(); var runs = new List<MrnResumeRun>();
             await using (var history = new NpgsqlCommand("""
                 SELECT review_comment, data_version, reviewer_id, review_status FROM system.review_record
@@ -95,14 +123,17 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
                     else if (marker.StartsWith("MRN_REVALIDATION_", StringComparison.Ordinal))
                     {
                         var v = JsonSerializer.Deserialize<MrnRevalidationRecord>(json, MrnCorrectionJson.Options) ?? throw new InvalidDataException();
-                        if (v.Schema != "mrn_revalidation/v2" || v.ReportId != report || v.Request.ExpectedCorrectionVersion != reader.GetInt32(1) ||
+                        if (v.Schema is not ("mrn_revalidation/v2" or FormalValidationSchema) ||
+                            v.ReportId != report || v.Request.ExpectedCorrectionVersion != reader.GetInt32(1) ||
                             v.ReviewerId != reader.GetInt64(2) || v.ReviewerId != reviewer ||
                             v.Result.RequestId != v.Request.RequestId || v.Result.CloudUploadAllowed ||
                             v.Result.Passed != (marker == "MRN_REVALIDATION_PASSED")) throw new InvalidDataException();
-                        if (v.ExceptionId == id) validations.Add(v);
+                        if (v.ExceptionId == id && owner.HasValue == (v.Schema == FormalValidationSchema))
+                            validations.Add(v);
                     }
                     else
                     {
+                        if (owner.HasValue) continue;
                         var r = JsonSerializer.Deserialize<MrnResumeRun>(json, MrnCorrectionJson.Options) ?? throw new InvalidDataException();
                         if (r.Schema != "mrn_resume_run/v1" || r.ReportId != report || r.Version != reader.GetInt32(1) ||
                             reader.GetInt64(2) != reviewer || r.Status != marker || r.Sequence < 1)
@@ -111,24 +142,52 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
                     }
                 }
             }
+            if (journal is not null)
+            {
+                for (var i = 0; i < validations.Count; i++)
+                {
+                    var validation = validations[i];
+                    if (!validation.Result.Passed) continue;
+                    var entry = await journal.ReadAsync(connection, tx,
+                        validation.FormalQueueEventId ?? throw new InvalidDataException(), report, id,
+                        validation.Result.ResumeJobId ?? throw new InvalidDataException(),
+                        validation.Request.ExpectedCorrectionVersion, "MRN_QUEUED", token);
+                    if (entry.Work.CorrectionRequestId != validation.Request.CorrectionRequestId ||
+                        entry.Work.OcrAttemptId != validation.Request.OcrAttemptId ||
+                        entry.Work.OriginalSha256 != validation.Request.OriginalSha256 ||
+                        entry.Work.CandidateSha256 != validation.Request.CandidateSha256)
+                        throw new InvalidDataException();
+                    validations[i] = validation with { Work = entry.Work };
+                    if (revalidateActor is null)
+                        runs.AddRange(await journal.ReadRunsAsync(connection, tx,
+                            validation.FormalQueueEventId.Value, entry.Work, token));
+                }
+            }
             if (corrections.Select(c => c.Version).Distinct().Count() != corrections.Count) throw new InvalidDataException();
-            await using var blockers = new NpgsqlCommand("SELECT count(*) FROM system.exception_queue WHERE report_id=@report AND exception_id<>@id AND status NOT IN ('RESOLVED','UNRESOLVABLE')", connection, tx);
+            await using var blockers = new NpgsqlCommand("SELECT count(*) FROM system.exception_queue WHERE report_id=@report AND exception_id<>@id AND status<>'RESOLVED' AND (@formal OR status<>'UNRESOLVABLE')", connection, tx);
             blockers.Parameters.AddWithValue("report", report); blockers.Parameters.AddWithValue("id", id);
+            blockers.Parameters.AddWithValue("formal", owner.HasValue);
             var count = checked((int)(long)(await blockers.ExecuteScalarAsync(token))!);
-            return new Session(connection, tx, evidence, id, report, reviewer, processing, storage, state, count, corrections, validations, runs);
+            return new Session(connection, tx, evidence, id, report, reviewer, processing, storage, state, count,
+                corrections, validations, runs, owner, journal, revalidateActor, existingTransaction is null);
         }
-        catch { await tx.DisposeAsync(); throw; }
+        catch
+        {
+            if (existingTransaction is null) await tx.DisposeAsync();
+            throw;
+        }
     }
     private sealed class Session(NpgsqlConnection connection, NpgsqlTransaction tx, MrnEvidenceService evidence,
         long id, long report, long reviewer, string processing, string storage, string state, int blockers,
         IReadOnlyList<MrnCorrectionMetadata> corrections, IReadOnlyList<MrnRevalidationRecord> validations,
-        IReadOnlyList<MrnResumeRun> runs) : IMrnWorkflowSession
+        IReadOnlyList<MrnResumeRun> runs, long? owner, FormalMrnWorkJournal? journal,
+        Func<CancellationToken, Task>? revalidateActor, bool ownsTransaction) : IMrnWorkflowSession
     {
         public long ReportId => report; public long ReviewerId => reviewer;
         public string ExceptionStatus => state; public string ProcessingStatus => processing; public string Storage => storage;
         public int Blockers => blockers; public IReadOnlyList<MrnCorrectionMetadata> Corrections => corrections;
         public IReadOnlyList<MrnRevalidationRecord> Validations => validations; public IReadOnlyList<MrnResumeRun> Runs => runs;
-        public Task<MrnEvidence?> EvidenceAsync(CancellationToken token) => evidence.ReadInTransactionAsync(id, connection, tx, token);
+        public Task<MrnEvidence?> EvidenceAsync(CancellationToken token) => evidence.ReadInTransactionAsync(id, connection, tx, token, owner);
         public async Task<bool> PatientMatchesAsync(string mrn, CancellationToken token)
         {
             await using var c = new NpgsqlCommand("""
@@ -159,18 +218,54 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
         }
         public async Task CommitValidationAsync(MrnRevalidationRecord record, CancellationToken token)
         {
+            if (!ownsTransaction) throw new InvalidOperationException();
             if (processing != "MRN_REVIEW_REQUIRED" || state != "FIXED_PENDING_REVALIDATION") throw new MrnWorkflowException(409, "STATE_CONFLICT");
+            if (owner.HasValue)
+            {
+                record = record with { Schema = FormalValidationSchema };
+                if (record.Result.Passed)
+                {
+                    var work = record.Work ?? throw new InvalidDataException();
+                    var eventId = await (journal ?? throw new InvalidOperationException()).AppendAsync(connection, tx,
+                        new(ProtectedFormalMrnWorkStore.Schema, "MRN_QUEUED", work, null), token);
+                    record = record with { Work = null, FormalQueueEventId = eventId };
+                }
+            }
             await AppendAsync(record.Result.Passed ? "MRN_REVALIDATION_PASSED" : "MRN_REVALIDATION_FAILED",
                 JsonSerializer.Serialize(record, MrnCorrectionJson.Options), record.Request.ExpectedCorrectionVersion, token);
             await using var c = new NpgsqlCommand("UPDATE system.exception_queue SET status=@state WHERE exception_id=@id AND report_id=@report AND status='FIXED_PENDING_REVALIDATION'", connection, tx);
             c.Parameters.AddWithValue("state", record.Result.ExceptionStatus); c.Parameters.AddWithValue("id", id); c.Parameters.AddWithValue("report", report);
             if (await c.ExecuteNonQueryAsync(token) != 1) throw new MrnWorkflowException(409, "STATE_CONFLICT");
             if (record.Result.Passed) await ChangeReportAsync("MRN_REVALIDATED", token);
+            if (revalidateActor is not null) await revalidateActor(token);
             await tx.CommitAsync(token);
         }
         public async Task CommitRunAsync(MrnResumeRun run, string target, string? exceptionCode, CancellationToken token)
         {
-            await AppendAsync(run.Status, JsonSerializer.Serialize(run, MrnCorrectionJson.Options), run.Version, token);
+            if (!ownsTransaction) throw new InvalidOperationException();
+            if (owner.HasValue)
+            {
+                if (revalidateActor is not null || journal is null)
+                    throw new InvalidOperationException("Formal publication requires a worker lease.");
+                if (state != "RESOLVED" || (blockers != 0 && exceptionCode is null))
+                    throw new MrnWorkflowException(409, "OTHER_BLOCKING_EXCEPTIONS");
+                var work = MrnResumeService.SelectWork(this);
+                await journal.AppendAsync(connection, tx, new(ProtectedFormalMrnWorkStore.Schema, run.Status, work, run), token);
+                if (target == "PENDING_REVIEW")
+                {
+                    if (run.Status != "MRN_RESUME_PUBLISHED" || string.IsNullOrEmpty(run.ArtifactSha256))
+                        throw new InvalidDataException();
+                    await using var verified = new NpgsqlCommand("""
+                        UPDATE clinical.clinical_report SET deid_status='AUTO_REDACTED_PENDING_REVIEW'
+                        WHERE report_id=@report AND uploaded_by=@owner AND NOT is_deleted
+                        """, connection, tx);
+                    verified.Parameters.AddWithValue("report", report);
+                    verified.Parameters.AddWithValue("owner", owner.Value);
+                    if (await verified.ExecuteNonQueryAsync(token) != 1) throw new InvalidDataException();
+                }
+            }
+            else
+                await AppendAsync(run.Status, JsonSerializer.Serialize(run, MrnCorrectionJson.Options), run.Version, token);
             await ChangeReportAsync(target, token);
             if (exceptionCode is not null)
             {
@@ -185,7 +280,7 @@ if (reviewer <= 0 || (!allowAll && allowed.Length == 0)) return null;
             }
             await tx.CommitAsync(token);
         }
-        public ValueTask DisposeAsync() => tx.DisposeAsync();
+        public ValueTask DisposeAsync() => ownsTransaction ? tx.DisposeAsync() : ValueTask.CompletedTask;
     }
 }
 
@@ -267,15 +362,17 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
 
     public async Task<bool> ProcessAsync(long exceptionId,
         Func<MrnResumeWork, ProtectedMrnCorrection, string, CancellationToken, Task> execute, CancellationToken token,
-        Func<Guid?, CancellationToken, Task>? checkOwner = null)
+        Func<Guid?, CancellationToken, Task>? checkOwner = null,
+        Func<long, CancellationToken, Task<IMrnWorkflowSession?>>? openFormal = null)
     {
         MrnResumeWork? work = null; MrnResumeRun? run = null;
         MrnSourceCheckpoint.SourceLease? lease = null;
+        var open = openFormal ?? repository.OpenAsync;
         Task CheckOwnerAsync() => checkOwner?.Invoke(run?.RunId, token) ?? Task.CompletedTask;
         try
         {
             ProtectedMrnCorrection saved;
-            await using (var session = await repository.OpenAsync(exceptionId, token) ?? throw new InvalidDataException())
+            await using (var session = await open(exceptionId, token) ?? throw new InvalidDataException())
             {
                 if (session.ProcessingStatus is not ("MRN_REVALIDATED" or "MRN_DEID_PROCESSING")) return false;
                 work = SelectWork(session);
@@ -309,7 +406,7 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
                 }
 
                 if (session.ProcessingStatus == "MRN_DEID_PROCESSING" && prior is not null &&
-                    await TryArtifactAsync(work, prior, token) is not null)
+                    await TryArtifactAsync(work, prior, token, openFormal is not null) is not null)
                 {
                     run = prior with { Status = "MRN_RESUME_REATTEMPT", At = clock.GetUtcNow(), Attempt = attempts + 1 };
                 }
@@ -324,7 +421,7 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
             }
             await CheckOwnerAsync();
             var directory = RunDirectory(work, run);
-            if (await TryArtifactAsync(work, run, token) is null)
+            if (await TryArtifactAsync(work, run, token, openFormal is not null) is null)
             {
                 if (Directory.Exists(directory)) throw new InvalidDataException(); // never reuse/overwrite an incomplete attempt
                 Directory.CreateDirectory(directory); PrivateJsonFieldsStore.RestrictAttemptDirectory(directory);
@@ -333,17 +430,17 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
                     await execute(work, saved, directory, executionToken);
                     await PdfOcrWorker.ValidateDeidResultAsync(directory, PageCount(work), executionToken);
                     executionToken.ThrowIfCancellationRequested();
-                    await WriteArtifactAsync(work, run, executionToken);
+                    await WriteArtifactAsync(work, run, executionToken, openFormal is not null);
                 }, token);
             }
             string? artifact = null;
             await WithHeartbeatAsync(run.RunId, checkOwner, async executionToken =>
             {
                 await lease.VerifyAsync(executionToken);
-                artifact = await TryArtifactAsync(work, run, executionToken) ?? throw new InvalidDataException();
+                artifact = await TryArtifactAsync(work, run, executionToken, openFormal is not null) ?? throw new InvalidDataException();
             }, token);
             await CheckOwnerAsync();
-            await using (var publish = await repository.OpenAsync(exceptionId, token) ?? throw new InvalidDataException())
+            await using (var publish = await open(exceptionId, token) ?? throw new InvalidDataException())
             {
                 var currentWork = SelectWork(publish);
                 await ValidateAsync(publish, currentWork, token);
@@ -356,6 +453,7 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
                 await publish.CommitRunAsync(run with { Status = "MRN_RESUME_PUBLISHED", At = clock.GetUtcNow(),
                     ArtifactSha256 = artifact }, "PENDING_REVIEW", null, token);
             }
+            if (openFormal is not null) return true;
             try { await PublishPointerAsync(work, run, token, checkOwner); }
             catch (MrnResumeLeaseLostException) { throw; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -370,7 +468,8 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
         {
             logger.LogWarning("MRN resume report {ReportId} stopped ({Type})", work?.ReportId, e.GetType().Name);
             await CheckOwnerAsync();
-            await using var failed = await repository.OpenAsync(exceptionId, token);
+            if (openFormal is not null && (work is null || run is null)) return false;
+            await using var failed = await open(exceptionId, token);
             if (failed is null || failed.ProcessingStatus is not ("MRN_REVALIDATED" or "MRN_DEID_PROCESSING")) return false;
             if (run is not null && LatestRun(failed, work!)?.RunId != run.RunId) return false; // old executions cannot change new state
             var blocked = run is null || e is MrnWorkflowException;
@@ -471,23 +570,64 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
         if (starts.Select(r => r.Sequence).Distinct().Count() != starts.Length) throw new InvalidDataException();
         return starts.OrderByDescending(r => r.Sequence).FirstOrDefault();
     }
+
+    internal sealed record FormalPublication(string Directory, Guid OcrAttemptId, Guid RunId,
+        DateTimeOffset PublishedAt, string FieldsSha256, string ManifestSha256);
+
+    internal async Task<FormalPublication> ResolveFormalPublicationAsync(NpgsqlConnection connection, long exceptionId,
+        long owner, FormalMrnWorkJournal journal, CancellationToken token, NpgsqlTransaction? existingTransaction = null)
+    {
+        if (repository is not MrnWorkflowRepository formal) throw new InvalidDataException();
+        await using var session = await formal.OpenFormalWorkerAsync(connection, exceptionId, owner, journal, token, existingTransaction)
+            ?? throw new InvalidDataException();
+        if (session.ProcessingStatus != "PENDING_REVIEW") throw new InvalidDataException();
+        var work = SelectWork(session);
+        await ValidateAsync(session, work, token);
+        var latest = LatestRun(session, work) ?? throw new InvalidDataException();
+        var published = session.Runs.SingleOrDefault(run => run.RunId == latest.RunId &&
+            run.JobId == work.JobId && run.Status == "MRN_RESUME_PUBLISHED") ?? throw new InvalidDataException();
+        var digest = await TryArtifactAsync(work, published, token, formal: true);
+        if (digest is null || digest != published.ArtifactSha256) throw new InvalidDataException();
+        var directory = RunDirectory(work, published);
+        var manifestPath = Path.Combine(directory, "resume-artifact.json");
+        var bytes = await File.ReadAllBytesAsync(checkpoint.Resolve(
+            Path.GetRelativePath(environment.ContentRootPath, manifestPath)), token);
+        if (Convert.ToHexString(SHA256.HashData(bytes)) != digest) throw new InvalidDataException();
+        var manifest = JsonSerializer.Deserialize<Artifact>(bytes, MrnCorrectionJson.Options)
+            ?? throw new InvalidDataException();
+        var fields = manifest.Files.Single(file => file.RelativePath == ReviewService.FormalFieldsFilename);
+        var deid = manifest.Files.Single(file => file.RelativePath == "result_deidentified.json");
+        return new(directory, work.OcrAttemptId, published.RunId, published.At, fields.Sha256, deid.Sha256);
+    }
     private string RunDirectory(MrnResumeWork work, MrnResumeRun run) => Path.Combine(environment.ContentRootPath,
         "PrivateUploads", "ocr", work.ReportId.ToString(CultureInfo.InvariantCulture), work.OcrAttemptId.ToString("N"), "deid", run.RunId.ToString("N"));
     private static int PageCount(MrnResumeWork work) => work.Files.Count(f => f.RelativePath.StartsWith(
         $"PrivateUploads/ocr/{work.ReportId}/{work.OcrAttemptId:N}/pages/", StringComparison.Ordinal));
     private sealed record Artifact(string Schema, Guid JobId, Guid RunId, IReadOnlyList<MrnSourceFile> Files);
-    private async Task WriteArtifactAsync(MrnResumeWork work, MrnResumeRun run, CancellationToken token)
+    private async Task WriteArtifactAsync(MrnResumeWork work, MrnResumeRun run, CancellationToken token, bool durable)
     {
         var dir = RunDirectory(work, run);
         var names = new List<string> { "result_deidentified.json" };
+        if (durable) names.Add(ReviewService.FormalFieldsFilename);
         for (var i = 1; i <= PageCount(work); i++) names.Add($"result_deidentified_pages/page_{i:D3}.png");
         var files = new List<MrnSourceFile>();
         foreach (var name in names)
-        { await using var file = File.OpenRead(Path.Combine(dir, name)); files.Add(new(name, Convert.ToHexString(await SHA256.HashDataAsync(file, token)))); }
+        {
+            await using var file = durable
+                ? new FileStream(Path.Combine(dir, name), FileMode.Open, FileAccess.ReadWrite, FileShare.Read)
+                : File.OpenRead(Path.Combine(dir, name));
+            if (durable) file.Flush(flushToDisk: true);
+            files.Add(new(name, Convert.ToHexString(await SHA256.HashDataAsync(file, token))));
+        }
         await using var output = new FileStream(Path.Combine(dir, "resume-artifact.json"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await JsonSerializer.SerializeAsync(output, new Artifact("mrn_resume_artifact/v1", work.JobId, run.RunId, files), MrnCorrectionJson.Options, token);
+        if (durable)
+        {
+            await output.FlushAsync(token);
+            output.Flush(flushToDisk: true);
+        }
     }
-    private async Task<string?> TryArtifactAsync(MrnResumeWork work, MrnResumeRun run, CancellationToken token)
+    private async Task<string?> TryArtifactAsync(MrnResumeWork work, MrnResumeRun run, CancellationToken token, bool formal = false)
     {
         try
         {
@@ -496,6 +636,7 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
             var bytes = await File.ReadAllBytesAsync(file, token);
             var artifact = JsonSerializer.Deserialize<Artifact>(bytes, MrnCorrectionJson.Options) ?? throw new InvalidDataException();
             var expected = new HashSet<string> { "result_deidentified.json" };
+            if (formal) expected.Add(ReviewService.FormalFieldsFilename);
             for (var i = 1; i <= PageCount(work); i++) expected.Add($"result_deidentified_pages/page_{i:D3}.png");
             if (artifact.Schema != "mrn_resume_artifact/v1" || artifact.JobId != work.JobId || artifact.RunId != run.RunId ||
                 artifact.Files.Count != expected.Count || !artifact.Files.Select(f => f.RelativePath).ToHashSet().SetEquals(expected)) throw new InvalidDataException();

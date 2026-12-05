@@ -2,8 +2,7 @@
 @implements IAsyncDisposable
 @using ImagingAI.Web.Services.Api
 @inject IUploadService UploadService
-@inject ICaseService CaseService
-@inject IAuthService Auth
+@inject IServiceProvider Services
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
 @inject IDialogService DialogService
@@ -324,7 +323,15 @@
     private Task? _issueLoop;
     private IDialogReference? _issueDialog;
 
-    private string UserName => Auth.CurrentUser?.DisplayName ?? Auth.GetDemoUser(UserRole.Reviewer).DisplayName;
+    private ApiUploadService? FormalUpload => UploadService as ApiUploadService;
+    private ICaseService MockCases => Services.GetRequiredService<ICaseService>();
+    private string UserName => FormalUpload is not null ? string.Empty : MockUserName();
+
+    private string MockUserName()
+    {
+        var auth = Services.GetRequiredService<IAuthService>();
+        return auth.CurrentUser?.DisplayName ?? auth.GetDemoUser(UserRole.MEDICAL_REVIEWER).DisplayName;
+    }
 
     private IEnumerable<string> AllReportTypeOptions =>
         new[] { "自動辨識" }.Concat(_dynamicReportTypes).Distinct(StringComparer.Ordinal);
@@ -332,6 +339,19 @@
     protected override async Task OnInitializedAsync()
     {
         UploadService.JobChanged += OnJobChanged;
+        if (FormalUpload is null)
+            await InitializeUploadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || FormalUpload is null) return;
+        await InitializeUploadAsync();
+        if (!_disposed) StateHasChanged();
+    }
+
+    private async Task InitializeUploadAsync()
+    {
         await LoadReportTypesAsync();
         await LoadJobsAsync();
         _tracked = _jobs.FirstOrDefault(j => j.State == UploadJobState.Running) ?? _jobs.FirstOrDefault();
@@ -356,8 +376,29 @@
                     (progress.Status == CaseStatus.Processing || IsFailed(progress))).ToArray();
                 foreach (var job in jobs)
                 {
-                    var progress = await CaseService.GetCaseProgressAsync(job.CaseId, token);
+                    CaseRecord? progress;
+                    try
+                    {
+                        progress = FormalUpload is { } formal
+                            ? await formal.GetProgressAsync(job, token)
+                            : await MockCases.GetCaseProgressAsync(job.CaseId, token);
+                    }
+                    catch (HttpRequestException error) when (FormalUpload is not null && error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    {
+                        ClearFormalSession();
+                        return;
+                    }
+                    catch (Exception error) when (FormalUpload is not null && error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException)
+                    {
+                        continue;
+                    }
                     token.ThrowIfCancellationRequested();
+                    if (progress is null && FormalUpload is not null)
+                    {
+                        _jobs.Remove(job);
+                        if (_tracked == job) _tracked = _jobs.FirstOrDefault();
+                        StateHasChanged();
+                    }
                     if (progress is not null)
                     {
                         var previous = job.CaseProgress;
@@ -436,8 +477,34 @@
 
     private async Task LoadReportTypesAsync()
     {
-        var types = await CaseService.GetReportTypesAsync();
-        _dynamicReportTypes = types.ToList();
+        try
+        {
+            var types = FormalUpload is { } formal
+                ? await formal.GetReportTypesAsync(_progressCancellation.Token)
+                : await MockCases.GetReportTypesAsync();
+            _dynamicReportTypes = types.ToList();
+        }
+        catch (HttpRequestException error) when (FormalUpload is not null && error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+        {
+            ClearFormalSession();
+        }
+        catch (Exception error) when (FormalUpload is not null && error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException)
+        {
+            Snackbar.Add("無法載入報告類型，請重新整理後再試。", Severity.Error);
+        }
+    }
+
+    private void ClearFormalSession()
+    {
+        _progressCancellation.Cancel();
+        _issueDialog?.Close();
+        _pendingIssues.Clear();
+        _jobs.Clear();
+        _selectedFiles.Clear();
+        _tracked = null;
+        _conflictInfo = null;
+        _mrn = string.Empty;
+        Navigation.NavigateTo("/login", forceLoad: true);
     }
 
     private void ToggleReportTypeMenu() => _reportTypeOpen = !_reportTypeOpen;
@@ -552,9 +619,18 @@
                 conflict.ExistingMedicalRecordNumber,
                 conflict.UploadedAt);
         }
+        catch (HttpRequestException error) when (FormalUpload is not null && error.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            ClearFormalSession();
+        }
         catch (HttpRequestException error) when (error.StatusCode.HasValue)
         {
             Snackbar.Add(error.Message, Severity.Error);
+        }
+        catch (Exception error) when (FormalUpload is not null &&
+            error is HttpRequestException or OperationCanceledException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException)
+        {
+            Snackbar.Add("未能確認上傳結果。請保留已顯示的任務，核對病例狀態後再決定是否重送。", Severity.Error);
         }
         catch (HttpRequestException)
         {

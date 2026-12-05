@@ -23,6 +23,8 @@ public sealed class ExtractedField
     /// <summary>欄位下方的說明，例如「0.97・第 1 頁」。</summary>
     public string Hint { get; init; } = string.Empty;
 
+    public IReadOnlyList<ReviewSourceCandidate> Sources { get; init; } = [];
+
     /// <summary>說明是否為正面訊息（綠字），例如「與上傳者輸入一致」。</summary>
     public bool HintPositive { get; init; }
 
@@ -35,6 +37,9 @@ public sealed class ExtractedField
     /// <summary>是否佔滿整列（文字區塊）。</summary>
     public bool Wide => Kind == FieldKind.TextArea;
 }
+
+public sealed record ReviewSourceCandidate(string Source, int Page, string BlockId,
+    IReadOnlyList<int> Bbox, double Confidence);
 
 public enum Significance
 {
@@ -99,6 +104,9 @@ public sealed record DocPage(int Number, IReadOnlyList<DocLine> Lines);
 /// <summary>待覆核頁面所需的完整資料。</summary>
 public sealed class CaseReviewDetail
 {
+    public string? PublicationVersion { get; init; }
+    public string? FieldSourceVersion { get; init; }
+    public Guid OcrAttemptId { get; init; }
     public required string CaseId { get; init; }
 
     public required string MaskedMrn { get; init; }
@@ -143,4 +151,5 @@ public sealed class CaseReviewDetail
     public DateTime? LastFhirSubmitAt { get; set; }
 
     public string Comment { get; set; } = string.Empty;
+    public bool DraftSourceConflict { get; init; }
 }

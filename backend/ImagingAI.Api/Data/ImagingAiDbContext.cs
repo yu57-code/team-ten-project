@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using ImagingAI.Api.Models.Database;
 using Microsoft.EntityFrameworkCore;
@@ -513,8 +513,18 @@ public partial class ImagingAiDbContext : DbContext
         {
             entity.HasKey(e => e.UserId).HasName("user_account_pkey");
 
-            entity.ToTable("user_account", "system");
+            entity.ToTable("user_account", "system", table =>
+            {
+                table.HasCheckConstraint("ck_user_account_distinct_roles",
+                    "secondary_role_id IS NULL OR secondary_role_id <> role_id");
+                table.HasCheckConstraint("ck_user_account_email_nonblank",
+                    "email IS NULL OR (length(email) > 0 AND email !~ '[[:space:][:cntrl:]]')");
+                table.HasCheckConstraint("ck_user_account_email_verified_requires_email",
+                    "email_verified_at IS NULL OR email IS NOT NULL");
+                table.HasCheckConstraint("ck_user_account_auth_version_positive", "auth_version > 0");
+            });
 
+            // The normalized unique username index is managed by the PostgreSQL schema scripts.
             entity.HasIndex(e => e.Username, "user_account_username_key").IsUnique();
 
             entity.Property(e => e.UserId).HasColumnName("user_id");
@@ -524,8 +534,38 @@ public partial class ImagingAiDbContext : DbContext
             entity.Property(e => e.IsActive)
                 .HasDefaultValue(true)
                 .HasColumnName("is_active");
+            // The partial unique index on lower(email) is managed by the PostgreSQL schema scripts.
+            entity.Property(e => e.Email)
+                .HasMaxLength(254)
+                .HasColumnType("character varying(254)")
+                .HasColumnName("email");
+            entity.Property(e => e.EmailVerifiedAt)
+                .HasColumnType("timestamp with time zone")
+                .HasColumnName("email_verified_at");
+            entity.Property(e => e.DisplayName)
+                .HasMaxLength(100)
+                .HasColumnType("character varying(100)")
+                .HasColumnName("display_name");
+            entity.Property(e => e.LastLoginAt)
+                .HasColumnType("timestamp with time zone")
+                .HasColumnName("last_login_at");
+            entity.Property(e => e.AuthVersion)
+                .HasColumnType("bigint")
+                .HasDefaultValue(1L)
+                .HasColumnName("auth_version");
+            entity.Property(e => e.DevelopmentAdmitted)
+                .HasColumnType("boolean")
+                .HasDefaultValue(false)
+                .HasColumnName("development_admitted");
+            entity.Property(e => e.PasswordInitialized)
+                .HasColumnType("boolean")
+                .HasDefaultValue(false)
+                .HasColumnName("password_initialized");
             entity.Property(e => e.PasswordHash).HasColumnName("password_hash");
             entity.Property(e => e.RoleId).HasColumnName("role_id");
+            entity.Property(e => e.SecondaryRoleId)
+                .HasColumnType("bigint")
+                .HasColumnName("secondary_role_id");
             entity.Property(e => e.Username)
                 .HasMaxLength(100)
                 .HasColumnName("username");
@@ -534,6 +574,11 @@ public partial class ImagingAiDbContext : DbContext
                 .HasForeignKey(d => d.RoleId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("fk_user_role");
+
+            entity.HasOne(d => d.SecondaryRole).WithMany()
+                .HasForeignKey(d => d.SecondaryRoleId)
+                .OnDelete(DeleteBehavior.ClientNoAction)
+                .HasConstraintName("fk_user_secondary_role");
         });
 
         OnModelCreatingPartial(modelBuilder);

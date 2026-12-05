@@ -4,33 +4,143 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using ImagingAI.Web.Models;
 using ImagingAI.Web.Services.Interfaces;
-using ImagingAI.Web.Services.Mock;
+using Microsoft.JSInterop;
 
 namespace ImagingAI.Web.Services.Api;
 
-public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback) : ICaseService
+public sealed class ApiCaseService(HttpClient http) : ICaseService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         Converters = { new JsonStringEnumConverter() }
     };
 
-    public async Task<IReadOnlyList<CaseRecord>> GetCasesAsync()
+    internal sealed class ReviewerDashboard(IJSRuntime js, ILogger<ReviewerDashboard> logger)
     {
-        try
+        internal sealed record Page(IReadOnlyList<CaseRecord> Items, string? NextCursor);
+        private sealed record BrowserResponse(int Status, string Body);
+
+        internal Task<Page> GetPageAsync(string search, string filter, string? cursor, CancellationToken token)
         {
-            var items = await http.GetFromJsonAsync<List<CaseRecord>>("api/dashboard/cases", JsonOptions);
-            if (items is not null)
-            {
-                return items;
-            }
-        }
-        catch
-        {
-            // 後端暫未連線或端點尚未就緒時退回本地備援
+            var path = $"/api/dashboard/cases?search={Uri.EscapeDataString(search)}&filter={Uri.EscapeDataString(filter)}";
+            if (cursor is not null) path += "&cursor=" + Uri.EscapeDataString(cursor);
+            return ReadAsync<Page>(path, token);
         }
 
-        return await mockFallback.GetCasesAsync();
+        internal Task<DashboardStats> GetStatsAsync(CancellationToken token) =>
+            ReadAsync<DashboardStats>("/api/dashboard/stats", token);
+
+        internal Task<IReadOnlyList<PendingReviewSummary>> GetReviewSummariesAsync(CancellationToken token) =>
+            ReadAsync<IReadOnlyList<PendingReviewSummary>>("/api/ocr/reviews/pending-summaries", token);
+
+        internal async Task<CaseReviewDetail?> GetReviewDetailAsync(string id, CancellationToken token)
+        {
+            try { return await ReadAsync<CaseReviewDetail>("/api/ocr/reviews/" + Uri.EscapeDataString(id), token); }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound) { return null; }
+        }
+
+        internal Task<OperationResult> SaveReviewerDraftAsync(CaseReviewDetail detail, CancellationToken token) =>
+            WriteReviewAsync(detail.CaseId, "draft", "PUT", new { detail }, token);
+
+        internal Task<OperationResult> SubmitReviewerAsync(CaseReviewDetail detail, CancellationToken token) =>
+            WriteReviewAsync(detail.CaseId, "submit", "POST", new { detail }, token);
+
+        internal Task<OperationResult> ReturnReviewerAsync(CaseReviewDetail detail, string reason, CancellationToken token) =>
+            WriteReviewAsync(detail.CaseId, "return", "POST", new
+            {
+                reason, expectedVersion = detail.Version, publicationVersion = detail.PublicationVersion ?? string.Empty
+            }, token);
+
+        internal async Task<CaseRecord?> GetCaseAsync(string id, CancellationToken token)
+        {
+            try { return await ReadAsync<CaseRecord>("/api/dashboard/cases/" + Uri.EscapeDataString(id), token); }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound) { return null; }
+        }
+
+        private async Task<T> ReadAsync<T>(string path, CancellationToken token)
+        {
+            await using var module = await js.InvokeAsync<IJSObjectReference>("import", token, "./js/reviewerDashboard.js");
+            var id = Guid.NewGuid().ToString("N");
+            BrowserResponse response;
+            try
+            {
+                response = await module.InvokeAsync<BrowserResponse>("read", token, id, path);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                try { await module.InvokeVoidAsync("cancel", id); }
+                catch (JSDisconnectedException) { }
+                throw;
+            }
+            if (response.Status != 200)
+                throw new HttpRequestException("無法讀取病例總覽。", null, (HttpStatusCode)response.Status);
+            return JsonSerializer.Deserialize<T>(response.Body, JsonOptions)
+                ?? throw new InvalidDataException("Dashboard response is missing.");
+        }
+
+        private async Task<OperationResult> WriteReviewAsync<T>(string caseId, string action, string method,
+            T request, CancellationToken token)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            var diagnostic = action is "draft" or "submit";
+            var stage = "module-import";
+            try
+            {
+                if (diagnostic) logger.LogInformation("ReviewDiag {Action} {DiagnosticId} started", action, id);
+                await using var module = await js.InvokeAsync<IJSObjectReference>("import", token, "./js/reviewerDashboard.js");
+                stage = "js-interop";
+                BrowserResponse response;
+                try { response = await module.InvokeAsync<BrowserResponse>("writeReview", token, id, caseId, action, method, request); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    try { await module.InvokeVoidAsync("cancel", id); }
+                    catch (JSDisconnectedException) { }
+                    throw;
+                }
+                if (diagnostic) logger.LogInformation("ReviewDiag {Action} {DiagnosticId} HTTP {Status}", action, id, response.Status);
+                if (response.Status is 401 or 403)
+                    return OperationResult.Fail("登入或安全驗證已失效，請重新登入後再試。");
+                if (response.Status is not (200 or 409))
+                    return OperationResult.Fail(response.Status switch
+                    {
+                        400 => "覆核請求格式不符（HTTP 400）。",
+                        404 or 405 => $"覆核端點無法使用（HTTP {response.Status}）。",
+                        503 => "覆核服務暫時無法處理（HTTP 503）。請先確認病例或草稿狀態。",
+                        _ => $"覆核操作未取得成功回應（HTTP {response.Status}）。請先確認病例或草稿狀態。"
+                    });
+                stage = "response-json";
+                var result = JsonSerializer.Deserialize<OperationResult>(response.Body, JsonOptions);
+                if (diagnostic) logger.LogInformation("ReviewDiag {Action} {DiagnosticId} JSON parsed", action, id);
+                return result is not null && !string.IsNullOrWhiteSpace(result.Message)
+                    && result.Succeeded == (response.Status == 200)
+                    ? result
+                    : OperationResult.Fail($"覆核回應格式不符（HTTP {response.Status}）。請先確認病例或草稿狀態。");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error) when (error is JSException or JsonException or InvalidDataException)
+            {
+                if (diagnostic) logger.LogWarning("ReviewDiag {Action} {DiagnosticId} {Stage} failed ({Type})",
+                    action, id, stage, error.GetType().Name);
+                return OperationResult.Fail("無法完成覆核操作，請重新載入病例後再試。");
+            }
+        }
+    }
+
+    public async Task<IReadOnlyList<CaseRecord>> GetCasesAsync()
+    {
+        var rows = new List<CaseRecord>();
+        string? cursor = null;
+        do
+        {
+            var url = cursor is null ? "api/dashboard/cases" : "api/dashboard/cases?cursor=" + Uri.EscapeDataString(cursor);
+            var body = await http.GetFromJsonAsync<JsonElement>(url, JsonOptions);
+            if (body.ValueKind == JsonValueKind.Array)
+                return body.Deserialize<List<CaseRecord>>(JsonOptions) ?? throw new InvalidDataException();
+            var page = body.Deserialize<ReviewerDashboard.Page>(JsonOptions) ?? throw new InvalidDataException();
+            rows.AddRange(page.Items);
+            cursor = page.NextCursor;
+        } while (cursor is not null);
+        return rows;
     }
 
     public async Task<CaseRecord?> GetCaseProgressAsync(string caseId, CancellationToken token)
@@ -50,26 +160,14 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
 
     public async Task<DashboardStats> GetDashboardStatsAsync(string currentUserName)
     {
-        try
-        {
-            var url = $"api/dashboard/stats?userName={Uri.EscapeDataString(currentUserName ?? string.Empty)}";
-            var stats = await http.GetFromJsonAsync<DashboardStats>(url, JsonOptions);
-            if (stats is not null)
-            {
-                return stats;
-            }
-        }
-        catch
-        {
-            // 後端暫未連線或端點尚未就緒時退回本地備援
-        }
-
-        return await mockFallback.GetDashboardStatsAsync(currentUserName ?? string.Empty);
+        var url = $"api/dashboard/stats?userName={Uri.EscapeDataString(currentUserName ?? string.Empty)}";
+        return await http.GetFromJsonAsync<DashboardStats>(url, JsonOptions)
+            ?? throw new InvalidDataException("Dashboard statistics response is missing.");
     }
 
     public async Task<IReadOnlyList<string>> GetPendingReviewIdsAsync()
     {
-        var ids = await http.GetFromJsonAsync<List<string>>("api/reviews/pending-ids", JsonOptions);
+        var ids = await http.GetFromJsonAsync<List<string>>("api/ocr/reviews/pending-ids", JsonOptions);
         return ids ?? [];
     }
 
@@ -77,7 +175,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     {
         try
         {
-            var items = await http.GetFromJsonAsync<List<PendingReviewSummary>>("api/reviews/pending-summaries", JsonOptions);
+            var items = await http.GetFromJsonAsync<List<PendingReviewSummary>>("api/ocr/reviews/pending-summaries", JsonOptions);
             if (items is not null)
             {
                 return items;
@@ -94,7 +192,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
 
     public async Task<IReadOnlyList<ArchivedCaseViewModel>> GetCompletedStructuredCasesAsync()
     {
-        var items = await http.GetFromJsonAsync<List<ArchivedCaseViewModel>>("api/reviews/completed", JsonOptions);
+        var items = await http.GetFromJsonAsync<List<ArchivedCaseViewModel>>("api/ocr/reviews/completed", JsonOptions);
         return items ?? [];
     }
 
@@ -102,7 +200,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     {
         try
         {
-            var types = await http.GetFromJsonAsync<List<string>>("api/reviews/report-types", JsonOptions);
+            var types = await http.GetFromJsonAsync<List<string>>("api/ocr/reviews/report-types", JsonOptions);
             if (types is { Count: > 0 })
             {
                 return types;
@@ -125,8 +223,8 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     public async Task<CaseReviewDetail?> GetReviewAsync(string? caseId)
     {
         var url = string.IsNullOrWhiteSpace(caseId)
-            ? "api/reviews/next"
-            : $"api/reviews/{Uri.EscapeDataString(caseId)}";
+            ? "api/ocr/reviews/next"
+            : $"api/ocr/reviews/{Uri.EscapeDataString(caseId)}";
 
         using var response = await http.GetAsync(url);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -142,7 +240,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     {
         var payload = new { Detail = detail, ReviewerName = reviewer };
         using var response = await http.PutAsJsonAsync(
-            $"api/reviews/{Uri.EscapeDataString(detail.CaseId)}/draft",
+            $"api/ocr/reviews/{Uri.EscapeDataString(detail.CaseId)}/draft",
             payload,
             JsonOptions);
 
@@ -153,7 +251,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     {
         var payload = new { Detail = detail, ReviewerName = reviewer };
         using var response = await http.PostAsJsonAsync(
-            $"api/reviews/{Uri.EscapeDataString(detail.CaseId)}/submit",
+            $"api/ocr/reviews/{Uri.EscapeDataString(detail.CaseId)}/submit",
             payload,
             JsonOptions);
 
@@ -164,7 +262,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
     {
         var payload = new { Reason = reason, ReviewerName = reviewer };
         using var response = await http.PostAsJsonAsync(
-            $"api/reviews/{Uri.EscapeDataString(caseId)}/return",
+            $"api/ocr/reviews/{Uri.EscapeDataString(caseId)}/return",
             payload,
             JsonOptions);
 
@@ -173,7 +271,7 @@ public sealed class ApiCaseService(HttpClient http, MockCaseService mockFallback
 
     public async Task<string> ExportFhirBundleAsync(string caseId)
     {
-        using var response = await http.GetAsync($"api/reviews/{Uri.EscapeDataString(caseId)}/fhir");
+        using var response = await http.GetAsync($"api/ocr/reviews/{Uri.EscapeDataString(caseId)}/fhir");
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return "{}";

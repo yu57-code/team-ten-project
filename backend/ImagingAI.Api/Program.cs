@@ -1,56 +1,84 @@
-using Microsoft.OpenApi.Models;
-using System.Text;
-using System.Text.RegularExpressions;
+
 using Microsoft.EntityFrameworkCore;
 using ImagingAI.Api.Data;
 using Microsoft.AspNetCore.DataProtection;
 using System.Text.Json.Serialization;
 using ImagingAI.Api.Services;
+using ImagingAI.Api.Auth;
+using ImagingAI.Api.Controllers;
+using ImagingAI.Api.Services.AdminUsers;
 
 var builder = WebApplication.CreateBuilder(args);
+
 builder.Services.AddDataProtection();
 if (builder.Environment.IsDevelopment() && builder.Configuration.GetValue<bool>("Ocr:Enabled"))
 {
     builder.Services.AddSingleton<IExtractedFieldsStore, PrivateJsonFieldsStore>();
     builder.Services.AddHostedService<PdfOcrWorker>();
 }
+
 builder.Services.AddDbContext<ImagingAiDbContext>(options =>
     options.UseNpgsql(
         builder.Configuration.GetConnectionString("DefaultConnection")
     )
 );
+
 // ==========================================
 // 1. 註冊服務
 // ==========================================
 
 // Controller 註冊
-// 新增：Enum 使用文字格式傳送
-
-builder.Services.AddControllers()
+// Enum 使用文字格式傳送
+var mvc = builder.Services.AddControllers()
     .AddJsonOptions(options =>
     {
         options.JsonSerializerOptions.Converters.Add(
             new JsonStringEnumConverter());
     });
-
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddScoped<ReviewService>();
-builder.Services.AddScoped<DashboardService>();
-builder.Services.AddScoped<AuditService>();
-
-// Swagger 設定（保留原本設定）
-builder.Services.AddSwaggerGen(options =>
+var developmentAuthEnabled = AuthRegistration.AddDevelopmentAuth(mvc, builder.Environment, builder.Configuration);
+if (developmentAuthEnabled && builder.Configuration.GetValue<bool>(LoginActivityWriter.EnableKey))
+    builder.Services.AddScoped<LoginActivityWriter>();
+var initializationEnabled = developmentAuthEnabled && builder.Configuration.GetValue<bool>(AccountInitializationEndpoints.EnableKey);
+if (initializationEnabled)
 {
-    options.SwaggerDoc("v1", new OpenApiInfo
-    {
-        Title = "ImagingAI.Api",
-        Version = "v1",
-        Description = "影像病例結構化平台 Web API"
-    });
-});
+    builder.Services.AddSingleton<AccountInitializationAntiforgery>();
+    builder.Services.AddSingleton<AccountInitializationService.Flows>();
+    builder.Services.AddSingleton<AccountInitializationService.DeliveryQueue>();
+    builder.Services.AddHostedService(services => services.GetRequiredService<AccountInitializationService.DeliveryQueue>());
+    builder.Services.AddScoped<AccountInitializationService>();
+}
+using var adminReadTag = developmentAuthEnabled ? AdminUserEntityTag.FromConfiguration(builder.Configuration) : null;
+var adminWritesEnabled = adminReadTag is not null && builder.Configuration.GetValue<bool>(AdminUserWriteEndpoints.EnableKey);
+if (adminWritesEnabled)
+{
+    builder.Services.AddSingleton<AdminUserWriteEndpoints.CreateIntents>();
+    builder.Services.AddScoped<AdminUserStepUpStore>();
+    builder.Services.AddScoped<AdminUserCreateService>();
+    builder.Services.AddScoped<AdminUserWriteService>();
+}
+if (developmentAuthEnabled)
+{
+    builder.Services.AddSystemAdminAuthorization();
+    builder.Services.AddSingleton<AdminSessionAntiforgery>();
+    builder.Services.AddMedicalReviewerAuthorization();
+    builder.Services.AddSingleton<ReviewerSessionAntiforgery>();
+    builder.Services.AddScoped<ReviewerCaseScope>();
+    builder.Services.AddScoped<ReviewerStructuredOutputService>();
+    builder.Services.AddScoped<ReviewerActivityService>();
+    builder.Services.AddScoped<UploadCsrfFilter>();
+}
+if (adminReadTag is not null)
+{
+    builder.Services.AddSingleton(adminReadTag);
+    builder.Services.AddScoped<IAdminUserReadStore, EfAdminUserReadStore>();
+    builder.Services.AddAdminReadAuthorizationResponses();
+}
+
+
+
 
 // ==========================================
-// 新增：異常佇列服務
+// 異常佇列服務（保留 Mock）
 // ==========================================
 
 // 每個請求使用 Scoped DbContext 讀取 PostgreSQL 異常佇列。
@@ -64,107 +92,47 @@ builder.Services.AddScoped<IMrnWorkflowRepository, MrnWorkflowRepository>();
 builder.Services.AddScoped<MrnSourceCheckpoint>();
 builder.Services.AddScoped<MrnRevalidationService>();
 builder.Services.AddScoped<MrnResumeService>();
+builder.Services.AddScoped<ProtectedFormalMrnWorkStore>();
+builder.Services.AddScoped<FormalMrnWorkJournal>();
+
+// ==========================================
+// 新增：待覆核 API 服務
+// ==========================================
+
+// Scoped：使用 EF Core DbContext 查詢 PostgreSQL
+builder.Services.AddScoped<ReviewService>();
+builder.Services.AddScoped<OcrReviewService>();
+builder.Services.AddScoped<DashboardService>();
+builder.Services.AddScoped<AuditService>();
 
 // ==========================================
 // 2. 建立應用程式
 // ==========================================
 
 var app = builder.Build();
-LocalReviewAccess.Install(app);
 
-// ==========================================
-// 3. Swagger 設定
-// ==========================================
+app.UseRouting();
+app.UseApiSecurityBoundary(developmentAuthEnabled);
+app.UseDevelopmentAuthBoundary(developmentAuthEnabled);
 
-if (app.Environment.IsDevelopment())
-{
-    // 保留原本 Swagger JSON 版本相容性處理
-    app.Use(async (context, next) =>
-    {
-        if (!context.Request.Path.Equals(
-                "/swagger/v1/swagger.json",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            await next();
-            return;
-        }
-
-        var originalBody = context.Response.Body;
-
-        using var memoryStream = new MemoryStream();
-
-        context.Response.Body = memoryStream;
-
-        try
-        {
-            await next();
-
-            memoryStream.Position = 0;
-
-            if (context.Response.StatusCode == 200)
-            {
-                using var reader = new StreamReader(
-                    memoryStream,
-                    Encoding.UTF8,
-                    leaveOpen: true);
-
-                var json = await reader.ReadToEndAsync();
-
-                // 僅修改文件最外層的 OpenAPI 版本欄位
-                json = Regex.Replace(
-                    json,
-                    "^([\\s\\S]*?\"openapi\"\\s*:\\s*)\"3\\.0\\.4\"",
-                    "$1\"3.0.1\"",
-                    RegexOptions.None,
-                    TimeSpan.FromSeconds(1));
-
-                var bytes = Encoding.UTF8.GetBytes(json);
-
-                context.Response.Body = originalBody;
-                context.Response.ContentLength = bytes.Length;
-
-                await context.Response.Body.WriteAsync(bytes);
-            }
-            else
-            {
-                context.Response.Body = originalBody;
-                memoryStream.Position = 0;
-                await memoryStream.CopyToAsync(originalBody);
-            }
-        }
-        finally
-        {
-            context.Response.Body = originalBody;
-        }
-    });
-
-    app.UseSwagger();
-
-    app.UseSwaggerUI(options =>
-    {
-        options.SwaggerEndpoint(
-            "/swagger/v1/swagger.json",
-            "ImagingAI API v1"
-        );
-
-        options.DocumentTitle =
-            "ImagingAI API Documentation";
-    });
-}
-
-// ==========================================
-// 4. HTTP Middleware
-// ==========================================
-
-app.UseHttpsRedirection();
+if (developmentAuthEnabled)
+    app.UseAuthentication();
 
 app.UseAuthorization();
 
-// ==========================================
-// 5. Controller 路由
-// ==========================================
-
 app.MapControllers();
+if (developmentAuthEnabled)
+{
+    app.MapReviewerSecurity();
+    app.MapReviewerStructuredOutputs();
+    app.MapReviewerActivity();
+}
+if (adminReadTag is not null)
+    app.MapAdminUserReads();
+if (adminWritesEnabled)
+    app.MapAdminUserWrites();
+if (initializationEnabled)
+    app.MapAccountInitialization();
 
 // ==========================================
 // 6. 啟動 API

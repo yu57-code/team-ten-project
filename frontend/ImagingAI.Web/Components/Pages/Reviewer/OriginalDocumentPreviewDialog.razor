@@ -1,7 +1,8 @@
 @using ImagingAI.Web.Services.Api
 @using Microsoft.JSInterop
 @implements IAsyncDisposable
-@inject ApiExceptionService PreviewApi
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
 @inject IJSRuntime JS
 @inject ILogger<OriginalDocumentPreviewDialog> Logger
 
@@ -99,6 +100,9 @@
     [Parameter]
     public MrnEvidence? MrnEvidence { get; set; }
 
+    private sealed record BrowserPreview(int Status, string? Url, bool IsPdf);
+    private readonly string _previewRequest = Guid.NewGuid().ToString("N");
+    private bool IsFormal => Services.GetService<ApiExceptionService.ReviewerQueue>() is not null;
     private readonly CancellationTokenSource _lifetime = new();
     private string? _previewUrl;
     private string? _error;
@@ -115,19 +119,33 @@
         {
             await using var module = await JS.InvokeAsync<IJSObjectReference>("import", token, "./js/original-preview.js");
             stage = "api-request";
-            using var response = await PreviewApi.GetOriginalFileAsync(ExceptionId, token);
+            if (IsFormal)
+            {
+                var result = await module.InvokeAsync<BrowserPreview>("fetchReviewerPreview", _previewRequest, ExceptionId);
+                if (token.IsCancellationRequested)
+                {
+                    if (result.Url is not null) await JS.InvokeVoidAsync("URL.revokeObjectURL", result.Url);
+                    return;
+                }
+                status = result.Status;
+                if (status is 401 or 403)
+                {
+                    MrnEvidence = null;
+                    Close();
+                    Navigation.NavigateTo("/login", forceLoad: true);
+                    return;
+                }
+                _previewUrl = result.Url;
+                _isPdf = result.IsPdf;
+                _error = GetPreviewError(result.Status, result.Url is not null);
+                StateHasChanged();
+                return;
+            }
+
+            using var response = await Services.GetRequiredService<ApiExceptionService>().GetOriginalFileAsync(ExceptionId, token);
             status = (int)response.StatusCode;
             var contentType = response.Content.Headers.ContentType?.MediaType;
-            _error = status switch
-            {
-                200 when contentType is "application/pdf" or "image/png" or "image/jpeg" => null,
-                200 or 415 => "原始文件格式不受支援，或檔案標頭與上傳格式不符。",
-                401 => "未通過原始文件存取驗證。",
-                403 => "目前的審核授權無法檢視原始文件。",
-                404 => "找不到可檢視的原始文件。",
-                409 => "原始文件與上傳紀錄不符，無法預覽。",
-                _ => $"原始文件 API 回應異常（HTTP {status}）。"
-            };
+            _error = GetPreviewError(status.Value, contentType is "application/pdf" or "image/png" or "image/jpeg");
             if (_error is null)
             {
                 token.ThrowIfCancellationRequested();
@@ -168,6 +186,17 @@
             StateHasChanged();
     }
 
+    private static string? GetPreviewError(int status, bool valid) => status switch
+    {
+        200 when valid => null,
+        200 or 415 => "原始文件格式不受支援，或檔案標頭與上傳格式不符。",
+        401 => "未通過原始文件存取驗證。",
+        403 => "目前的審核授權無法檢視原始文件。",
+        404 => "找不到可檢視的原始文件。",
+        409 => "原始文件與上傳紀錄不符，無法預覽。",
+        _ => $"原始文件 API 回應異常（HTTP {status}）。"
+    };
+
     private void Close() => MudDialog.Close();
 
     private void OnImageError() => _error = "瀏覽器無法解碼這份原始圖片。";
@@ -176,6 +205,16 @@
     {
         await _lifetime.CancelAsync();
         _lifetime.Dispose();
+        MrnEvidence = null;
+        if (IsFormal)
+        {
+            try
+            {
+                await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/original-preview.js");
+                await module.InvokeVoidAsync("cancelReviewerPreview", _previewRequest);
+            }
+            catch (JSDisconnectedException) { }
+        }
         if (_previewUrl is not null)
         {
             try { await JS.InvokeVoidAsync("URL.revokeObjectURL", _previewUrl); }

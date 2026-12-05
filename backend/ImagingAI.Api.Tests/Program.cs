@@ -12,9 +12,60 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using ImagingAI.Api.Controllers;
 
-// The default suite uses only synthetic fixtures. PostgreSQL tests are explicitly opt-in and target a local temporary cluster.
+if (args.Length > 0 && args[0] == "--admin-user-write-live")
+    return await AdminUserWriteLiveVerification.RunAsync(args[1..]);
+
+// Dependency-free, isolated tests. No connection string, live PostgreSQL or production files.
 var tests = new List<(string Name, Func<Task> Run)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("Reviewer summary low confidence requires a measured value below the threshold", () =>
+{
+    if (!OcrReviewService.HasLowSummaryConfidence([null, 0.84, 0.85]) ||
+        OcrReviewService.HasLowSummaryConfidence([null, double.NaN, -1, 0.85, 1, double.PositiveInfinity]))
+        throw new InvalidOperationException("Incorrect reviewer summary confidence classification.");
+    return Task.CompletedTask;
+});
+Test("Verified MATCH and formal MRN summary projection counts the same diagnosis items", async () =>
+{
+    var missing = new ReviewFieldDto("missing", null, []);
+    var evidence = new ReviewFieldsDto(1, Guid.NewGuid(), DateTimeOffset.UnixEpoch,
+        "synthetic", "UNVERIFIED", "MATCH", new(missing, missing, missing, missing, missing));
+    var service = new OcrReviewService(null!, null!, new TestEnvironment(Path.GetTempPath()), null!);
+    static byte[] Manifest(params (string Text, double? Confidence)[] rows) =>
+        JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            blocks = rows.Select((row, index) => new
+            {
+                page = 1, text = row.Text, confidence = row.Confidence, bbox = new[] { 0, index * 40 }
+            })
+        });
+    foreach (var branch in new[] { evidence, evidence with { MrnValidation = "FORMALLY_REVALIDATED" } })
+    {
+        var results = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Diagnosis", 0.9), ("One", 0.9), ("Two", 0.84), ("Three", null), ("Four", 0.85)), default);
+        var boundary = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Diagnosis", 0.9), ("One", 0.85), ("Two", null)), default);
+        var empty = await service.ProjectVerifiedSummaryAsync(branch, Manifest(("Header", 0.9)), default);
+        var unknown = await service.ProjectVerifiedSummaryAsync(branch, "{}"u8.ToArray(), default);
+        if (results != (4, true) || boundary != (2, false) || empty != (0, false) || unknown is not null)
+            throw new InvalidOperationException("Incorrect diagnosis count or confidence projection.");
+    }
+});
+AuthServiceTests.Register(Test);
+AuthVersionTests.Register(Test);
+AuthRoleSelectionTests.Register(Test);
+DevAuthTests.Register(Test);
+ImagingAI.Api.Tests.EmailOtpTests.Register(Test);
+Test("OtpHttp_loopback_https_routes_cookies_csrf_and_business_gate", OtpHttpTests.Run);
+GmailSmtpTests.Register(Test);
+Test("Phase52_admin_policy_csrf_endpoint_boundary", Phase52AdminSecurityTests.Run);
+AdminUserContractTests.Register(Test);
+AdminUserReadProjectionTests.Register(Test);
+AdminUserReadEndpointTests.Register(Test);
+ReviewerStructuredOutputTests.Register(Test);
+ReviewerActivityTests.Register(Test);
+AdminUserWriteTests.Register(Test);
+AdminUserStepUpTests.Register(Test);
 void Check(bool value) { if (!value) throw new Exception("Assertion failed (sensitive details suppressed)"); }
 async Task Reject(int status, Func<Task> run)
 {
@@ -201,22 +252,49 @@ Test("All_exception_statuses_map_explicitly", () =>
             ExceptionId=1,ReportId=1,ExceptionCategory="MRN_MISMATCH",Status=pair.Item1}).Status==pair.Item2);
     return Task.CompletedTask;
 });
-Test("Controller_does_not_open_revalidate_or_unresolvable", () =>
+Test("Reviewer_return_code_is_preserved_and_unknown_codes_remain_filtered", () =>
 {
-    using var db=new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>().Options);
-    var controller=new ExceptionsController(new ExceptionService(db),NullLogger<ExceptionsController>.Instance);
-    Check(controller.ReadOnlyOperation("91") is ObjectResult {StatusCode:501});
+    Check(ExceptionService.ReviewerCode("REVIEW_RETURNED") == "REVIEW_RETURNED");
+    Check(ExceptionService.ReviewerCode("private-code") == "UNKNOWN");
+    Check(ExceptionService.ReviewerCode("MRN_MISMATCH") == "MRN_MISMATCH");
+    Check(ExceptionService.SafeDescription("REVIEW_RETURNED") != ExceptionService.SafeDescription("UNKNOWN"));
+    Check(ExceptionService.MapCategory("REVIEW_RETURNED") == ExceptionCategory.PreParse);
     return Task.CompletedTask;
 });
-Test("Controller_unauthorized_resolve_is_safe_404", async () =>
+Test("Reviewer_return_reason_is_only_projected_for_return_detail", () =>
+{
+    const string reason = "<b>synthetic & plain text</b>\nsecond line";
+    var fallback = ExceptionService.SafeDescription("REVIEW_RETURNED");
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", true, reason) == reason);
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", false, reason) == fallback);
+    Check(ExceptionService.ReviewerDescription("REVIEW_RETURNED", true, " \t") == fallback);
+    Check(ExceptionService.ReviewerDescription("MRN_MISMATCH", true, reason) ==
+          ExceptionService.SafeDescription("MRN_MISMATCH"));
+    return Task.CompletedTask;
+});
+Test("Reviewer_closure_accepts_only_safe_blocked_states", () =>
+{
+    Check(ExceptionService.CanClose("OPEN", "EXCEPTION"));
+    Check(ExceptionService.CanClose("FIXED_PENDING_REVALIDATION", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("UNRESOLVABLE", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("RESOLVED", "MRN_REVIEW_REQUIRED"));
+    Check(!ExceptionService.CanClose("OPEN", "MRN_REVALIDATED"));
+    Check(!ExceptionService.CanClose("OPEN", "MRN_DEID_PROCESSING"));
+    Check(!ExceptionService.CanClose("OPEN", "PENDING_REVIEW"));
+    return Task.CompletedTask;
+});
+Test("Controller_resolve_requires_formal_session_and_legacy_service_still_guards_access", async () =>
 {
     await using var f=new Fixture();f.Access.Allowed=false;
     using var db=new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>().Options);
     var controller=new ExceptionsController(new ExceptionService(db),NullLogger<ExceptionsController>.Instance)
         {ControllerContext=new ControllerContext {HttpContext=new DefaultHttpContext()}};
-    var result=await controller.Resolve("91",f.Request,
-        new MrnCorrectionService(f.Access,f.Repository,f.Store),default);
-    Check(result is ObjectResult {StatusCode:404} && f.Repository.BeginCount==0);
+    var service=new MrnCorrectionService(f.Access,f.Repository,f.Store);
+    var result=await controller.Resolve("91",f.Request,service,default);
+    Check(result is ChallengeResult && f.Repository.BeginCount==0);
+    try { await service.SaveAsync(91,f.Request,"test-only",default); throw new Exception("Legacy access was accepted"); }
+    catch (MrnCorrectionException error) when (error.StatusCode == 404) { }
+    Check(f.Repository.BeginCount==0);
 });
 Test("Store_failure_does_not_publish_database_changes", async () =>
 {

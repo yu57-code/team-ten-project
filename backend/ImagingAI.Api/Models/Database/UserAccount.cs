@@ -13,9 +13,25 @@ public partial class UserAccount
 
     public long RoleId { get; set; }
 
+    public long? SecondaryRoleId { get; set; }
+
     public DateTime CreatedAt { get; set; }
 
     public bool IsActive { get; set; }
+
+    public string? Email { get; set; }
+
+    public DateTime? EmailVerifiedAt { get; set; }
+
+    public string? DisplayName { get; set; }
+
+    public DateTime? LastLoginAt { get; set; }
+
+    public long AuthVersion { get; set; } = 1;
+
+    public bool DevelopmentAdmitted { get; set; }
+
+    public bool PasswordInitialized { get; set; }
 
     public virtual ICollection<AuditTrail> AuditTrails { get; set; } = new List<AuditTrail>();
 
@@ -28,5 +44,7 @@ public partial class UserAccount
     public virtual ICollection<ReviewRecord> ReviewRecords { get; set; } = new List<ReviewRecord>();
 
     public virtual Role Role { get; set; } = null!;
+
+    public virtual Role? SecondaryRole { get; set; }
 
 }
