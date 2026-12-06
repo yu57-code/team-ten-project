@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Models;
+using ImagingAI.Api.Models.Database;
 using ImagingAI.Api.Services;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
@@ -18,6 +19,44 @@ if (args.Length > 0 && args[0] == "--admin-user-write-live")
 // Dependency-free, isolated tests. No connection string, live PostgreSQL or production files.
 var tests = new List<(string Name, Func<Task> Run)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("Pending review timestamps ignore drafts and use the latest qualifying activity", () =>
+{
+    var uploaded = new DateTime(2026, 1, 1);
+    var reports = new[]
+    {
+        new ClinicalReport { ReportId = 1, UploadedAt = uploaded },
+        new ClinicalReport { ReportId = 2, UploadedAt = uploaded },
+        new ClinicalReport { ReportId = 3, UploadedAt = uploaded },
+        new ClinicalReport { ReportId = 4, UploadedAt = uploaded }
+    }.AsQueryable();
+    var reviews = new[]
+    {
+        new ReviewRecord { ReportId = 1, ReviewStatus = "DRAFT", ReviewedAt = uploaded.AddDays(10) },
+        new ReviewRecord { ReportId = 1, ReviewStatus = "DRAFT_SAVED", ReviewedAt = uploaded.AddDays(11) },
+        new ReviewRecord { ReportId = 2, ReviewStatus = "MRN_CORRECTION_SAVED", ReviewedAt = uploaded.AddDays(2) },
+        new ReviewRecord { ReportId = 3, ReviewStatus = "RETURNED_TO_EXCEPTION", ReviewedAt = uploaded.AddDays(1) },
+        new ReviewRecord { ReportId = 4, ReviewStatus = "APPROVED", ReviewedAt = uploaded.AddDays(-1) }
+    }.AsQueryable();
+    var logs = new[]
+    {
+        new ProcessingLog { ReportId = 2, Status = "PENDING_REVIEW", StartedAt = uploaded.AddDays(1) },
+        new ProcessingLog { ReportId = 3, Status = "PENDING_REVIEW", StartedAt = uploaded.AddDays(2), FinishedAt = uploaded.AddDays(3) },
+        new ProcessingLog { ReportId = 4, Status = "PENDING_REVIEW", StartedAt = uploaded.AddDays(1) },
+        new ProcessingLog { ReportId = 4, Status = "DEID_PROCESSING", StartedAt = uploaded.AddDays(5) }
+    }.AsQueryable();
+    var effectiveTimes = OcrReviewService.WithPendingReviewTime(reports, reviews, logs)
+        .Select(row => row.EffectiveAt).ToArray();
+    if (!effectiveTimes.SequenceEqual(new[] { uploaded, uploaded.AddDays(2), uploaded.AddDays(3), uploaded.AddDays(1) }))
+        throw new InvalidOperationException("Incorrect pending review timestamps.");
+
+    using var context = new ImagingAiDbContext(new DbContextOptionsBuilder<ImagingAiDbContext>()
+        .UseNpgsql("Host=127.0.0.1;Database=offline").Options);
+    var query = OcrReviewService.WithPendingReviewTime(context.ClinicalReports, context.ReviewRecords, context.ProcessingLogs)
+        .OrderByDescending(row => row.EffectiveAt).ThenByDescending(row => row.Report.ReportId)
+        .Select(row => new { row.Report.ReportId, row.EffectiveAt });
+    _ = query.ToQueryString();
+    return Task.CompletedTask;
+});
 Test("Reviewer summary low confidence requires a measured value below the threshold", () =>
 {
     if (!OcrReviewService.HasLowSummaryConfidence([null, 0.84, 0.85]) ||
@@ -46,10 +85,112 @@ Test("Verified MATCH and formal MRN summary projection counts the same diagnosis
         var boundary = await service.ProjectVerifiedSummaryAsync(branch,
             Manifest(("Diagnosis", 0.9), ("One", 0.85), ("Two", null)), default);
         var empty = await service.ProjectVerifiedSummaryAsync(branch, Manifest(("Header", 0.9)), default);
+        var inline = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Holter Summary：Finding A", 0.849), ("Finding B", null),
+                ("Technique: details", 0.1), ("Unrelated body", 0.1)), default);
+        var noHeading = await service.ProjectVerifiedSummaryAsync(branch,
+            Manifest(("Symptom: example", 0.9), ("Unrelated body", 0.1)), default);
         var unknown = await service.ProjectVerifiedSummaryAsync(branch, "{}"u8.ToArray(), default);
-        if (results != (4, true) || boundary != (2, false) || empty != (0, false) || unknown is not null)
+        if (results != (4, true) || boundary != (2, false) || empty != (0, false) ||
+            inline != (2, true) || noHeading != (0, false) || unknown is not null)
             throw new InvalidOperationException("Incorrect diagnosis count or confidence projection.");
     }
+    if (OcrReviewService.ReadVerifiedStudyDate([(2, 10, 15, "Exam Date：2026.1.3", 0.849)]) != ("2026-01-03", 0.849) ||
+        OcrReviewService.ReadVerifiedStudyDate([
+            (1, 10, 10, "執行日期：", 0.9), (2, 80, 10, "20260103", 0.9)]).Date is not null)
+        throw new InvalidOperationException("Extended study date labels must retain date confidence and page boundaries.");
+});
+Test("Reviewer required fields keep the same layout and accept both draft and approval edits", () =>
+{
+    const long reportId = 42;
+    const long reviewerId = 23;
+    var attemptId = Guid.NewGuid();
+    var missing = new ReviewFieldDto("missing", null, []);
+    var candidate = new ReviewFieldCandidateDto("心臟超音波報告", "PADDLEOCR", 2, "p002_b1", [1, 2, 30, 40], .93, "UNVERIFIED");
+    var formal = new ReviewCandidateFieldsDto(missing, missing, new("available", "F", []),
+        new("available", "2026-01-04", []), new("available", candidate.Value, [candidate]));
+    var normal = new ReviewCandidateFieldsDto(missing, missing, missing, missing, missing);
+    var payload = new OcrReviewService.DeidDiskPayload(
+        Pages: [], MaskedCount: null, OcrQuality: null, ReportHeaderTitle: null, ReportHeaderConfidence: null,
+        ReportHeaderPage: null, StudyNumber: "[ID]", StudyNumberConf: .97, StudyNumberPage: 1,
+        StudyDate: "2026-01-03", StudyDateConf: .92, StudyDatePage: 2,
+        Specialty: "心臟科", SpecialtyConf: .9, SpecialtyPage: 2, ClinicalSummary: null,
+        ClinicalSummaryConf: null, DiagnosisItems: [], FallbackMrn: null);
+    string[] keys = ["study_number", "studyDate", "reportType", "specialty", "case_summary"];
+    string[] labels = ["檢查單號", "檢查日期", "報告類型", "科別", "檢查摘要／結論"];
+
+    foreach (var evidence in new[] { normal, formal })
+    {
+        var current = CreateDetail(evidence);
+        if (!current.RequiredFields.Select(field => field.Key).SequenceEqual(keys) ||
+            !current.RequiredFields.Select(field => field.Label).SequenceEqual(labels) ||
+            current.RequiredFields[0] is not { Value: "", Confidence: null } ||
+            current.RequiredFields[1].Value != "2026-01-03" ||
+            current.RequiredFields[2].Value != (evidence == formal ? candidate.Value : "") ||
+            current.RequiredFields[3].Value != "心臟科" ||
+            current.RequiredFields[4] is not { Value: "", Hint: "請依授權單據補填" })
+            throw new InvalidOperationException("Incorrect required field layout or verified prefills.");
+        if (!OcrReviewService.CanApplyReviewerEdits(current, CreateDetail(evidence)))
+            throw new InvalidOperationException("Empty fields must be accepted.");
+
+        var submitted = CreateDetail(evidence);
+        string[] edited = ["EXAM-42", "2026-01-05", "胸部 X 光檢查報告", "放射科", "第一行\n第二行"];
+        foreach (var (field, value) in submitted.RequiredFields.Zip(edited))
+            field.Value = value;
+        if (!OcrReviewService.CanApplyReviewerEdits(current, submitted))
+            throw new InvalidOperationException("Expected the five edits to be authorized.");
+
+        foreach (var markConfirmedAsApproved in new[] { false, true })
+        {
+            var report = new ClinicalReport();
+            OcrReviewService.ApplyEditsToEntities(report, submitted, reviewerId, markConfirmedAsApproved, current);
+            if (report.StudyNumber != edited[0] || report.StudyDate != new DateOnly(2026, 1, 5) ||
+                report.ReportType != edited[2] || report.PhysicianSpecialty != edited[3] || report.CaseSummary != edited[4])
+                throw new InvalidOperationException("Reviewer edits were not applied to the record.");
+        }
+
+        var snapshot = new OcrReviewService.ReviewerDraftSnapshot(1, reportId, reviewerId, "publication", "fields",
+            attemptId, 2, DateTimeOffset.UtcNow, submitted.RequiredFields.ToDictionary(field => field.Key, field => field.Value),
+            [], [], string.Empty);
+        var reloaded = CreateDetail(evidence);
+        if (!LoadDraft(reloaded, snapshot) || !reloaded.RequiredFields.Select(field => field.Value).SequenceEqual(edited))
+            throw new InvalidOperationException("The five fields did not survive the draft round trip.");
+
+        var previous = snapshot with
+        {
+            Fields = evidence == formal
+                ? new() { ["gender"] = "F", ["reportDate"] = "2026-01-04", ["reportType"] = edited[2] }
+                : snapshot.Fields.Where(field => field.Key != "study_number").ToDictionary()
+        };
+        var legacy = CreateDetail(evidence);
+        if (!LoadDraft(legacy, previous) || legacy.RequiredFields[0].Value != "" ||
+            legacy.RequiredFields[2].Value != edited[2] ||
+            legacy.RequiredFields[1].Value != (evidence == formal ? "2026-01-03" : edited[1]))
+            throw new InvalidOperationException("An earlier draft lost edits or changed the meaning of a date.");
+
+        submitted.RequiredFields[0].Value = new string('9', 81);
+        if (OcrReviewService.CanApplyReviewerEdits(current, submitted))
+            throw new InvalidOperationException("The study number exceeded its database length.");
+    }
+
+    var unmasked = payload with { StudyNumber = "EXAM-7" };
+    var maskedType = formal with { ReportType = new("available", "[ID]", [candidate with { Value = "[ID]" }]) };
+    var projected = OcrReviewService.BuildReviewerRequiredFields(unmasked, maskedType, []);
+    if (projected[0].Value != "EXAM-7" || projected[2].Value != "" || projected[2].Sources.Count != 0)
+        throw new InvalidOperationException("Verified unmasked values and masked values were not distinguished.");
+    return Task.CompletedTask;
+
+    CaseReviewDetailDto CreateDetail(ReviewCandidateFieldsDto evidence) => new()
+    {
+        CaseId = "42", MaskedMrn = "未綁定病歷號", Status = ReviewCaseStatus.PendingReview,
+        PublicationVersion = "publication", FieldSourceVersion = "fields", OcrAttemptId = attemptId, Version = 2,
+        ReportType = "自動辨識",
+        RequiredFields = OcrReviewService.BuildReviewerRequiredFields(payload, evidence, ["胸部 X 光檢查報告"])
+    };
+
+    bool LoadDraft(CaseReviewDetailDto detail, OcrReviewService.ReviewerDraftSnapshot draft) =>
+        OcrReviewService.TryApplyReviewerDraft(detail, reportId, reviewerId, 2,
+            JsonSerializer.Serialize(draft, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 });
 AuthServiceTests.Register(Test);
 AuthVersionTests.Register(Test);

@@ -251,7 +251,7 @@ else
                     <div class="field">
                         <label class="ia-label" for="@($"f-{field.Key}")">@field.Label</label>
                         <textarea id="@($"f-{field.Key}")" class="@FieldClass(field)" rows="@field.Rows" @bind="field.Value" disabled="@EditsDisabled"></textarea>
-                        @if (IsLow(field))
+                        @if (IsLow(field) || (string.IsNullOrWhiteSpace(field.Value) && !string.IsNullOrWhiteSpace(field.Hint)))
                         {
                             <span class="@HintClass(field)">@HintText(field)</span>
                         }

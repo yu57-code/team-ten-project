@@ -25,7 +25,19 @@ public sealed class OcrReviewService(
         WriteIndented = true
     };
 
-    private sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence, bool HasMeasuredConfidence);
+    internal sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence, bool HasMeasuredConfidence);
+    private sealed record OcrBlock(int Page, int X, int Y, string RawText, string DisplayText, double? Confidence);
+
+    private static readonly HashSet<string> ConclusionHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Diagnosis", "Impression", "Conclusion", "Interpretation", "Summary", "Comments",
+        "ECG Interpretation", "Holter Summary", "診斷結論", "診斷結果", "檢查結果", "判讀結果", "心電圖判讀", "結論", "診斷"
+    };
+
+    private static readonly HashSet<string> SymptomHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Symptom", "Symptoms", "Chief Complaint", "Indication", "Clinical History", "主訴", "臨床主訴", "適應症"
+    };
 
     internal sealed record ReviewerDraftSnapshot(
         int SchemaVersion,
@@ -44,17 +56,22 @@ public sealed class OcrReviewService(
     internal sealed record ReviewerDraftResult(string Key, string Title, bool Confirmed);
     internal sealed record ReviewerDraftObservation(string Item, string Unit, string Value, bool CodeMapped);
 
-    private sealed record DeidDiskPayload(
+    internal sealed record DeidDiskPayload(
         List<ReviewDocPageDto> Pages,
         int? MaskedCount,
         double? OcrQuality,
         string? ReportHeaderTitle,
+        double? ReportHeaderConfidence,
+        int? ReportHeaderPage,
         string? StudyNumber,
         double? StudyNumberConf,
+        int? StudyNumberPage,
         string? StudyDate,
         double? StudyDateConf,
+        int? StudyDatePage,
         string? Specialty,
         double? SpecialtyConf,
+        int? SpecialtyPage,
         string? ClinicalSummary,
         double? ClinicalSummaryConf,
         List<ExtractedDiagnosisItem> DiagnosisItems,
@@ -63,32 +80,8 @@ public sealed class OcrReviewService(
     /// <summary>動態取得系統目前累積的所有不重複報告類型（含基礎預設與資料庫／OCR 已辨識出的新類型）。</summary>
     public async Task<IReadOnlyList<string>> GetKnownReportTypesAsync(CancellationToken token)
     {
-        var defaults = new List<string>
-        {
-            "心導管檢查報告",
-            "心臟超音波報告",
-            "電腦斷層（CT）檢查報告",
-            "胸部 X 光檢查報告"
-        };
+        var result = await ReadReportTypeCatalogAsync(token);
 
-        var dbTypes = await db.ClinicalReports
-            .AsNoTracking()
-            .Where(r => !r.IsDeleted && r.ReportType != null && r.ReportType != "")
-            .Select(r => r.ReportType!)
-            .Distinct()
-            .ToListAsync(token);
-
-        var result = new List<string>(defaults);
-        foreach (var raw in dbTypes)
-        {
-            var cleaned = raw.Trim();
-            if (IsValidReportTypeLabel(cleaned) && !result.Contains(cleaned, StringComparer.Ordinal))
-            {
-                result.Add(cleaned);
-            }
-        }
-
-        // 掃描地端 OCR 資料夾中尚未送出審核的新報告主標題，一併納入選單
         var ocrRoot = Path.Combine(environment.ContentRootPath, "PrivateUploads", "ocr");
         if (Directory.Exists(ocrRoot))
         {
@@ -111,15 +104,76 @@ public sealed class OcrReviewService(
         return result;
     }
 
-    /// <summary>取得所有待覆核病例 ID 清單（依上傳時間新到舊）。</summary>
+    private async Task<List<string>> ReadReportTypeCatalogAsync(CancellationToken token)
+    {
+        var result = new List<string>
+        {
+            "心導管檢查報告",
+            "心臟超音波報告",
+            "電腦斷層（CT）檢查報告",
+            "胸部 X 光檢查報告",
+            "攜帶式心電圖記錄檢查",
+            "上消化道內視鏡檢查報告"
+        };
+
+        var dbTypes = await db.ClinicalReports
+            .AsNoTracking()
+            .Where(r => !r.IsDeleted && r.ReportType != null && r.ReportType != "")
+            .Select(r => r.ReportType!)
+            .Distinct()
+            .ToListAsync(token);
+
+        foreach (var raw in dbTypes)
+        {
+            var cleaned = raw.Trim();
+            if (IsValidReportTypeLabel(cleaned) && !result.Contains(cleaned, StringComparer.Ordinal))
+            {
+                result.Add(cleaned);
+            }
+        }
+
+        return result;
+    }
+
+    internal sealed class PendingReviewTime
+    {
+        public required ClinicalReport Report { get; init; }
+        public DateTime EffectiveAt { get; init; }
+    }
+
+    internal static IQueryable<PendingReviewTime> WithPendingReviewTime(IQueryable<ClinicalReport> reports,
+        IQueryable<ReviewRecord> reviews, IQueryable<ProcessingLog> logs) =>
+        from report in reports
+        let reviewedAt = reviews
+            .Where(review => review.ReportId == report.ReportId &&
+                (review.ReviewStatus == "APPROVED" || review.ReviewStatus == "CONFIRMED" ||
+                 review.ReviewStatus == "RETURNED_TO_EXCEPTION" || review.ReviewStatus == "EXCEPTION_UNRESOLVABLE" ||
+                 review.ReviewStatus == "MRN_CORRECTION_SAVED" || review.ReviewStatus == "MRN_REVALIDATION_PASSED" ||
+                 review.ReviewStatus == "MRN_REVALIDATION_FAILED"))
+            .Max(review => review.ReviewedAt) ?? report.UploadedAt
+        let pendingAt = logs
+            .Where(log => log.ReportId == report.ReportId && log.Status == "PENDING_REVIEW")
+            .Max(log => (DateTime?)(log.FinishedAt ?? log.StartedAt)) ?? report.UploadedAt
+        let lastActivity = reviewedAt > pendingAt ? reviewedAt : pendingAt
+        select new PendingReviewTime
+        {
+            Report = report,
+            EffectiveAt = report.UploadedAt > lastActivity ? report.UploadedAt : lastActivity
+        };
+
+    private IQueryable<PendingReviewTime> WithPendingReviewTime(IQueryable<ClinicalReport> reports) =>
+        WithPendingReviewTime(reports, db.ReviewRecords, db.ProcessingLogs);
+
+    private IOrderedQueryable<PendingReviewTime> OrderPendingReviews(IQueryable<ClinicalReport> reports) =>
+        WithPendingReviewTime(reports).OrderByDescending(row => row.EffectiveAt)
+            .ThenByDescending(row => row.Report.ReportId);
+
+    /// <summary>取得所有待覆核病例 ID 清單（依最近處置時間新到舊）。</summary>
     public async Task<IReadOnlyList<string>> GetPendingReviewIdsAsync(CancellationToken token)
     {
-        var ids = await db.ClinicalReports
-            .AsNoTracking()
-            .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW")
-            .OrderByDescending(r => r.UploadedAt)
-            .ThenByDescending(r => r.ReportId)
-            .Select(r => r.ReportId)
+        var ids = await OrderPendingReviews(db.ClinicalReports.AsNoTracking()
+                .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW"))
+            .Select(row => row.Report.ReportId)
             .ToListAsync(token);
 
         return ids.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToList();
@@ -149,14 +203,9 @@ public sealed class OcrReviewService(
         token.ThrowIfCancellationRequested();
         var payload = await TryLoadDeidPayloadFromDiskAsync(fields.ReportId, token, manifest);
         if (payload is null || payload.Pages.Count == 0) return null;
-        var candidates = fields.Fields;
-        double?[] required = fields.MrnValidation == "FORMALLY_REVALIDATED"
-            ? [CandidateConfidence(candidates.Gender), CandidateConfidence(candidates.ReportDate),
-                CandidateConfidence(candidates.ReportType)]
-            : [StudyDateConfidence(payload, candidates.ReportDate), CandidateConfidence(candidates.ReportType),
-                payload.SpecialtyConf, payload.ClinicalSummaryConf];
+        var required = BuildReviewerRequiredFields(payload, fields.Fields, []);
         return (payload.DiagnosisItems.Count,
-            HasLowSummaryConfidence(required.Concat(payload.DiagnosisItems
+            HasLowSummaryConfidence(required.Select(field => field.Confidence).Concat(payload.DiagnosisItems
                 .Select(item => item.HasMeasuredConfidence ? (double?)item.Confidence : null))));
     }
 
@@ -169,25 +218,20 @@ public sealed class OcrReviewService(
     private static ReviewFieldCandidateDto? MatchingStudyDate(DeidDiskPayload payload, ReviewFieldDto date) =>
         date.Candidates.Count == 1 && date.Candidates[0].Value == payload.StudyDate ? date.Candidates[0] : null;
 
-    private static double? StudyDateConfidence(DeidDiskPayload payload, ReviewFieldDto date) =>
-        MatchingStudyDate(payload, date)?.Confidence ?? payload.StudyDateConf;
-
     private async Task<IReadOnlyList<PendingReviewSummaryDto>> ReadPendingSummariesAsync(
         IQueryable<ClinicalReport> reports, CancellationToken token,
         IReadOnlyDictionary<long, (int Count, bool LowConfidence)>? metrics = null)
     {
-        var items = await reports
-            .OrderByDescending(r => r.UploadedAt)
-            .ThenByDescending(r => r.ReportId)
-            .Select(r => new
+        var items = await OrderPendingReviews(reports)
+            .Select(row => new
             {
-                r.ReportId,
-                Mrn = r.Patient != null ? r.Patient.Mrn : null,
-                r.ReportType,
-                r.PhysicianSpecialty,
-                r.UploadedAt,
-                ResultCount = metrics == null ? r.CaseResults.Count : 0,
-                HasLowConfidence = metrics == null && r.CaseResults.Any(cr => cr.ConfidenceScore != null && cr.ConfidenceScore < 0.85m)
+                row.Report.ReportId,
+                Mrn = row.Report.Patient != null ? row.Report.Patient.Mrn : null,
+                row.Report.ReportType,
+                row.Report.PhysicianSpecialty,
+                row.EffectiveAt,
+                ResultCount = metrics == null ? row.Report.CaseResults.Count : 0,
+                HasLowConfidence = metrics == null && row.Report.CaseResults.Any(cr => cr.ConfidenceScore != null && cr.ConfidenceScore < 0.85m)
             })
             .ToListAsync(token);
 
@@ -202,7 +246,7 @@ public sealed class OcrReviewService(
                     MaskedMrn: MaskMrn(r.Mrn),
                     ReportType: resolvedType == "自動辨識" ? "待分類檢查報告" : resolvedType,
                     Specialty: r.PhysicianSpecialty,
-                    UploadedAt: r.UploadedAt,
+                    UploadedAt: r.EffectiveAt,
                     ResultCount: metrics is null ? r.ResultCount : verified?.Count,
                     HasLowConfidence: metrics is null ? r.HasLowConfidence : verified?.LowConfidence == true);
             })
@@ -218,88 +262,35 @@ public sealed class OcrReviewService(
             != ReviewPreviewStatus.Success) return null;
         var payload = await TryLoadDeidPayloadFromDiskAsync(id, token, publication.Manifest);
         if (payload is null || payload.Pages.Count == 0) return null;
-        var report = await reviewService.ReviewerPendingReports(scope, actor).Where(row => row.ReportId == id)
-            .Select(row => new { row.UploadedAt, row.ReportType, row.Comment, row.ReportDate, row.StudyDate,
-                row.PhysicianSpecialty }).SingleOrDefaultAsync(token);
-        if (report is null) return null;
+        var effectiveAt = await WithPendingReviewTime(reviewService.ReviewerPendingReports(scope, actor)
+                .Where(row => row.ReportId == id))
+            .Select(row => (DateTime?)row.EffectiveAt).SingleOrDefaultAsync(token);
+        if (effectiveAt is null) return null;
         var draftRecord = await db.ReviewRecords.AsNoTracking().Where(record => record.ReportId == id &&
                 record.ReviewerId == actor.UserId && record.ReviewStatus == "DRAFT_SAVED")
             .OrderByDescending(record => record.DataVersion).ThenByDescending(record => record.ReviewId)
             .Select(record => new { record.DataVersion, record.ReviewComment }).FirstOrDefaultAsync(token);
-        var fields = new List<ReviewExtractedFieldDto>();
         var fieldEvidence = await reviewService.GetFieldsAsync(id, token);
         if (fieldEvidence.Data is null || publication.OcrAttemptId == Guid.Empty ||
             fieldEvidence.Data.OcrAttemptId != publication.OcrAttemptId) return null;
-        var reportTypeOptions = (await GetKnownReportTypesAsync(token)).ToList();
-        var sourceReportType = publication.FormalFields?.ReportType.Value ??
-            fieldEvidence.Data.Fields.ReportType.Value ?? payload.ReportHeaderTitle;
-        if (!string.IsNullOrWhiteSpace(sourceReportType) &&
-            !reportTypeOptions.Contains(sourceReportType, StringComparer.Ordinal))
-            reportTypeOptions.Insert(0, sourceReportType);
-        if (publication.FormalFields is { } verified)
-        {
-            Add("gender", "性別", verified.Gender);
-            Add("reportDate", "報告日期", verified.ReportDate);
-            Add("reportType", "報告類型", verified.ReportType,
-                null, ReviewFieldKind.Select, reportTypeOptions);
-        }
-        else
-        {
-            var dateEvidence = fieldEvidence.Data.Fields.ReportDate;
-            var dateSource = MatchingStudyDate(payload, dateEvidence);
-            fields.Add(new()
-            {
-                Key = "studyDate", Label = "檢查日期",
-                Value = payload.StudyDate ?? "",
-                Kind = ReviewFieldKind.Mono,
-                Confidence = dateSource?.Confidence ?? payload.StudyDateConf,
-                Sources = dateSource is null ? [] : [new ReviewSourceCandidateDto(
-                    dateSource.Source, dateSource.Page, dateSource.BlockId, dateSource.Bbox, dateSource.Confidence)],
-                Hint = dateSource is null ? "請依去識別化文件核對"
-                    : $"{dateSource.Confidence:0.00}・第 {dateSource.Page} 頁"
-            });
-            var typeEvidence = fieldEvidence.Data.Fields.ReportType;
-            fields.Add(new()
-            {
-                Key = "reportType", Label = "報告類型",
-                Value = typeEvidence.Value ?? payload.ReportHeaderTitle ?? string.Empty,
-                Confidence = typeEvidence.Candidates.Count == 1 ? typeEvidence.Candidates[0].Confidence : null,
-                Sources = typeEvidence.Candidates.Select(candidate => new ReviewSourceCandidateDto(
-                    candidate.Source, candidate.Page, candidate.BlockId, candidate.Bbox, candidate.Confidence)).ToArray(),
-                Hint = typeEvidence.Candidates.Count == 1
-                    ? $"{typeEvidence.Candidates[0].Confidence:0.00}・第 {typeEvidence.Candidates[0].Page} 頁"
-                    : "請依去識別化文件核對",
-                Kind = ReviewFieldKind.Select, Options = reportTypeOptions
-            });
-            fields.Add(new() { Key = "specialty", Label = "科別",
-                Value = payload.Specialty ?? string.Empty, Confidence = payload.SpecialtyConf,
-                Hint = payload.SpecialtyConf is { } confidence ? $"{confidence:0.00}・去識別化 OCR" : "去識別化 OCR",
-                Kind = ReviewFieldKind.Text });
-            fields.Add(new() { Key = "case_summary", Label = "檢查摘要 / 結論",
-                Value = payload.ClinicalSummary ?? string.Empty, Confidence = payload.ClinicalSummaryConf,
-                Hint = payload.ClinicalSummaryConf is { } summaryConfidence
-                    ? $"{summaryConfidence:0.00}・去識別化 OCR 診斷結論" : "去識別化 OCR 診斷結論",
-                Kind = ReviewFieldKind.TextArea, Rows = 4 });
-        }
+        var reportTypeOptions = await ReadReportTypeCatalogAsync(token);
+        var fields = BuildReviewerRequiredFields(payload, publication.FormalFields ?? fieldEvidence.Data.Fields, reportTypeOptions);
+        var reportType = fields.Single(field => field.Key == "reportType");
         var fieldSourceVersion = ReviewService.CreateFieldSourceVersion(publication.Version, fieldEvidence.Data);
         var detail = new CaseReviewDetailDto
         {
             CaseId = id.ToString(CultureInfo.InvariantCulture), PublicationVersion = publication.Version,
             FieldSourceVersion = fieldSourceVersion,
             OcrAttemptId = fieldEvidence.Data.OcrAttemptId,
-            MaskedMrn = "未綁定病歷號", UploadedAt = report.UploadedAt,
-            ReportType = ResolveReportType(publication.FormalFields?.ReportType.Value ??
-                fieldEvidence.Data.Fields.ReportType.Value ?? payload.ReportHeaderTitle, null), Pages = payload.Pages,
-            ReportTypeConfidence = (publication.FormalFields?.ReportType ?? fieldEvidence.Data.Fields.ReportType)
-                .Candidates.Count == 1
-                    ? (publication.FormalFields?.ReportType ?? fieldEvidence.Data.Fields.ReportType).Candidates[0].Confidence
-                    : null,
+            MaskedMrn = "未綁定病歷號", UploadedAt = effectiveAt.Value,
+            ReportType = ResolveReportType(reportType.Value, null), Pages = payload.Pages,
+            ReportTypeConfidence = reportType.Confidence,
             Version = await CurrentReviewerVersionAsync(id, token),
             OcrQuality = payload.OcrQuality, MaskedCount = payload.MaskedCount, RequiredFields = fields,
             Comment = string.Empty,
-            ImportantResults = payload.DiagnosisItems.Select((item, index) => new ReviewImportantResultDto
+            ImportantResults = payload.DiagnosisItems.Select(item => new ReviewImportantResultDto
             {
-                Key = $"ocr-diag-{index + 1}", Title = item.Text, Source = $"第 {ParsePage(item.LineKey)} 頁・OCR 診斷結論",
+                Key = $"ocr-diag-{item.LineKey}", Title = item.Text, Source = $"第 {ParsePage(item.LineKey)} 頁・OCR 診斷結論",
                 Significance = ReviewSignificance.Significant, Confidence = item.Confidence,
                 SourcePage = ParsePage(item.LineKey), SourceLineKey = item.LineKey
             }).ToList()
@@ -323,20 +314,62 @@ public sealed class OcrReviewService(
             ReviewService.CreateFieldSourceVersion(latestPublication.Version, latestFields.Data) != fieldSourceVersion)
             return null;
         return detail;
-
-        void Add(string key, string label, ReviewFieldDto field, string? persistedValue = null,
-            ReviewFieldKind kind = ReviewFieldKind.Text, IReadOnlyList<string>? options = null) => fields.Add(new()
-        {
-            Key = key, Label = label, Value = persistedValue ?? field.Value ?? "",
-            Kind = kind, Options = options ?? [],
-            Confidence = field.Candidates.Count == 1 ? field.Candidates[0].Confidence : null,
-            Sources = field.Candidates.Select(candidate => new ReviewSourceCandidateDto(
-                candidate.Source, candidate.Page, candidate.BlockId, candidate.Bbox, candidate.Confidence)).ToArray(),
-            Hint = field.Candidates.Count == 1
-                ? $"{field.Candidates[0].Confidence:0.00}・第 {field.Candidates[0].Page} 頁"
-                : "請依去識別化文件核對"
-        });
     }
+
+    internal static List<ReviewExtractedFieldDto> BuildReviewerRequiredFields(DeidDiskPayload payload,
+        ReviewCandidateFieldsDto candidates, List<string> reportTypeOptions)
+    {
+        var type = candidates.ReportType;
+        var typeSource = type.Candidates.Count == 1 ? type.Candidates[0] : null;
+        var useHeaderType = type.Value is null && type.Candidates.Count == 0;
+        var dateSource = MatchingStudyDate(payload, candidates.ReportDate);
+        var reportType = BuildField("reportType", "報告類型", useHeaderType ? payload.ReportHeaderTitle : type.Value,
+            ReviewFieldKind.Select, useHeaderType ? payload.ReportHeaderPage : typeSource?.Page,
+            useHeaderType ? payload.ReportHeaderConfidence : CandidateConfidence(type),
+            type.Candidates.Where(candidate => IsOcrFieldValue(candidate.Value)).Select(ToFieldSource).ToArray());
+        if (reportType.Value.Length > 0 && !reportTypeOptions.Contains(reportType.Value, StringComparer.Ordinal))
+            reportTypeOptions.Insert(0, reportType.Value);
+        reportType.Options = reportTypeOptions;
+
+        return
+        [
+            BuildField("study_number", "檢查單號", payload.StudyNumber, ReviewFieldKind.Mono,
+                payload.StudyNumberPage, payload.StudyNumberConf),
+            BuildField("studyDate", "檢查日期", payload.StudyDate, ReviewFieldKind.Mono,
+                dateSource?.Page ?? payload.StudyDatePage, dateSource?.Confidence ?? payload.StudyDateConf,
+                dateSource is null ? [] : [ToFieldSource(dateSource)]),
+            reportType,
+            BuildField("specialty", "科別", payload.Specialty, ReviewFieldKind.Text,
+                payload.SpecialtyPage, payload.SpecialtyConf),
+            BuildField("case_summary", "檢查摘要／結論", payload.ClinicalSummary, ReviewFieldKind.TextArea,
+                payload.DiagnosisItems.FirstOrDefault() is { } diagnosis ? ParsePage(diagnosis.LineKey) : null,
+                payload.ClinicalSummaryConf)
+        ];
+
+        static ReviewSourceCandidateDto ToFieldSource(ReviewFieldCandidateDto candidate) =>
+            new(candidate.Source, candidate.Page, candidate.BlockId, candidate.Bbox, candidate.Confidence);
+
+        static ReviewExtractedFieldDto BuildField(string key, string label, string? value, ReviewFieldKind kind,
+            int? page, double? confidence, IReadOnlyList<ReviewSourceCandidateDto>? sources = null)
+        {
+            var hasValue = value is not null && IsOcrFieldValue(value) &&
+                value.Trim().Length <= ReviewerFieldMaxLength(key) &&
+                !HasUnsafeControlCharacters(value, allowNewlines: kind == ReviewFieldKind.TextArea);
+            return new()
+            {
+                Key = key, Label = label, Value = hasValue ? value!.Trim() : string.Empty,
+                Kind = kind, Rows = kind == ReviewFieldKind.TextArea ? 4 : 2,
+                Confidence = hasValue ? confidence : null,
+                Sources = sources ?? [],
+                Hint = hasValue ? OcrFieldHint(page, confidence) :
+                    kind == ReviewFieldKind.Select ? "請依授權單據選擇報告類型" : "請依授權單據補填"
+            };
+        }
+    }
+
+    private static string OcrFieldHint(int? page, double? confidence) =>
+        page is not { } pageNumber ? "請依去識別化文件核對" :
+        confidence is { } measured ? $"{measured:0.00}・第 {pageNumber} 頁" : $"去識別化 OCR・第 {pageNumber} 頁";
 
     internal static bool TryApplyReviewerDraft(CaseReviewDetailDto current, long reportId, long reviewerId,
         int rowVersion, string? json)
@@ -352,15 +385,7 @@ public sealed class OcrReviewService(
                 draft.OcrAttemptId == Guid.Empty || draft.OcrAttemptId != current.OcrAttemptId ||
                 draft.SavedAt == default || draft.SavedAt.Offset != TimeSpan.Zero ||
                 draft.Comment is null || draft.Comment.Length > 2000 || HasUnsafeControlCharacters(draft.Comment, allowNewlines: true) ||
-                draft.Fields is null || draft.Fields.Count != current.RequiredFields.Count ||
-                current.RequiredFields.Any(field => !draft.Fields.TryGetValue(field.Key, out var value) || value is null ||
-                    value.Length > 2000 || HasUnsafeControlCharacters(value, field.Kind == ReviewFieldKind.TextArea) ||
-                    (field.Key == "gender" && value != field.Value) ||
-                    (field.Key is "studyDate" or "study_date" or "reportDate" &&
-                        !string.IsNullOrWhiteSpace(value) && !DateOnly.TryParseExact(value.Trim(), "yyyy-MM-dd",
-                            CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) ||
-                    (field.Key is "reportType" or "report_type" && value.Length > 0 &&
-                        !field.Options.Contains(value, StringComparer.Ordinal))) ||
+                draft.Fields is null || !CanApplyReviewerDraftFields(current.RequiredFields, draft.Fields) ||
                 draft.Results is null || draft.Results.Count != current.ImportantResults.Count ||
                 draft.Results.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
                     pair.First.Title is null || pair.First.Title.Length > 2000 || pair.First.Title.Any(char.IsControl)) ||
@@ -371,7 +396,8 @@ public sealed class OcrReviewService(
                 return false;
 
             foreach (var field in current.RequiredFields)
-                field.Value = draft.Fields[field.Key];
+                if (draft.Fields.TryGetValue(field.Key, out var value))
+                    field.Value = value;
             foreach (var (saved, currentResult) in draft.Results.Zip(current.ImportantResults))
             {
                 currentResult.Title = saved.Title;
@@ -389,6 +415,21 @@ public sealed class OcrReviewService(
         {
             return false;
         }
+    }
+
+    private static bool CanApplyReviewerDraftFields(List<ReviewExtractedFieldDto> current, Dictionary<string, string> saved)
+    {
+        var sameFields = saved.Count == current.Count && current.All(field => saved.ContainsKey(field.Key));
+        // Earlier drafts may omit the study number or store report date and gender instead of the five current fields.
+        // A previous report date stays separate from the study date.
+        var previousLayout = current.Select(field => field.Key)
+            .SequenceEqual(["study_number", "studyDate", "reportType", "specialty", "case_summary"]) &&
+            (saved.Count == 4 && saved.ContainsKey("studyDate") && saved.ContainsKey("reportType") &&
+             saved.ContainsKey("specialty") && saved.ContainsKey("case_summary") ||
+             saved.Count == 3 && saved.ContainsKey("gender") && saved.ContainsKey("reportDate") &&
+             saved.ContainsKey("reportType"));
+        return (sameFields || previousLayout) &&
+            current.All(field => !saved.TryGetValue(field.Key, out var value) || ValidReviewerFieldValue(field, value));
     }
 
     private static int ParsePage(string lineKey)
@@ -412,7 +453,7 @@ public sealed class OcrReviewService(
 
             var before = JsonSerializer.Serialize(new { report.StudyNumber, report.StudyDate, report.ReportType,
                 report.PhysicianSpecialty, report.CaseSummary, report.Comment }, JsonOptions);
-            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: false);
+            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: false, current);
             var version = await NextReviewVersionAsync(reportId, token);
             var snapshot = new ReviewerDraftSnapshot(
                 ReviewerDraftSchema, reportId, actor.UserId, current.PublicationVersion!,
@@ -460,7 +501,7 @@ public sealed class OcrReviewService(
 
             report.Patient = await db.Patients.FirstOrDefaultAsync(patient => patient.PatientId == report.PatientId, token);
             var before = JsonSerializer.Serialize(new { report.ProcessingStatus, report.CaseSummary, report.Comment }, JsonOptions);
-            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: true);
+            ApplyEditsToEntities(report, submitted, actor.UserId, markConfirmedAsApproved: true, current);
             report.ProcessingStatus = "COMPLETED";
             var version = (await db.StructuredOutputs.Where(output => output.ReportId == reportId)
                 .MaxAsync(output => (int?)output.VersionNo, token) ?? 0) + 1;
@@ -637,8 +678,6 @@ public sealed class OcrReviewService(
                 pair.First.Label != pair.Second.Label || pair.First.Kind != pair.Second.Kind || pair.First.Confidence != pair.Second.Confidence ||
                 pair.First.Hint != pair.Second.Hint || !pair.First.Options.SequenceEqual(pair.Second.Options) ||
                 !SourcesEqual(pair.First.Sources, pair.Second.Sources)) ||
-            submitted.RequiredFields.Any(item => item.Key == "gender" &&
-                item.Value != current.RequiredFields.First(source => source.Key == item.Key).Value) ||
             submitted.ImportantResults.Select(item => item.Key).Distinct(StringComparer.Ordinal).Count() != submitted.ImportantResults.Count ||
             submitted.ImportantResults.Count != current.ImportantResults.Count ||
             submitted.ImportantResults.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
@@ -655,21 +694,31 @@ public sealed class OcrReviewService(
             submitted.ImportantResults.Any(item => !current.ImportantResults.Any(source => source.Key == item.Key)))
             return false;
         return submitted.Comment.Length <= 2000 && !HasUnsafeControlCharacters(submitted.Comment, allowNewlines: true) &&
-               submitted.RequiredFields.All(field =>
-                   field.Value.Length <= 2000 && !HasUnsafeControlCharacters(field.Value,
-                       current.RequiredFields.First(source => source.Key == field.Key).Kind == ReviewFieldKind.TextArea)) &&
-               submitted.RequiredFields.All(field => field.Key switch
-               {
-                   "studyDate" or "study_date" or "reportDate" => string.IsNullOrWhiteSpace(field.Value) ||
-                       DateOnly.TryParseExact(field.Value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                           DateTimeStyles.None, out _),
-                   "reportType" or "report_type" => field.Value.Length == 0 ||
-                       current.RequiredFields.First(source => source.Key == field.Key).Options.Contains(field.Value, StringComparer.Ordinal),
-                   _ => true
-               }) &&
+               submitted.RequiredFields.Zip(current.RequiredFields).All(pair =>
+                   ValidReviewerFieldValue(pair.Second, pair.First.Value)) &&
                submitted.ImportantResults.All(item => item.Title.Length <= 2000 && !item.Title.Any(char.IsControl)) &&
                submitted.Observations.All(item => item.Value.Length <= 1000 && !item.Value.Any(char.IsControl));
     }
+
+    private static bool ValidReviewerFieldValue(ReviewExtractedFieldDto field, string? value) =>
+        value is not null && value.Length <= ReviewerFieldMaxLength(field.Key) &&
+        !HasUnsafeControlCharacters(value, field.Kind == ReviewFieldKind.TextArea) &&
+        (field.Key switch
+        {
+            "gender" => value == field.Value,
+            "studyDate" or "study_date" or "reportDate" => string.IsNullOrWhiteSpace(value) ||
+                DateOnly.TryParseExact(value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
+            "reportType" or "report_type" => value.Length == 0 || field.Options.Contains(value, StringComparer.Ordinal),
+            _ => true
+        });
+
+    private static int ReviewerFieldMaxLength(string key) => key switch
+    {
+        "study_number" => 80,
+        "reportType" or "report_type" => 50,
+        "specialty" or "physician_specialty" => 100,
+        _ => 2000
+    };
 
     private static bool HasUnsafeControlCharacters(string value, bool allowNewlines)
     {
@@ -774,43 +823,38 @@ public sealed class OcrReviewService(
     /// <summary>取得單筆待覆核病例明細；caseId 為 null 時回傳第一筆待覆核病例。</summary>
     public async Task<CaseReviewDetailDto?> GetReviewAsync(string? caseId, CancellationToken token)
     {
-        ClinicalReport? report;
+        long? requestedId;
         if (string.IsNullOrWhiteSpace(caseId))
         {
-            report = await db.ClinicalReports
-                .AsNoTracking()
-                .Include(r => r.Patient)
-                .Include(r => r.ReportSections)
-                .Include(r => r.CaseResults)
-                    .ThenInclude(cr => cr.ResultEvidences)
-                .Include(r => r.ObservationResults)
-                .Include(r => r.StructuredOutputs)
-                .Include(r => r.ReviewRecords)
-                .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW")
-                .OrderByDescending(r => r.UploadedAt)
-                .ThenByDescending(r => r.ReportId)
-                .FirstOrDefaultAsync(token);
+            requestedId = await OrderPendingReviews(db.ClinicalReports.AsNoTracking()
+                    .Where(r => !r.IsDeleted && r.ProcessingStatus == "PENDING_REVIEW"))
+                .Select(row => (long?)row.Report.ReportId).FirstOrDefaultAsync(token);
         }
         else if (long.TryParse(caseId, NumberStyles.None, CultureInfo.InvariantCulture, out var reportId) && reportId > 0)
         {
-            report = await db.ClinicalReports
-                .AsNoTracking()
-                .Include(r => r.Patient)
-                .Include(r => r.ReportSections)
-                .Include(r => r.CaseResults)
-                    .ThenInclude(cr => cr.ResultEvidences)
-                .Include(r => r.ObservationResults)
-                .Include(r => r.StructuredOutputs)
-                .Include(r => r.ReviewRecords)
-                .FirstOrDefaultAsync(r => !r.IsDeleted && r.ReportId == reportId, token);
+            requestedId = reportId;
         }
         else
         {
             return null;
         }
 
-        if (report is null || !await reviewService.HasValidFormalPublicationAsync(report.ReportId, token))
+        if (requestedId is null) return null;
+        var reports = db.ClinicalReports.AsNoTracking().Where(r => !r.IsDeleted && r.ReportId == requestedId);
+        if (string.IsNullOrWhiteSpace(caseId))
+            reports = reports.Where(r => r.ProcessingStatus == "PENDING_REVIEW");
+        var review = await WithPendingReviewTime(reports
+                .Include(r => r.Patient)
+                .Include(r => r.ReportSections)
+                .Include(r => r.CaseResults)
+                    .ThenInclude(cr => cr.ResultEvidences)
+                .Include(r => r.ObservationResults)
+                .Include(r => r.StructuredOutputs)
+                .Include(r => r.ReviewRecords))
+            .Select(row => new { row.Report, row.EffectiveAt }).SingleOrDefaultAsync(token);
+        if (review is null || !await reviewService.HasValidFormalPublicationAsync(review.Report.ReportId, token))
             return null;
+        var report = review.Report;
 
         var latestOutput = report.StructuredOutputs
             .OrderByDescending(o => o.VersionNo)
@@ -983,16 +1027,17 @@ public sealed class OcrReviewService(
             for (var i = 0; i < diagItems.Count; i++)
             {
                 var d = diagItems[i];
+                var page = ParsePage(d.LineKey);
                 importantResults.Add(new ReviewImportantResultDto
                 {
                     Key = $"ocr-diag-{i + 1}",
                     Title = d.Text,
-                    Source = "第 1 頁・Diagnosis 診斷結論",
+                    Source = $"第 {page} 頁・OCR 診斷結論",
                     Significance = ReviewSignificance.Significant,
                     Confidence = d.Confidence,
                     Confirmed = status == ReviewCaseStatus.Completed,
                     SourceLineKey = d.LineKey,
-                    SourcePage = 1
+                    SourcePage = page
                 });
             }
         }
@@ -1045,7 +1090,7 @@ public sealed class OcrReviewService(
             CaseId = report.ReportId.ToString(CultureInfo.InvariantCulture),
             MaskedMrn = MaskMrn(rawMrn),
             ReportType = resolvedReportType,
-            UploadedAt = report.UploadedAt,
+            UploadedAt = status == ReviewCaseStatus.PendingReview ? review.EffectiveAt : report.UploadedAt,
             BatchId = $"B-{report.ReportId:D4}",
             Version = version,
             Status = status,
@@ -1356,18 +1401,24 @@ public sealed class OcrReviewService(
             var pages = new List<ReviewDocPageDto>();
             double? avgConfidence = null;
             string? reportHeaderTitle = null;
+            double? reportHeaderConfidence = null;
+            int? reportHeaderPage = null;
+            var hasExplicitReportHeader = false;
             string? studyNumber = null;
             double? studyNumberConf = null;
+            int? studyNumberPage = null;
             string? studyDate = null;
             double? studyDateConf = null;
+            int? studyDatePage = null;
             string? specialty = null;
             double? specialtyConf = null;
+            int? specialtyPage = null;
             var diagnosisItems = new List<ExtractedDiagnosisItem>();
             var symptomItems = new List<string>();
 
             if (root.TryGetProperty("blocks", out var blocksArray) && blocksArray.ValueKind == JsonValueKind.Array)
             {
-                var parsedBlocks = new List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf, bool Measured)>();
+                var parsedBlocks = new List<OcrBlock>();
                 foreach (var b in blocksArray.EnumerateArray())
                 {
                     var page = b.TryGetProperty("page", out var pEl) ? pEl.GetInt32() : 1;
@@ -1393,28 +1444,28 @@ public sealed class OcrReviewService(
 
                     if (!string.IsNullOrWhiteSpace(displayText))
                     {
-                        parsedBlocks.Add((page, x, y, text.Trim(), displayText, measured ? conf : 0.95, measured));
+                        parsedBlocks.Add(new(page, x, y, text.Trim(), displayText, measured ? conf : null));
                     }
                 }
 
                 if (parsedBlocks.Count > 0)
                 {
-                    avgConfidence = Math.Round(parsedBlocks.Average(b => b.Conf), 2);
+                    avgConfidence = Math.Round(parsedBlocks.Average(b => b.Confidence ?? 0.95), 2);
                 }
 
                 if (verifiedManifest is not null)
-                    (studyDate, studyDateConf) = ReadVerifiedStudyDate(
-                        parsedBlocks.Select(b => (b.Page, b.X, b.Y, b.RawText, b.Measured ? b.Conf : double.NaN)));
+                    (studyDate, studyDateConf, studyDatePage) = ReadVerifiedStudyDateSource(
+                        parsedBlocks.Select(b => (b.Page, b.X, b.Y, b.RawText, b.Confidence ?? double.NaN)));
 
                 foreach (var pageGroup in parsedBlocks.GroupBy(b => b.Page).OrderBy(g => g.Key))
                 {
                     var lines = new List<ReviewDocLineDto>();
                     var sorted = pageGroup.OrderBy(b => b.Y).ThenBy(b => b.X).ToList();
 
-                    var rowGroups = new List<List<(int Page, int X, int Y, string RawText, string DisplayText, double Conf, bool Measured)>>();
+                    var rowGroups = new List<List<OcrBlock>>();
                     foreach (var blk in sorted)
                     {
-                        var existingRow = rowGroups.LastOrDefault(r => Math.Abs(r[0].Y - blk.Y) <= 18);
+                        var existingRow = rowGroups.LastOrDefault(r => Math.Abs((long)r[0].Y - blk.Y) <= 18);
                         if (existingRow is not null)
                         {
                             existingRow.Add(blk);
@@ -1434,88 +1485,94 @@ public sealed class OcrReviewService(
                         var lineKey = $"deid-p{pageGroup.Key}-r{i}";
                         var rowText = string.Join("  ", orderedRow.Select(b => b.DisplayText));
                         var rawRowText = string.Join(" ", orderedRow.Select(b => b.RawText)).Trim();
-                        var rowAvgConf = Math.Round(orderedRow.Average(b => b.Conf), 2);
-
                         lines.Add(new ReviewDocLineDto(rowText, lineKey, IsHeading: i == 0));
+                        if (IsOcrUiNoise(rawRowText)) continue;
 
-                        if (i < 3 &&
-                            reportHeaderTitle is null &&
-                            !rawRowText.Contains('：') &&
-                            !rawRowText.Contains(':') &&
-                            !IsHospitalHeader(rawRowText) &&
-                            IsValidReportTypeLabel(rawRowText))
-                        {
-                            reportHeaderTitle = rawRowText;
-                        }
-
-                        // 擷取表頭欄位（科別、檢查日期、檢查單號）
                         for (var k = 0; k < orderedRow.Count; k++)
                         {
-                            var label = orderedRow[k].RawText.TrimEnd('：', ':');
-                            var nextBlock = k + 1 < orderedRow.Count ? orderedRow[k + 1] : default;
-                            var hasValue = !string.IsNullOrWhiteSpace(nextBlock.RawText) &&
-                                           !nextBlock.RawText.EndsWith('：') &&
-                                           !nextBlock.RawText.EndsWith(':');
+                            var (label, inlineValue) = SplitOcrLabel(orderedRow[k].RawText);
+                            var valueBlock = inlineValue.Length > 0 ? orderedRow[k] :
+                                k + 1 < orderedRow.Count ? orderedRow[k + 1] : null;
+                            var value = inlineValue.Length > 0 ? inlineValue : valueBlock?.RawText;
+                            if (value is null || !IsOcrFieldValue(value) || value.IndexOfAny(['：', ':']) >= 0) continue;
 
-                            if (!hasValue) continue;
-
-                            switch (label)
+                            switch (label.ToUpperInvariant())
                             {
-                                case "科別" when specialty is null:
-                                    specialty = nextBlock.RawText;
-                                    specialtyConf = verifiedManifest is not null && !nextBlock.Measured ? null : Math.Round(nextBlock.Conf, 2);
+                                case "科別" or "檢查科別" or "開單科別" or "DEPARTMENT" or "SPECIALTY" or "DIVISION"
+                                    when specialty is null:
+                                    specialty = value;
+                                    specialtyConf = valueBlock?.Confidence;
+                                    specialtyPage = pageGroup.Key;
                                     break;
-                                case "檢查日期" when verifiedManifest is null && studyDate is null:
-                                    studyDate = NormalizeDateString(nextBlock.RawText);
-                                    studyDateConf = Math.Round(nextBlock.Conf, 2);
+                                case var dateLabel when verifiedManifest is null && studyDate is null &&
+                                    IsStudyDateLabel(dateLabel) && TryParseOcrDate(value, out var date):
+                                    studyDate = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                                    studyDateConf = valueBlock?.Confidence;
+                                    studyDatePage = pageGroup.Key;
                                     break;
-                                case "檢查單號" when studyNumber is null && !nextBlock.DisplayText.Contains("[ID]"):
-                                    studyNumber = nextBlock.RawText;
-                                    studyNumberConf = Math.Round(nextBlock.Conf, 2);
+                                case "檢查單號" or "申請單號" or "報告編號" or "ACCESSION NO" or "ACCESSION NO." or "EXAM ID" or "ORDER NO"
+                                    when studyNumber is null:
+                                    studyNumber = value;
+                                    studyNumberConf = valueBlock?.Confidence;
+                                    studyNumberPage = pageGroup.Key;
+                                    break;
+                                case "檢查項目" or "報告名稱" or "檢查名稱" or "REPORT TYPE" or "EXAM TYPE" or "REPORT TITLE"
+                                    when !hasExplicitReportHeader && IsValidReportTypeLabel(value):
+                                    reportHeaderTitle = value;
+                                    reportHeaderConfidence = valueBlock?.Confidence;
+                                    reportHeaderPage = pageGroup.Key;
+                                    hasExplicitReportHeader = true;
                                     break;
                             }
                         }
 
-                        // 偵測是否進入 Symptom / Diagnosis 區塊，萃取出給醫生的重點結論
-                        var normalizedHeader = rawRowText.TrimEnd('：', ':', ' ');
-                        if (normalizedHeader.Equals("Diagnosis", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.Equals("Impression", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.Equals("Conclusion", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.Equals("診斷結論", StringComparison.Ordinal) ||
-                            normalizedHeader.Equals("診斷", StringComparison.Ordinal))
+                        var (header, inlineConclusion) = SplitOcrLabel(rawRowText);
+                        var contentBlocks = orderedRow.AsEnumerable();
+                        if (!ConclusionHeaders.Contains(header) && !SymptomHeaders.Contains(header) &&
+                            orderedRow.Count > 1 &&
+                            (ConclusionHeaders.Contains(orderedRow[0].RawText) || SymptomHeaders.Contains(orderedRow[0].RawText)))
                         {
-                            inDiagnosisSection = true;
+                            header = orderedRow[0].RawText;
+                            inlineConclusion = string.Join(" ", orderedRow.Skip(1).Select(block => block.RawText));
+                            contentBlocks = orderedRow.Skip(1);
+                        }
+                        else if (inlineConclusion.Length > 0 && orderedRow.Count > 1 &&
+                            SplitOcrLabel(orderedRow[0].RawText) == (header, string.Empty))
+                        {
+                            contentBlocks = orderedRow.Skip(1);
+                        }
+
+                        if (ConclusionHeaders.Contains(header) || SymptomHeaders.Contains(header))
+                        {
+                            inDiagnosisSection = ConclusionHeaders.Contains(header);
+                            inSymptomSection = !inDiagnosisSection;
+                            if (IsOcrFieldValue(inlineConclusion))
+                            {
+                                if (inDiagnosisSection) diagnosisItems.Add(CreateDiagnosis(inlineConclusion, lineKey, contentBlocks));
+                                else symptomItems.Add(inlineConclusion);
+                            }
+                            continue;
+                        }
+
+                        if (IsSectionTerminator(header, rawRowText))
+                        {
+                            inDiagnosisSection = false;
                             inSymptomSection = false;
                             continue;
                         }
 
-                        if (normalizedHeader.Equals("Symptom", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.Equals("Chief Complaint", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.Equals("主訴", StringComparison.Ordinal))
-                        {
-                            inSymptomSection = true;
-                            inDiagnosisSection = false;
-                            continue;
-                        }
-
-                        if (normalizedHeader.StartsWith("Endoscopic Findings", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.StartsWith("Findings", StringComparison.OrdinalIgnoreCase) ||
-                            normalizedHeader.StartsWith("Checker", StringComparison.OrdinalIgnoreCase) ||
-                            rawRowText.Contains("醫師"))
-                        {
-                            inDiagnosisSection = false;
-                            inSymptomSection = false;
-                            continue;
-                        }
-
-                        if (inDiagnosisSection && !string.IsNullOrWhiteSpace(rawRowText))
-                        {
-                            diagnosisItems.Add(new ExtractedDiagnosisItem(rawRowText, lineKey, rowAvgConf,
-                                orderedRow.All(block => block.Measured)));
-                        }
-                        else if (inSymptomSection && !string.IsNullOrWhiteSpace(rawRowText))
-                        {
+                        if (!IsOcrFieldValue(rawRowText)) continue;
+                        if (inDiagnosisSection)
+                            diagnosisItems.Add(CreateDiagnosis(rawRowText, lineKey, orderedRow));
+                        else if (inSymptomSection)
                             symptomItems.Add(rawRowText);
+                        else if (i < 4 && reportHeaderTitle is null && inlineConclusion.Length == 0 &&
+                            IsValidReportTypeLabel(rawRowText) && LooksLikeReportTitle(rawRowText))
+                        {
+                            reportHeaderTitle = rawRowText;
+                            reportHeaderConfidence = orderedRow.All(block => block.Confidence.HasValue)
+                                ? orderedRow.Average(block => block.Confidence) : null;
+                            reportHeaderPage = pageGroup.Key;
                         }
                     }
 
@@ -1532,8 +1589,8 @@ public sealed class OcrReviewService(
                 clinicalSummary = symptomItems.Count > 0
                     ? $"【診斷結論】{diagSummary}\n【臨床主訴】{string.Join("、", symptomItems)}"
                     : diagSummary;
-                clinicalSummaryConf = verifiedManifest is not null && diagnosisItems.Any(d => !d.HasMeasuredConfidence)
-                    ? null : Math.Round(diagnosisItems.Average(d => d.Confidence), 2);
+                clinicalSummaryConf = diagnosisItems.All(d => d.HasMeasuredConfidence)
+                    ? diagnosisItems.Average(d => d.Confidence) : null;
             }
 
             return new DeidDiskPayload(
@@ -1541,12 +1598,17 @@ public sealed class OcrReviewService(
                 maskedCount,
                 avgConfidence,
                 reportHeaderTitle,
+                reportHeaderConfidence,
+                reportHeaderPage,
                 studyNumber,
                 studyNumberConf,
+                studyNumberPage,
                 studyDate,
                 studyDateConf,
+                studyDatePage,
                 specialty,
                 specialtyConf,
+                specialtyPage,
                 clinicalSummary,
                 clinicalSummaryConf,
                 diagnosisItems,
@@ -1564,6 +1626,48 @@ public sealed class OcrReviewService(
         value.Contains("診所", StringComparison.Ordinal) ||
         value.Contains("Hospital", StringComparison.OrdinalIgnoreCase) ||
         value.Contains("Medical Center", StringComparison.OrdinalIgnoreCase);
+
+    private static (string Label, string Value) SplitOcrLabel(string text)
+    {
+        var separator = text.IndexOfAny(['：', ':']);
+        return separator < 0 ? (text.Trim(), string.Empty) :
+            (text[..separator].Trim(), text[(separator + 1)..].Trim());
+    }
+
+    private static bool IsOcrUiNoise(string text) =>
+        text.Contains("回查詢畫面", StringComparison.Ordinal) ||
+        text.Contains("調閱本報告影像", StringComparison.Ordinal) ||
+        text.Contains("調閱所有影像", StringComparison.Ordinal) ||
+        text.Contains("列印報告", StringComparison.Ordinal) ||
+        text.Contains("關閉視窗", StringComparison.Ordinal);
+
+    private static bool IsOcrFieldValue(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        text is not ("[DATE]" or "[HOSPITAL]" or "—") &&
+        !text.Contains("[ID]", StringComparison.Ordinal) &&
+        !text.Contains("[PERSON]", StringComparison.Ordinal) &&
+        !IsOcrUiNoise(text);
+
+    private static bool IsSectionTerminator(string header, string text) =>
+        header.StartsWith("Endoscopic Findings", StringComparison.OrdinalIgnoreCase) ||
+        header.StartsWith("Findings", StringComparison.OrdinalIgnoreCase) ||
+        header.StartsWith("Procedure", StringComparison.OrdinalIgnoreCase) ||
+        header.StartsWith("Technique", StringComparison.OrdinalIgnoreCase) ||
+        header.StartsWith("Checker", StringComparison.OrdinalIgnoreCase) ||
+        header.StartsWith("Physician", StringComparison.OrdinalIgnoreCase) ||
+        header is "檢查所見" or "影像所見" or "報告者" or "操作者" or "病歷號碼" or "病患姓名" or "檢查單號" ||
+        text.Contains("醫師", StringComparison.Ordinal);
+
+    private static bool LooksLikeReportTitle(string text) =>
+        text.Contains("報告", StringComparison.Ordinal) || text.EndsWith("檢查", StringComparison.Ordinal) ||
+        text.Contains("Report", StringComparison.OrdinalIgnoreCase);
+
+    private static ExtractedDiagnosisItem CreateDiagnosis(string text, string lineKey, IEnumerable<OcrBlock> blocks)
+    {
+        var contributingBlocks = blocks.ToArray();
+        return new(text, lineKey, contributingBlocks.Average(block => block.Confidence ?? 0.95),
+            contributingBlocks.All(block => block.Confidence.HasValue));
+    }
 
     private static bool IsValidReportTypeLabel(string value)
     {
@@ -1594,40 +1698,56 @@ public sealed class OcrReviewService(
     internal static (string? Date, double? Confidence) ReadVerifiedStudyDate(
         IEnumerable<(int Page, int X, int Y, string Text, double Confidence)> input)
     {
+        var (date, confidence, _) = ReadVerifiedStudyDateSource(input);
+        return (date, confidence);
+    }
+
+    private static (string? Date, double? Confidence, int? Page) ReadVerifiedStudyDateSource(
+        IEnumerable<(int Page, int X, int Y, string Text, double Confidence)> input)
+    {
         var blocks = input.ToArray();
-        var labels = blocks.Where(b => b.Text.Trim().TrimEnd(':', '：').TrimEnd() is var label &&
-            (label == "檢查日期" || label.Equals("Study Date", StringComparison.OrdinalIgnoreCase))).ToArray();
-        if (labels.Length != 1) return (null, null);
+        var labels = blocks.Where(block => IsExamDateLabel(SplitOcrLabel(block.Text).Label)).ToArray();
+        if (labels.Length == 0)
+            labels = blocks.Where(block => IsStudyDateLabel(SplitOcrLabel(block.Text).Label)).ToArray();
+        if (labels.Length != 1) return (null, null, null);
 
         var anchor = labels[0];
+        var (_, inlineValue) = SplitOcrLabel(anchor.Text);
+        if (inlineValue.Length > 0)
+            return TryParseOcrDate(inlineValue, out var inlineDate)
+                ? DateResult(inlineDate, anchor.Confidence, anchor.Page) : (null, null, null);
+
         // Date boxes can start slightly below their labels. Do not cross into the next OCR row.
         var right = blocks.Where(b => b.Page == anchor.Page && b.X > anchor.X &&
             Math.Abs((long)b.Y - anchor.Y) <= 8).OrderBy(b => b.X).ToArray();
-        if (right.Length == 0 || !ParseDate(right[0].Text, out var date) ||
-            (right.Length > 1 && (right[1].X == right[0].X || ParseDate(right[1].Text, out _))))
-            return (null, null);
-        return (date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-            right[0].Confidence is >= 0 and <= 1 ? Math.Round(right[0].Confidence, 2) : null);
+        if (right.Length == 0 || !TryParseOcrDate(right[0].Text, out var date) ||
+            (right.Length > 1 && (right[1].X == right[0].X || TryParseOcrDate(right[1].Text, out _))))
+            return (null, null, null);
+        return DateResult(date, right[0].Confidence, anchor.Page);
 
-        static bool ParseDate(string text, out DateOnly date) => DateOnly.TryParseExact(
-            text.Trim(), ["yyyy-M-d", "yyyy/M/d", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+        static (string, double?, int) DateResult(DateOnly date, double confidence, int page) =>
+            (date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), confidence is >= 0 and <= 1 ? confidence : null, page);
     }
 
-    private static string NormalizeDateString(string raw)
-    {
-        var digits = new string(raw.Where(char.IsDigit).ToArray());
-        if (digits.Length == 8 &&
-            DateOnly.TryParseExact(digits, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
-        {
-            return parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        }
-        return raw;
-    }
+    private static bool IsExamDateLabel(string label) => label.ToUpperInvariant() is
+        "檢查日期" or "執行日期" or "EXAM DATE" or "STUDY DATE";
 
-    private static void ApplyEditsToEntities(ClinicalReport report, CaseReviewDetailDto detail, long reviewerId, bool markConfirmedAsApproved)
+    private static bool IsStudyDateLabel(string label) => IsExamDateLabel(label) ||
+        label.ToUpperInvariant() is "報告日期" or "記錄日期" or "REPORT DATE";
+
+    private static bool TryParseOcrDate(string text, out DateOnly date) => DateOnly.TryParseExact(
+        text.Trim(), ["yyyy-M-d", "yyyy/M/d", "yyyy.M.d", "yyyyMMdd"],
+        CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+
+    internal static void ApplyEditsToEntities(ClinicalReport report, CaseReviewDetailDto detail, long reviewerId,
+        bool markConfirmedAsApproved, CaseReviewDetailDto? current = null)
     {
         foreach (var field in detail.RequiredFields)
         {
+            if (current is not null && string.IsNullOrWhiteSpace(field.Value) &&
+                current.RequiredFields.Any(source => source.Key == field.Key && string.IsNullOrWhiteSpace(source.Value)))
+                continue;
+
             switch (field.Key)
             {
                 case "study_number":
@@ -1748,6 +1868,11 @@ public sealed class OcrReviewService(
 
     private static string BuildTwCoreFhirBundleJson(ClinicalReport report, CaseReviewDetailDto detail)
     {
+        var reviewedReportType = detail.RequiredFields
+            .FirstOrDefault(field => field.Key is "reportType" or "report_type")?.Value;
+        if (string.IsNullOrWhiteSpace(reviewedReportType))
+            reviewedReportType = detail.ReportType;
+
         var patientRef = $"Patient/pat-{report.PatientId ?? report.ReportId}";
         var entries = new List<object>
         {
@@ -1797,7 +1922,7 @@ public sealed class OcrReviewService(
                 id = $"dr-{report.ReportId}",
                 meta = new { profile = new[] { "https://twcore.mohw.gov.tw/ig/twcore/StructureDefinition/DiagnosticReport-twcore" } },
                 status = "final",
-                code = new { text = detail.ReportType },
+                code = new { text = reviewedReportType },
                 subject = new { reference = patientRef },
                 effectiveDateTime = report.StudyDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? report.UploadedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 result = obsRefs,
