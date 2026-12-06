@@ -331,15 +331,13 @@ else
                                 var isEditing = _editingObsItem == observationKey;
                                 <tr>
                                     <td>
+                                        @row.Item
                                         @if (row.Key is not null && row.SourcePage is { } sourcePage)
                                         {
-                                            <button type="button" class="result-text as-link" @onclick="() => HighlightObservation(row)">
-                                                @row.Item <span class="muted small">第 @sourcePage 頁</span>
+                                            <button type="button" class="as-link small ms-1 text-decoration-underline"
+                                                    @onclick="() => HighlightObservation(row)" aria-label="@($"{row.Item}，第 {sourcePage} 頁")">
+                                                第 @sourcePage 頁
                                             </button>
-                                        }
-                                        else
-                                        {
-                                            @row.Item
                                         }
                                     </td>
                                     <td>
@@ -359,20 +357,13 @@ else
                                     <td>@row.ReferenceRange</td>
                                     <td><StatusBadge Tone="flag.Tone" Text="@flag.Label" /></td>
                                     <td>
-                                        @if (row.CodeMapped)
+                                        @if (HasObservationCode(row))
                                         {
-                                            <StatusBadge Tone="BadgeTone.Ok" Text="@(row.TestCode ?? "已對應")" />
-                                        }
-                                        else if (IsFormal)
-                                        {
-                                            <span class="muted">未對應</span>
+                                            <StatusBadge Tone="BadgeTone.Ok" Text="@(row.TestCode!)" />
                                         }
                                         else
                                         {
-                                            <button type="button" class="map-btn" disabled="@EditsDisabled" @onclick="() => MapCode(row)"
-                                                    title="點此對應標準編碼">
-                                                未對應・點此對應
-                                            </button>
+                                            <span class="muted">未對應</span>
                                         }
                                     </td>
                                     @if (!ReadOnly)
@@ -437,7 +428,7 @@ else
                 }
                 else
                 {
-                    <span><b>Observation（@missing.Item）.code</b> 缺少標準編碼。請於「檢查數值」補上編碼後重新送出。</span>
+                    <span><b>Observation（@missing.Item）.code</b> 缺少標準編碼。</span>
                 }
             </div>
         }
@@ -634,7 +625,10 @@ else
 
     private bool AllConfirmed => _detail is not null && ConfirmedCount == _detail.ImportantResults.Count;
 
-    private int UnmappedCount => _detail?.Observations.Count(o => !o.CodeMapped) ?? 0;
+    private static bool HasObservationCode(ObservationRow row) =>
+        row.CodeMapped && !string.IsNullOrWhiteSpace(row.TestCode);
+
+    private int UnmappedCount => _detail?.Observations.Count(row => !HasObservationCode(row)) ?? 0;
 
     private string SheetNote => HighlightedObservation is { } observation
         ? $"檢查數值來源：{observation.Item}，第 {observation.SourcePage} 頁。"
@@ -647,7 +641,7 @@ else
         : (_detail?.LastFhirSubmitAt is { } at ? $"上次送出 {at:MM/dd HH:mm}・" : string.Empty)
           + (UnmappedCount > 0 ? $"驗證失敗 {UnmappedCount} 項" : "驗證可通過");
 
-    private ObservationRow? FirstUnmapped => _detail?.Observations.FirstOrDefault(o => !o.CodeMapped);
+    private ObservationRow? FirstUnmapped => _detail?.Observations.FirstOrDefault(row => !HasObservationCode(row));
 
     private string GetDeidentifiedPageImageUrl()
     {
@@ -911,12 +905,6 @@ else
     {
         _editingObsItem = null;
         Snackbar.Add($"已更新 {row.Item} 數值為 {row.Value} {row.Unit}（儲存草稿或送出後寫入）", Severity.Info);
-    }
-
-    private void MapCode(ObservationRow row)
-    {
-        row.CodeMapped = true;
-        Snackbar.Add($"{row.Item} 已對應標準編碼", Severity.Success);
     }
 
     private async Task SaveDraftAsync()

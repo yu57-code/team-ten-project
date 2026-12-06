@@ -26,14 +26,20 @@ public sealed class OcrReviewService(
     private const string ObservationNumber = @"[-+]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?";
     private const string ObservationUnit = @"(?:[0-9]+(?:\^[+-]?[0-9]+)?/)?[\p{L}%µμ°/][\p{L}\p{N}%µμ°/·×^.\-]*";
     private const string ObservationBounds = "(?<low>" + ObservationNumber + @")\s*[~～–—-]\s*(?<high>" + ObservationNumber + ")";
+    private const string ObservationLimit = @"(?<comparison>[<>]=?|[≤≥])\s*(?<limit>" + ObservationNumber + ")";
+    private const string ObservationResultText = @"陰性|陽性|未檢出|檢出|not[ \t]+detected|negative|positive|detected";
     private const RegexOptions ObservationRegexOptions = RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking;
 
     private static readonly Regex ObservationLine = new(
-        @"^(?<item>[^:：\r\n]+)[:：]\s*(?<value>" + ObservationNumber + @")\s*(?<unit>" + ObservationUnit +
-        @")?(?:\s+(?<flag>[HLN]))?\s*(?:[（(]\s*(?:(?:範圍|參考值|參考範圍|Ref)\s*[:：]?\s*)?" +
-        ObservationBounds + @"\s*(?:" + ObservationUnit + @")?\s*[)）])?(?:\s+(?<endFlag>[HLN]))?$",
+        @"^(?<item>[^:：\r\n]+)[:：]\s*(?<value>" + ObservationLimit + "|" + ObservationNumber + "|" +
+        ObservationResultText + ")(?<tail>.*)$",
         ObservationRegexOptions);
+    private static readonly Regex ObservationInlineRange = new(
+        @"[（(]\s*(?:(?:範圍|參考值|參考範圍|Ref)\s*[:：]?\s*)?(?<range>" + ObservationBounds + "|" +
+        ObservationLimit + @")\s*(?:" + ObservationUnit + @")?\s*[)）]", ObservationRegexOptions);
     private static readonly Regex ObservationRange = new("^" + ObservationBounds + "$", ObservationRegexOptions);
+    private static readonly Regex ObservationSingleLimit = new("^" + ObservationLimit + "$", ObservationRegexOptions);
+    private static readonly Regex ObservationUnitValue = new("^" + ObservationUnit + "$", ObservationRegexOptions);
     private static readonly Regex ObservationNumericValue = new("^" + ObservationNumber + "$", ObservationRegexOptions);
     private static readonly HashSet<string> ObservationMetadataLabels = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -51,6 +57,7 @@ public sealed class OcrReviewService(
 
     internal sealed record ExtractedDiagnosisItem(string Text, string LineKey, double Confidence, bool HasMeasuredConfidence);
     private sealed record OcrBlock(int Page, int X, int Y, string RawText, string DisplayText, double? Confidence);
+    private sealed record ObservationSourceLine(int Page, string Key, string Text);
 
     private static readonly HashSet<string> ConclusionHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -237,64 +244,170 @@ public sealed class OcrReviewService(
         values.Any(value => value is >= 0 and < 0.85);
 
     internal static List<ReviewObservationRowDto> ProjectReviewerObservations(IEnumerable<ReviewDocPageDto> pages,
-        Guid ocrAttemptId, IReadOnlyCollection<ObservationResult> stored)
+        Guid ocrAttemptId, IReadOnlyCollection<ObservationResult> stored, byte[]? verifiedManifest = null)
     {
+        var pageGroups = pages.Select(page => page.Lines
+            .Where(line => line.Key is not null && !line.IsPlaceholder && line.Text.Length <= 350)
+            .Select(line => new ObservationSourceLine(page.Number, line.Key!, line.Text.Trim().Replace('−', '-'))).ToArray())
+            .ToArray();
+        var structured = ReadStructuredObservations(verifiedManifest, pageGroups.SelectMany(page => page).ToArray(), ocrAttemptId);
         var sources = new List<ReviewObservationRowDto>();
-        foreach (var page in pages)
+        foreach (var page in pageGroups)
         {
-            foreach (var line in page.Lines)
+            var skipSection = false;
+            foreach (var line in page)
             {
-                if (line.Key is null || line.IsPlaceholder || line.Text.Length > 350 ||
-                    !IsOcrFieldValue(line.Text)) continue;
+                var header = SplitOcrLabel(line.Text).Label;
+                var firstColumn = line.Text.Split("  ", 2, StringSplitOptions.TrimEntries)[0];
+                var startsSection = ConclusionHeaders.Contains(header) || SymptomHeaders.Contains(header) ||
+                    ConclusionHeaders.Contains(firstColumn) || SymptomHeaders.Contains(firstColumn);
+                var endsSection = IsSectionTerminator(header, line.Text);
+                if (startsSection) skipSection = true;
+                else if (endsSection) skipSection = false;
 
-                var text = line.Text.Trim().Replace('−', '-');
-                var match = ObservationLine.Match(text);
-                if (!match.Success)
-                {
-                    // The displayed row separates OCR blocks with two spaces. Only infer a table value
-                    // when it has an explicit unit or reference range.
-                    var columns = text.Split("  ", 2, StringSplitOptions.TrimEntries);
-                    if (columns.Length != 2) continue;
-                    match = ObservationLine.Match($"{columns[0]}: {columns[1]}");
-                    if (!match.Groups["unit"].Success && !match.Groups["low"].Success) continue;
-                }
-                if (!match.Success || ParseObservationNumber(match.Groups["value"].Value) is not { } number) continue;
-                var item = match.Groups["item"].Value.Trim();
-                if (item.Length is < 2 or > 80 || !item.Any(char.IsLetter) ||
-                    ObservationMetadataLabels.Contains(item) || ConclusionHeaders.Contains(item) || SymptomHeaders.Contains(item) ||
-                    IsStudyDateLabel(item) || IsSectionTerminator(item, text) ||
-                    item.StartsWith("病歷", StringComparison.Ordinal) || item.StartsWith("姓名", StringComparison.Ordinal) ||
-                    item.StartsWith("病患", StringComparison.Ordinal) || item.StartsWith("出生", StringComparison.Ordinal) ||
-                    item.Contains("日期", StringComparison.Ordinal) || item.Contains("時間", StringComparison.Ordinal) ||
-                    item.Contains("期間", StringComparison.Ordinal) || item.Any(char.IsControl)) continue;
-
-                var low = ParseObservationNumber(match.Groups["low"].Value);
-                var high = ParseObservationNumber(match.Groups["high"].Value);
-                if (match.Groups["low"].Success && (low is null || high is null || low > high)) continue;
-                var unit = match.Groups["unit"].Value;
-                var flagText = match.Groups["endFlag"].Success ? match.Groups["endFlag"].Value : match.Groups["flag"].Value;
-                if (flagText.Length == 0 && unit.ToUpperInvariant() is "H" or "L" or "N")
-                {
-                    flagText = unit;
-                    unit = string.Empty;
-                }
-
-                if (unit.Length > 40) continue;
-                var flag = MapObservationFlag(flagText);
-                var sourceHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-                sources.Add(new()
-                {
-                    Key = $"{ObservationSourcePrefix}{ocrAttemptId:N}:{line.Key}:{sourceHash}",
-                    SourcePage = page.Number, SourceLineKey = line.Key, Item = item,
-                    Value = match.Groups["value"].Value, Unit = unit,
-                    ReferenceRange = low is not null && high is not null
-                        ? FormattableString.Invariant($"{low:G29}–{high:G29}") : "—",
-                    Flag = flag == ReviewObservationFlag.None ? CompareObservationRange(number, low, high) : flag
-                });
+                if (structured.TryGetValue(line.Key, out var verifiedRow))
+                    sources.Add(verifiedRow);
+                else if (!skipSection && !endsSection && IsOcrFieldValue(line.Text) &&
+                    ReadObservationFromText(line, ocrAttemptId) is { } textRow)
+                    sources.Add(textRow);
             }
         }
 
         return MatchReviewerObservations(sources, stored).Select(row => WithStoredCode(row.Source, row.Entity)).ToList();
+    }
+
+    private static Dictionary<string, ReviewObservationRowDto> ReadStructuredObservations(byte[]? verifiedManifest,
+        IReadOnlyList<ObservationSourceLine> lines, Guid ocrAttemptId)
+    {
+        var rows = new Dictionary<string, ReviewObservationRowDto>(StringComparer.Ordinal);
+        if (verifiedManifest is null) return rows;
+        using var document = JsonDocument.Parse(verifiedManifest);
+        if (document.RootElement.ValueKind != JsonValueKind.Object) return rows;
+        var root = document.RootElement;
+        if (!root.TryGetProperty("observations", out var observations) || observations.ValueKind != JsonValueKind.Array)
+        {
+            if (!root.TryGetProperty("fields", out var fields) || fields.ValueKind != JsonValueKind.Object ||
+                !fields.TryGetProperty("observations", out observations) || observations.ValueKind != JsonValueKind.Array)
+                return rows;
+        }
+
+        foreach (var observation in observations.EnumerateArray().Take(512))
+        {
+            if (observation.ValueKind != JsonValueKind.Object) continue;
+            var item = ReadObservationString(observation, "item", "name", "test_name", "label");
+            var value = ReadObservationString(observation, "value", "value_text", "result");
+            var unit = ReadObservationString(observation, "unit", "unit_code") ?? string.Empty;
+            if (unit is "—" or "-") unit = string.Empty;
+            var reference = ReadObservationString(observation, "reference_range", "reference", "range") ?? "—";
+            var flag = MapObservationFlag(ReadObservationString(observation, "flag", "abnormal_flag"));
+            if (item is null || !IsObservationLabel(item) || !IsValidReviewedObservationValue(value) ||
+                unit.Length > 40 || unit.Any(char.IsControl) || (unit.Length != 0 && !IsOcrFieldValue(unit)) ||
+                reference.Length > 150 || reference.Any(char.IsControl) ||
+                (reference != "—" && !IsOcrFieldValue(reference))) continue;
+
+            var lineKey = ReadObservationString(observation, "source_line_key", "sourceLineKey", "line_key", "lineKey");
+            int? page = null;
+            foreach (var pageKey in new[] { "source_page", "sourcePage", "page" })
+                if (page is null && observation.TryGetProperty(pageKey, out var sourcePage) &&
+                    sourcePage.ValueKind == JsonValueKind.Number && sourcePage.TryGetInt32(out var pageNumber))
+                    page = pageNumber;
+            var matching = lines.Where(line => (lineKey is null || line.Key == lineKey) &&
+                (page is null || line.Page == page) && IsOcrFieldValue(line.Text) &&
+                MatchesObservationText(line.Text, item, value!)).Take(2).ToArray();
+            if (matching.Length != 1) continue;
+            var line = matching[0];
+            rows.TryAdd(line.Key, CreateObservation(line, ocrAttemptId, item, value!, unit, reference, flag));
+        }
+        return rows;
+    }
+
+    private static string? ReadObservationString(JsonElement element, params string[] keys)
+    {
+        foreach (var key in keys)
+            if (element.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String &&
+                field.GetString()?.Trim() is { Length: > 0 } value)
+                return value;
+        return null;
+    }
+
+    private static bool MatchesObservationText(string text, string item, string value)
+    {
+        if (!text.StartsWith(item, StringComparison.OrdinalIgnoreCase) || text.Length == item.Length ||
+            (text[item.Length] is not (':' or '：') && !char.IsWhiteSpace(text[item.Length]))) return false;
+        var body = text[item.Length..].TrimStart(' ', '\t', ':', '：');
+        var expected = NormalizeObservationEvidence(value);
+        if (!expected.Any(char.IsAsciiDigit))
+            return body.StartsWith(value, StringComparison.OrdinalIgnoreCase) &&
+                (body.Length == value.Length || !char.IsLetterOrDigit(body[value.Length]));
+        var content = NormalizeObservationEvidence(body);
+        return content.StartsWith(expected, StringComparison.OrdinalIgnoreCase) &&
+            (content.Length == expected.Length || (!char.IsAsciiDigit(content[expected.Length]) &&
+                content[expected.Length] is not ('.' or ',')));
+    }
+
+    private static string NormalizeObservationEvidence(string text) =>
+        string.Concat(text.Where(character => !char.IsWhiteSpace(character)))
+            .Replace('−', '-').Replace('＜', '<').Replace('＞', '>')
+            .Replace("≤", "<=", StringComparison.Ordinal).Replace("≥", ">=", StringComparison.Ordinal);
+
+    private static ReviewObservationRowDto? ReadObservationFromText(ObservationSourceLine line, Guid ocrAttemptId)
+    {
+        var text = line.Text.Replace('＜', '<').Replace('＞', '>');
+        var columns = text.Split("  ", 2, StringSplitOptions.TrimEntries);
+        var table = columns.Length == 2 && !columns[0].Contains(':') && !columns[0].Contains('：')
+            ? ObservationLine.Match($"{columns[0]}: {columns[1]}") : Match.Empty;
+        var fromTable = table.Success;
+        var match = fromTable ? table : ObservationLine.Match(text);
+        if (!match.Success) return null;
+        var item = match.Groups["item"].Value.Trim();
+        var value = match.Groups["value"].Value;
+        var rawTail = match.Groups["tail"].Value;
+        var tail = match.Groups["tail"].Value.TrimStart();
+        var number = ParseObservationNumber(value);
+        if (!IsObservationLabel(item) || !IsValidReviewedObservationValue(value) ||
+            (value.Any(char.IsAsciiDigit) && number is null && !match.Groups["comparison"].Success) ||
+            (!value.Any(char.IsAsciiDigit) && rawTail.Length > 0 && char.IsLetterOrDigit(rawTail[0])) ||
+            (tail.Length > 1 && tail[0] is '.' or ',' && char.IsAsciiDigit(tail[1]))) return null;
+        var range = ObservationInlineRange.Match(tail);
+        var reference = range.Success ? range.Groups["range"].Value : "—";
+        if (range.Groups["low"].Success && ReadObservationRange(reference) is not { Low: not null, High: not null })
+            return null;
+
+        var tokens = tail.Split([' ', '\t', '（', '(', '，', ',', '、', '；', ';'], 3, StringSplitOptions.RemoveEmptyEntries);
+        var first = tail.StartsWith('（') || tail.StartsWith('(') ? string.Empty : tokens.FirstOrDefault() ?? string.Empty;
+        var flag = MapObservationFlag(first);
+        var unit = flag == ReviewObservationFlag.None && first.Length <= 40 && ObservationUnitValue.IsMatch(first)
+            ? first : string.Empty;
+        if (unit.Length > 0 && tokens.Length > 1) flag = MapObservationFlag(tokens[1]);
+        if (flag == ReviewObservationFlag.None && range.Success)
+            flag = MapObservationFlag(tail[(range.Index + range.Length)..].Trim());
+        if (unit.Length == 0 && ((value.Length == 4 && number is >= 1900 and <= 2099) ||
+            (fromTable && !range.Success && number is not null))) return null;
+
+        return CreateObservation(line, ocrAttemptId, item, value, unit, reference, flag);
+    }
+
+    private static bool IsObservationLabel(string item) =>
+        item.Length is >= 2 and <= 80 && item.Any(char.IsLetter) && !item.Any(char.IsControl) && IsOcrFieldValue(item) &&
+        !ObservationMetadataLabels.Contains(item) && !ConclusionHeaders.Contains(item) && !SymptomHeaders.Contains(item) &&
+        !IsStudyDateLabel(item) && !IsSectionTerminator(item, item) &&
+        !item.StartsWith("病歷", StringComparison.Ordinal) && !item.StartsWith("姓名", StringComparison.Ordinal) &&
+        !item.StartsWith("病患", StringComparison.Ordinal) && !item.StartsWith("出生", StringComparison.Ordinal) &&
+        !item.Contains("日期", StringComparison.Ordinal) && !item.Contains("時間", StringComparison.Ordinal) &&
+        !item.Contains("期間", StringComparison.Ordinal);
+
+    private static ReviewObservationRowDto CreateObservation(ObservationSourceLine line, Guid attempt, string item,
+        string value, string unit, string reference, ReviewObservationFlag flag)
+    {
+        var bounds = ReadObservationRange(reference);
+        var sourceHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(line.Text)));
+        return new()
+        {
+            Key = $"{ObservationSourcePrefix}{attempt:N}:{line.Key}:{sourceHash}",
+            SourcePage = line.Page, SourceLineKey = line.Key, Item = item, Value = value, Unit = unit,
+            ReferenceRange = FormatObservationRange(reference, bounds),
+            Flag = flag == ReviewObservationFlag.None ? CompareObservationRange(ParseObservationNumber(value), bounds) : flag
+        };
     }
 
     // Source keys bind both the OCR attempt and the exact published row. Older rows without source keys can
@@ -311,7 +424,7 @@ public sealed class OcrReviewService(
         {
             var matchKey = ObservationNameAndUnit(source.Item, source.Unit);
             var exact = keyed[source.Key];
-            if (exact.Count() == 1 && ObservationNameAndUnit(exact.First().TestName, exact.First().UnitCode) == matchKey)
+            if (exact.Count() == 1 && string.Equals(exact.First().TestName?.Trim(), source.Item, StringComparison.OrdinalIgnoreCase))
                 yield return (source, exact.First());
             else if (!exact.Any() && sourceCounts[matchKey].Count() == 1 && legacy[matchKey].Count() == 1)
                 yield return (source, legacy[matchKey].First());
@@ -362,20 +475,19 @@ public sealed class OcrReviewService(
         {
             var entity = match.Entity ?? new ObservationResult
             {
-                ReportId = report.ReportId, TestName = match.Source.Item,
-                UnitCode = string.IsNullOrEmpty(match.Source.Unit) ? null : match.Source.Unit
+                ReportId = report.ReportId, TestName = match.Source.Item
             };
             entity.SourceLocation = string.IsNullOrWhiteSpace(entity.SourceLocation) ? match.Source.Key : entity.SourceLocation;
+            entity.UnitCode = string.IsNullOrEmpty(match.Source.Unit) ? null : match.Source.Unit;
             entity.ValueText = edited.Value.Trim();
             entity.ValueNumber = ParseObservationNumber(entity.ValueText);
-            var bounds = ObservationRange.Match(match.Source.ReferenceRange);
-            if (bounds.Success)
+            var bounds = ReadObservationRange(match.Source.ReferenceRange);
+            if (bounds.Low is not null || bounds.High is not null)
             {
-                entity.ReferenceLow = ParseObservationNumber(bounds.Groups["low"].Value);
-                entity.ReferenceHigh = ParseObservationNumber(bounds.Groups["high"].Value);
+                entity.ReferenceLow = bounds.Low;
+                entity.ReferenceHigh = bounds.High;
             }
-            var flag = CompareObservationRange(entity.ValueNumber, entity.ReferenceLow, entity.ReferenceHigh);
-            if (flag == ReviewObservationFlag.None) flag = match.Source.Flag;
+            var flag = RecalculateObservationFlag(match.Source, entity.ValueText, bounds);
             entity.AbnormalFlag = flag switch
             {
                 ReviewObservationFlag.High => "H",
@@ -398,9 +510,56 @@ public sealed class OcrReviewService(
             CultureInfo.InvariantCulture, out var value) &&
         value is > -1_000_000_000_000m and < 1_000_000_000_000m && decimal.Round(value, 6) == value ? value : null;
 
-    private static ReviewObservationFlag CompareObservationRange(decimal? value, decimal? low, decimal? high) =>
-        value is not { } number || low is null || high is null ? ReviewObservationFlag.None :
-        number < low ? ReviewObservationFlag.Low : number > high ? ReviewObservationFlag.High : ReviewObservationFlag.Normal;
+    private static (decimal? Low, decimal? High, bool Exclusive) ReadObservationRange(string text)
+    {
+        text = text.Trim().Replace('−', '-');
+        var range = ObservationRange.Match(text);
+        if (range.Success)
+        {
+            var low = ParseObservationNumber(range.Groups["low"].Value);
+            var high = ParseObservationNumber(range.Groups["high"].Value);
+            return low is not null && high is not null && low <= high ? (low, high, false) : (null, null, false);
+        }
+        var single = ObservationSingleLimit.Match(text);
+        if (!single.Success || ParseObservationNumber(single.Groups["limit"].Value) is not { } limit)
+            return (null, null, false);
+
+        return single.Groups["comparison"].Value switch
+        {
+            ">" => (limit, null, true),
+            ">=" or "≥" => (limit, null, false),
+            "<" => (null, limit, true),
+            _ => (null, limit, false)
+        };
+    }
+
+    private static string FormatObservationRange(string original, (decimal? Low, decimal? High, bool Exclusive) bounds) =>
+        bounds switch
+        {
+            ({ } low, { } high, _) when low <= high => FormattableString.Invariant($"{low:G29}–{high:G29}"),
+            ({ } low, null, true) => FormattableString.Invariant($"> {low:G29}"),
+            ({ } low, null, false) => FormattableString.Invariant($"≥ {low:G29}"),
+            (null, { } high, true) => FormattableString.Invariant($"< {high:G29}"),
+            (null, { } high, false) => FormattableString.Invariant($"≤ {high:G29}"),
+            _ => original
+        };
+
+    private static ReviewObservationFlag RecalculateObservationFlag(ReviewObservationRowDto source, string value,
+        (decimal? Low, decimal? High, bool Exclusive) bounds) =>
+        value.Trim() == source.Value.Trim() || (bounds.Low is null && bounds.High is null) ? source.Flag :
+            CompareObservationRange(ParseObservationNumber(value.Trim()), bounds);
+
+    private static ReviewObservationFlag CompareObservationRange(decimal? value,
+        (decimal? Low, decimal? High, bool Exclusive) bounds)
+    {
+        if (value is not { } number || (bounds.Low is null && bounds.High is null) || bounds.Low > bounds.High)
+            return ReviewObservationFlag.None;
+        if (bounds.Low is { } low && (number < low || (bounds.Exclusive && number == low)))
+            return ReviewObservationFlag.Low;
+        if (bounds.High is { } high && (number > high || (bounds.Exclusive && number == high)))
+            return ReviewObservationFlag.High;
+        return ReviewObservationFlag.Normal;
+    }
 
     private static double? CandidateConfidence(ReviewFieldDto field) =>
         field.Candidates.Count == 1 ? field.Candidates[0].Confidence : null;
@@ -469,7 +628,7 @@ public sealed class OcrReviewService(
         var fieldSourceVersion = ReviewService.CreateFieldSourceVersion(publication.Version, fieldEvidence.Data);
         var storedObservations = await db.ObservationResults.AsNoTracking()
             .Where(observation => observation.ReportId == id).ToListAsync(token);
-        var observations = ProjectReviewerObservations(payload.Pages, publication.OcrAttemptId, storedObservations);
+        var observations = ProjectReviewerObservations(payload.Pages, publication.OcrAttemptId, storedObservations, publication.Manifest);
         var detail = new CaseReviewDetailDto
         {
             CaseId = id.ToString(CultureInfo.InvariantCulture), PublicationVersion = publication.Version,
@@ -583,7 +742,7 @@ public sealed class OcrReviewService(
                 draft.Results is null || draft.Results.Count != current.ImportantResults.Count ||
                 draft.Results.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
                     pair.First.Title is null || pair.First.Title.Length > 2000 || pair.First.Title.Any(char.IsControl)) ||
-                draft.Observations is null || !CanApplyObservationDraft(current.Observations, draft.Observations))
+                draft.Observations is null || !TryReadObservationDraft(current.Observations, draft.Observations, out var observationEdits))
                 return false;
 
             foreach (var field in current.RequiredFields)
@@ -594,8 +753,15 @@ public sealed class OcrReviewService(
                 currentResult.Title = saved.Title;
                 currentResult.Confirmed = saved.Confirmed;
             }
-            foreach (var (saved, currentObservation) in draft.Observations.Zip(current.Observations))
-                currentObservation.Value = saved.Value;
+            foreach (var (index, value) in observationEdits)
+            {
+                var source = current.Observations[index];
+                current.Observations[index] = source with
+                {
+                    Value = value,
+                    Flag = RecalculateObservationFlag(source, value, ReadObservationRange(source.ReferenceRange))
+                };
+            }
             current.Comment = draft.Comment;
             return true;
         }
@@ -605,11 +771,26 @@ public sealed class OcrReviewService(
         }
     }
 
-    private static bool CanApplyObservationDraft(List<ReviewObservationRowDto> current, List<ReviewerDraftObservation> saved) =>
-        (saved.Count == 0 && current.All(row => row.Key is not null)) ||
-        (saved.Count == current.Count && saved.Zip(current).All(pair =>
-            pair.First is not null && pair.First.Key == pair.Second.Key && pair.First.Item == pair.Second.Item &&
-            pair.First.Unit == pair.Second.Unit && IsValidReviewedObservationValue(pair.First.Value)));
+    private static bool TryReadObservationDraft(List<ReviewObservationRowDto> current, List<ReviewerDraftObservation> saved,
+        out Dictionary<int, string> edits)
+    {
+        edits = [];
+        if (saved.Count > current.Count || (saved.Count != current.Count && current.Any(row => row.Key is null))) return false;
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var index = 0; index < current.Count; index++)
+            if (current[index].Key is { } key && !positions.TryAdd(key, index)) return false;
+
+        for (var index = 0; index < saved.Count; index++)
+        {
+            if (saved[index] is not { } row || !IsValidReviewedObservationValue(row.Value)) return false;
+            var position = index;
+            if (row.Key is not null && !positions.TryGetValue(row.Key, out position)) return false;
+            var source = current[position];
+            if (row.Key != source.Key || row.Item != source.Item || row.Unit != source.Unit ||
+                !edits.TryAdd(position, row.Value)) return false;
+        }
+        return true;
+    }
 
     private static bool CanApplyReviewerDraftFields(List<ReviewExtractedFieldDto> current, Dictionary<string, string> saved)
     {

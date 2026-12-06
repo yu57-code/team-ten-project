@@ -331,7 +331,8 @@ internal static class MrnWorkflowIsolationTests
             $child.WaitForExit()
             """);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var execution = LocalDeidProcessRunner.RunAsync("powershell.exe", f.ContentRoot,
+        // The script and marker use absolute paths. Keep the process working directory outside the disposable fixture.
+        var execution = LocalDeidProcessRunner.RunAsync("powershell.exe", Path.GetTempPath(),
             ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, marker],
             TimeSpan.FromSeconds(25), cancel.Token);
         while (!File.Exists(marker))
