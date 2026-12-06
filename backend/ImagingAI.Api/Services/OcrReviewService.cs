@@ -1,6 +1,9 @@
 using System.Globalization;
 using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Auth;
 using ImagingAI.Api.Models;
@@ -19,6 +22,27 @@ public sealed class OcrReviewService(
 {
     private const int ReviewerDraftSchema = 1;
     private const int MaxReviewerDraftBytes = 48 * 1024;
+    private const string ObservationSourcePrefix = "ocr-observation:";
+    private const string ObservationNumber = @"[-+]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?";
+    private const string ObservationUnit = @"(?:[0-9]+(?:\^[+-]?[0-9]+)?/)?[\p{L}%µμ°/][\p{L}\p{N}%µμ°/·×^.\-]*";
+    private const string ObservationBounds = "(?<low>" + ObservationNumber + @")\s*[~～–—-]\s*(?<high>" + ObservationNumber + ")";
+    private const RegexOptions ObservationRegexOptions = RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking;
+
+    private static readonly Regex ObservationLine = new(
+        @"^(?<item>[^:：\r\n]+)[:：]\s*(?<value>" + ObservationNumber + @")\s*(?<unit>" + ObservationUnit +
+        @")?(?:\s+(?<flag>[HLN]))?\s*(?:[（(]\s*(?:(?:範圍|參考值|參考範圍|Ref)\s*[:：]?\s*)?" +
+        ObservationBounds + @"\s*(?:" + ObservationUnit + @")?\s*[)）])?(?:\s+(?<endFlag>[HLN]))?$",
+        ObservationRegexOptions);
+    private static readonly Regex ObservationRange = new("^" + ObservationBounds + "$", ObservationRegexOptions);
+    private static readonly Regex ObservationNumericValue = new("^" + ObservationNumber + "$", ObservationRegexOptions);
+    private static readonly HashSet<string> ObservationMetadataLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "年齡", "歲數", "性別", "科別", "檢查科別", "開單科別", "床號", "病房", "檢查項目", "檢查名稱",
+        "報告名稱", "報告編號", "申請單號", "檢查單號", "Age", "DOB", "Date of Birth", "MRN", "Patient ID",
+        "Patient Name", "Accession No", "Accession No.", "Exam ID", "Order No", "Report Type", "Report Title",
+        "Department", "Specialty", "Division", "Gender", "Sex", "Bed No", "ID", "Name", "Patient Number",
+        "身分證", "身分證字號", "身份證", "身份證字號", "電話"
+    };
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -54,7 +78,7 @@ public sealed class OcrReviewService(
         string Comment);
 
     internal sealed record ReviewerDraftResult(string Key, string Title, bool Confirmed);
-    internal sealed record ReviewerDraftObservation(string Item, string Unit, string Value, bool CodeMapped);
+    internal sealed record ReviewerDraftObservation(string Item, string Unit, string Value, bool CodeMapped, string? Key = null);
 
     internal sealed record DeidDiskPayload(
         List<ReviewDocPageDto> Pages,
@@ -212,6 +236,172 @@ public sealed class OcrReviewService(
     internal static bool HasLowSummaryConfidence(IEnumerable<double?> values) =>
         values.Any(value => value is >= 0 and < 0.85);
 
+    internal static List<ReviewObservationRowDto> ProjectReviewerObservations(IEnumerable<ReviewDocPageDto> pages,
+        Guid ocrAttemptId, IReadOnlyCollection<ObservationResult> stored)
+    {
+        var sources = new List<ReviewObservationRowDto>();
+        foreach (var page in pages)
+        {
+            foreach (var line in page.Lines)
+            {
+                if (line.Key is null || line.IsPlaceholder || line.Text.Length > 350 ||
+                    !IsOcrFieldValue(line.Text)) continue;
+
+                var text = line.Text.Trim().Replace('−', '-');
+                var match = ObservationLine.Match(text);
+                if (!match.Success)
+                {
+                    // The displayed row separates OCR blocks with two spaces. Only infer a table value
+                    // when it has an explicit unit or reference range.
+                    var columns = text.Split("  ", 2, StringSplitOptions.TrimEntries);
+                    if (columns.Length != 2) continue;
+                    match = ObservationLine.Match($"{columns[0]}: {columns[1]}");
+                    if (!match.Groups["unit"].Success && !match.Groups["low"].Success) continue;
+                }
+                if (!match.Success || ParseObservationNumber(match.Groups["value"].Value) is not { } number) continue;
+                var item = match.Groups["item"].Value.Trim();
+                if (item.Length is < 2 or > 80 || !item.Any(char.IsLetter) ||
+                    ObservationMetadataLabels.Contains(item) || ConclusionHeaders.Contains(item) || SymptomHeaders.Contains(item) ||
+                    IsStudyDateLabel(item) || IsSectionTerminator(item, text) ||
+                    item.StartsWith("病歷", StringComparison.Ordinal) || item.StartsWith("姓名", StringComparison.Ordinal) ||
+                    item.StartsWith("病患", StringComparison.Ordinal) || item.StartsWith("出生", StringComparison.Ordinal) ||
+                    item.Contains("日期", StringComparison.Ordinal) || item.Contains("時間", StringComparison.Ordinal) ||
+                    item.Contains("期間", StringComparison.Ordinal) || item.Any(char.IsControl)) continue;
+
+                var low = ParseObservationNumber(match.Groups["low"].Value);
+                var high = ParseObservationNumber(match.Groups["high"].Value);
+                if (match.Groups["low"].Success && (low is null || high is null || low > high)) continue;
+                var unit = match.Groups["unit"].Value;
+                var flagText = match.Groups["endFlag"].Success ? match.Groups["endFlag"].Value : match.Groups["flag"].Value;
+                if (flagText.Length == 0 && unit.ToUpperInvariant() is "H" or "L" or "N")
+                {
+                    flagText = unit;
+                    unit = string.Empty;
+                }
+
+                if (unit.Length > 40) continue;
+                var flag = MapObservationFlag(flagText);
+                var sourceHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+                sources.Add(new()
+                {
+                    Key = $"{ObservationSourcePrefix}{ocrAttemptId:N}:{line.Key}:{sourceHash}",
+                    SourcePage = page.Number, SourceLineKey = line.Key, Item = item,
+                    Value = match.Groups["value"].Value, Unit = unit,
+                    ReferenceRange = low is not null && high is not null
+                        ? FormattableString.Invariant($"{low:G29}–{high:G29}") : "—",
+                    Flag = flag == ReviewObservationFlag.None ? CompareObservationRange(number, low, high) : flag
+                });
+            }
+        }
+
+        return MatchReviewerObservations(sources, stored).Select(row => WithStoredCode(row.Source, row.Entity)).ToList();
+    }
+
+    // Source keys bind both the OCR attempt and the exact published row. Older rows without source keys can
+    // only be adopted when the verified report and the database each have a single matching item and unit.
+    private static IEnumerable<(ReviewObservationRowDto Source, ObservationResult? Entity)> MatchReviewerObservations(
+        IReadOnlyCollection<ReviewObservationRowDto> sources, IReadOnlyCollection<ObservationResult> stored)
+    {
+        var keyed = stored.Where(row => row.SourceLocation?.StartsWith(ObservationSourcePrefix, StringComparison.Ordinal) == true)
+            .ToLookup(row => row.SourceLocation, StringComparer.Ordinal);
+        var legacy = stored.Where(row => row.SourceLocation?.StartsWith(ObservationSourcePrefix, StringComparison.Ordinal) != true)
+            .ToLookup(row => ObservationNameAndUnit(row.TestName, row.UnitCode));
+        var sourceCounts = sources.ToLookup(row => ObservationNameAndUnit(row.Item, row.Unit));
+        foreach (var source in sources)
+        {
+            var matchKey = ObservationNameAndUnit(source.Item, source.Unit);
+            var exact = keyed[source.Key];
+            if (exact.Count() == 1 && ObservationNameAndUnit(exact.First().TestName, exact.First().UnitCode) == matchKey)
+                yield return (source, exact.First());
+            else if (!exact.Any() && sourceCounts[matchKey].Count() == 1 && legacy[matchKey].Count() == 1)
+                yield return (source, legacy[matchKey].First());
+            else
+                yield return (source, null);
+        }
+    }
+
+    private static (string Name, string Unit) ObservationNameAndUnit(string? name, string? unit) =>
+        (name?.Trim().ToUpperInvariant() ?? string.Empty, unit?.Trim().ToUpperInvariant() ?? string.Empty);
+
+    private static ReviewObservationRowDto WithStoredCode(ReviewObservationRowDto row, ObservationResult? entity)
+    {
+        var code = entity?.TestCode;
+        var system = entity?.CodingSystem;
+        if (string.IsNullOrWhiteSpace(code) || code.StartsWith("LOINC-", StringComparison.OrdinalIgnoreCase))
+            return row with { CodeMapped = false, TestCode = null, CodingSystem = null };
+        if (string.Equals(system, "LOINC", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(system, "https://loinc.org", StringComparison.OrdinalIgnoreCase))
+            system = "http://loinc.org";
+        if (!Uri.TryCreate(system, UriKind.Absolute, out _))
+            return row with { CodeMapped = false, TestCode = null, CodingSystem = null };
+        return row with { CodeMapped = true, TestCode = code, CodingSystem = system };
+    }
+
+    private static bool SameObservationSource(ReviewObservationRowDto submitted, ReviewObservationRowDto source) =>
+        submitted.Key == source.Key && submitted.SourcePage == source.SourcePage &&
+        submitted.SourceLineKey == source.SourceLineKey && submitted.Item == source.Item &&
+        submitted.Unit == source.Unit && submitted.ReferenceRange == source.ReferenceRange &&
+        submitted.Flag == source.Flag && submitted.CodeMapped == source.CodeMapped &&
+        submitted.TestCode == source.TestCode && submitted.CodingSystem == source.CodingSystem;
+
+    internal static bool TryApplyReviewerObservations(ClinicalReport report, List<ReviewObservationRowDto> current,
+        List<ReviewObservationRowDto> submitted, out List<ReviewObservationRowDto> reviewed)
+    {
+        reviewed = [];
+        if (current.Count != submitted.Count || current.Any(row => row.Key is null) ||
+            current.Select(row => row.Key).Distinct(StringComparer.Ordinal).Count() != current.Count ||
+            submitted.Zip(current).Any(pair => !SameObservationSource(pair.First, pair.Second) ||
+                !IsValidReviewedObservationValue(pair.First.Value))) return false;
+
+        var matches = MatchReviewerObservations(current, report.ObservationResults.ToArray()).ToArray();
+        if (matches.Count(row => row.Entity is not null) != report.ObservationResults.Count ||
+            matches.Any(row => !SameObservationSource(row.Source, WithStoredCode(row.Source, row.Entity))))
+            return false;
+
+        foreach (var (match, edited) in matches.Zip(submitted))
+        {
+            var entity = match.Entity ?? new ObservationResult
+            {
+                ReportId = report.ReportId, TestName = match.Source.Item,
+                UnitCode = string.IsNullOrEmpty(match.Source.Unit) ? null : match.Source.Unit
+            };
+            entity.SourceLocation = string.IsNullOrWhiteSpace(entity.SourceLocation) ? match.Source.Key : entity.SourceLocation;
+            entity.ValueText = edited.Value.Trim();
+            entity.ValueNumber = ParseObservationNumber(entity.ValueText);
+            var bounds = ObservationRange.Match(match.Source.ReferenceRange);
+            if (bounds.Success)
+            {
+                entity.ReferenceLow = ParseObservationNumber(bounds.Groups["low"].Value);
+                entity.ReferenceHigh = ParseObservationNumber(bounds.Groups["high"].Value);
+            }
+            var flag = CompareObservationRange(entity.ValueNumber, entity.ReferenceLow, entity.ReferenceHigh);
+            if (flag == ReviewObservationFlag.None) flag = match.Source.Flag;
+            entity.AbnormalFlag = flag switch
+            {
+                ReviewObservationFlag.High => "H",
+                ReviewObservationFlag.Low => "L",
+                ReviewObservationFlag.Normal => "N",
+                _ => null
+            };
+            if (match.Entity is null) report.ObservationResults.Add(entity);
+            reviewed.Add(edited with { Value = entity.ValueText, Flag = flag });
+        }
+        return true;
+    }
+
+    private static bool IsValidReviewedObservationValue(string? value) =>
+        value is not null && value.Length <= 1000 && !value.Any(char.IsControl) && IsOcrFieldValue(value);
+
+    private static decimal? ParseObservationNumber(string text) =>
+        ObservationNumericValue.IsMatch(text) &&
+        decimal.TryParse(text, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowThousands,
+            CultureInfo.InvariantCulture, out var value) &&
+        value is > -1_000_000_000_000m and < 1_000_000_000_000m && decimal.Round(value, 6) == value ? value : null;
+
+    private static ReviewObservationFlag CompareObservationRange(decimal? value, decimal? low, decimal? high) =>
+        value is not { } number || low is null || high is null ? ReviewObservationFlag.None :
+        number < low ? ReviewObservationFlag.Low : number > high ? ReviewObservationFlag.High : ReviewObservationFlag.Normal;
+
     private static double? CandidateConfidence(ReviewFieldDto field) =>
         field.Candidates.Count == 1 ? field.Candidates[0].Confidence : null;
 
@@ -277,6 +467,9 @@ public sealed class OcrReviewService(
         var fields = BuildReviewerRequiredFields(payload, publication.FormalFields ?? fieldEvidence.Data.Fields, reportTypeOptions);
         var reportType = fields.Single(field => field.Key == "reportType");
         var fieldSourceVersion = ReviewService.CreateFieldSourceVersion(publication.Version, fieldEvidence.Data);
+        var storedObservations = await db.ObservationResults.AsNoTracking()
+            .Where(observation => observation.ReportId == id).ToListAsync(token);
+        var observations = ProjectReviewerObservations(payload.Pages, publication.OcrAttemptId, storedObservations);
         var detail = new CaseReviewDetailDto
         {
             CaseId = id.ToString(CultureInfo.InvariantCulture), PublicationVersion = publication.Version,
@@ -287,6 +480,7 @@ public sealed class OcrReviewService(
             ReportTypeConfidence = reportType.Confidence,
             Version = await CurrentReviewerVersionAsync(id, token),
             OcrQuality = payload.OcrQuality, MaskedCount = payload.MaskedCount, RequiredFields = fields,
+            Observations = observations,
             Comment = string.Empty,
             ImportantResults = payload.DiagnosisItems.Select(item => new ReviewImportantResultDto
             {
@@ -389,10 +583,7 @@ public sealed class OcrReviewService(
                 draft.Results is null || draft.Results.Count != current.ImportantResults.Count ||
                 draft.Results.Zip(current.ImportantResults).Any(pair => pair.First.Key != pair.Second.Key ||
                     pair.First.Title is null || pair.First.Title.Length > 2000 || pair.First.Title.Any(char.IsControl)) ||
-                draft.Observations is null || draft.Observations.Count != current.Observations.Count ||
-                draft.Observations.Zip(current.Observations).Any(pair => pair.First.Item != pair.Second.Item ||
-                    pair.First.Unit != pair.Second.Unit || pair.First.Value is null || pair.First.Value.Length > 1000 ||
-                    pair.First.Value.Any(char.IsControl)))
+                draft.Observations is null || !CanApplyObservationDraft(current.Observations, draft.Observations))
                 return false;
 
             foreach (var field in current.RequiredFields)
@@ -404,10 +595,7 @@ public sealed class OcrReviewService(
                 currentResult.Confirmed = saved.Confirmed;
             }
             foreach (var (saved, currentObservation) in draft.Observations.Zip(current.Observations))
-            {
                 currentObservation.Value = saved.Value;
-                currentObservation.CodeMapped = saved.CodeMapped;
-            }
             current.Comment = draft.Comment;
             return true;
         }
@@ -416,6 +604,12 @@ public sealed class OcrReviewService(
             return false;
         }
     }
+
+    private static bool CanApplyObservationDraft(List<ReviewObservationRowDto> current, List<ReviewerDraftObservation> saved) =>
+        (saved.Count == 0 && current.All(row => row.Key is not null)) ||
+        (saved.Count == current.Count && saved.Zip(current).All(pair =>
+            pair.First is not null && pair.First.Key == pair.Second.Key && pair.First.Item == pair.Second.Item &&
+            pair.First.Unit == pair.Second.Unit && IsValidReviewedObservationValue(pair.First.Value)));
 
     private static bool CanApplyReviewerDraftFields(List<ReviewExtractedFieldDto> current, Dictionary<string, string> saved)
     {
@@ -450,6 +644,8 @@ public sealed class OcrReviewService(
                 return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
             if (submitted.ImportantResults.Any(item => !current.ImportantResults.Any(existing => existing.Key == item.Key)))
                 return new(false, "覆核項目來源不符，無法儲存。");
+            if (!TryApplyReviewerObservations(report, current.Observations, submitted.Observations, out _))
+                return new(false, "既有檢查數值與已驗證來源不符，無法儲存。");
 
             var before = JsonSerializer.Serialize(new { report.StudyNumber, report.StudyDate, report.ReportType,
                 report.PhysicianSpecialty, report.CaseSummary, report.Comment }, JsonOptions);
@@ -460,7 +656,7 @@ public sealed class OcrReviewService(
                 current.FieldSourceVersion!, current.OcrAttemptId, version, DateTimeOffset.UtcNow,
                 submitted.RequiredFields.ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal),
                 submitted.ImportantResults.Select(item => new ReviewerDraftResult(item.Key, item.Title, item.Confirmed)).ToList(),
-                submitted.Observations.Select(item => new ReviewerDraftObservation(item.Item, item.Unit, item.Value, item.CodeMapped)).ToList(),
+                submitted.Observations.Select(item => new ReviewerDraftObservation(item.Item, item.Unit, item.Value, item.CodeMapped, item.Key)).ToList(),
                 submitted.Comment);
             var snapshotJson = JsonSerializer.Serialize(snapshot, JsonOptions);
             if (System.Text.Encoding.UTF8.GetByteCount(snapshotJson) > MaxReviewerDraftBytes)
@@ -491,13 +687,10 @@ public sealed class OcrReviewService(
         {
             if (!CanApplyReviewerEdits(current, submitted))
                 return new(false, "病例資料版本或來源已變更，請重新載入後再送出。");
-            if (report.ObservationResults.Count != submitted.Observations.Count)
-                return new(false, "目前已驗證的發布來源未涵蓋全部檢查數值，為保護資料，暫不能完成送出。");
             if (submitted.ImportantResults.Any(item => !item.Confirmed))
                 return new(false, "尚有重要結果未勾選確認，無法送出審核。");
-            var unmapped = submitted.Observations.FirstOrDefault(item => !item.CodeMapped);
-            if (unmapped is not null)
-                return new(false, $"Observation（{unmapped.Item}）尚未對應標準編碼，請先完成編碼對應。");
+            if (!TryApplyReviewerObservations(report, current.Observations, submitted.Observations, out var reviewedObservations))
+                return new(false, "既有檢查數值與已驗證來源不符，無法送出。");
 
             report.Patient = await db.Patients.FirstOrDefaultAsync(patient => patient.PatientId == report.PatientId, token);
             var before = JsonSerializer.Serialize(new { report.ProcessingStatus, report.CaseSummary, report.Comment }, JsonOptions);
@@ -509,9 +702,9 @@ public sealed class OcrReviewService(
             {
                 report.ReportId, report.StudyNumber, report.StudyDate, report.ReportType,
                 report.PhysicianSpecialty, report.CaseSummary, report.Comment,
-                ImportantResults = submitted.ImportantResults, Observations = submitted.Observations
+                ImportantResults = submitted.ImportantResults, Observations = reviewedObservations
             }, JsonOptions);
-            var localBundle = BuildTwCoreFhirBundleJson(report, submitted);
+            var localBundle = BuildTwCoreFhirBundleJson(report, submitted, reviewedObservations);
             var now = DateTime.Now;
             db.StructuredOutputs.Add(new StructuredOutput
             {
@@ -684,9 +877,7 @@ public sealed class OcrReviewService(
                 pair.First.SourcePage != pair.Second.SourcePage || pair.First.SourceLineKey != pair.Second.SourceLineKey ||
                 pair.First.Confidence != pair.Second.Confidence || pair.First.Source != pair.Second.Source) ||
             submitted.Observations.Count != current.Observations.Count ||
-            submitted.Observations.Zip(current.Observations).Any(pair => pair.First.Item != pair.Second.Item ||
-                pair.First.Unit != pair.Second.Unit || pair.First.ReferenceRange != pair.Second.ReferenceRange ||
-                pair.First.Flag != pair.Second.Flag) ||
+            submitted.Observations.Zip(current.Observations).Any(pair => !SameObservationSource(pair.First, pair.Second)) ||
             submitted.RequiredFields.Any(item => !current.RequiredFields.Any(source => source.Key == item.Key &&
                 source.Label == item.Label && source.Kind == item.Kind && source.Confidence == item.Confidence &&
                 source.Hint == item.Hint && source.Options.SequenceEqual(item.Options) &&
@@ -697,7 +888,7 @@ public sealed class OcrReviewService(
                submitted.RequiredFields.Zip(current.RequiredFields).All(pair =>
                    ValidReviewerFieldValue(pair.Second, pair.First.Value)) &&
                submitted.ImportantResults.All(item => item.Title.Length <= 2000 && !item.Title.Any(char.IsControl)) &&
-               submitted.Observations.All(item => item.Value.Length <= 1000 && !item.Value.Any(char.IsControl));
+               submitted.Observations.All(item => IsValidReviewedObservationValue(item.Value));
     }
 
     private static bool ValidReviewerFieldValue(ReviewExtractedFieldDto field, string? value) =>
@@ -1057,15 +1248,14 @@ public sealed class OcrReviewService(
                     (null, { } high) => $"≤ {high:G29}",
                     _ => "—"
                 };
-                return new ReviewObservationRowDto
+                return WithStoredCode(new ReviewObservationRowDto
                 {
                     Item = o.TestName ?? o.TestCode ?? $"項目 #{o.ObservationId}",
                     Value = val,
                     Unit = o.UnitCode ?? string.Empty,
                     ReferenceRange = range,
-                    Flag = MapObservationFlag(o.AbnormalFlag),
-                    CodeMapped = !string.IsNullOrWhiteSpace(o.TestCode)
-                };
+                    Flag = MapObservationFlag(o.AbnormalFlag)
+                }, o);
             })
             .ToList();
 
@@ -1824,6 +2014,8 @@ public sealed class OcrReviewService(
             orderIndex++;
         }
 
+        if (current is not null) return;
+
         foreach (var obs in detail.Observations)
         {
             var entity = report.ObservationResults.FirstOrDefault(o =>
@@ -1832,10 +2024,7 @@ public sealed class OcrReviewService(
             if (entity is not null)
             {
                 entity.ValueText = obs.Value.Trim();
-                if (decimal.TryParse(obs.Value.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var num))
-                    entity.ValueNumber = num;
-                if (obs.CodeMapped && string.IsNullOrWhiteSpace(entity.TestCode))
-                    entity.TestCode = $"LOINC-{entity.ObservationId}";
+                entity.ValueNumber = ParseObservationNumber(entity.ValueText);
             }
         }
     }
@@ -1866,7 +2055,8 @@ public sealed class OcrReviewService(
         return fallbackUserId > 0 ? fallbackUserId : 1;
     }
 
-    private static string BuildTwCoreFhirBundleJson(ClinicalReport report, CaseReviewDetailDto detail)
+    private static string BuildTwCoreFhirBundleJson(ClinicalReport report, CaseReviewDetailDto detail,
+        IReadOnlyCollection<ReviewObservationRowDto>? reviewedObservations = null)
     {
         var reviewedReportType = detail.RequiredFields
             .FirstOrDefault(field => field.Key is "reportType" or "report_type")?.Value;
@@ -1893,7 +2083,7 @@ public sealed class OcrReviewService(
         };
 
         var obsRefs = new List<object>();
-        foreach (var obs in detail.Observations)
+        foreach (var obs in reviewedObservations ?? detail.Observations)
         {
             var obsId = $"obs-{Guid.NewGuid():N}";
             obsRefs.Add(new { reference = $"Observation/{obsId}" });
@@ -1904,9 +2094,10 @@ public sealed class OcrReviewService(
                 {
                     resourceType = "Observation",
                     id = obsId,
-                    meta = new { profile = new[] { "https://twcore.mohw.gov.tw/ig/twcore/StructureDefinition/Observation-laboratoryResult-twcore" } },
                     status = "final",
-                    code = new { text = obs.Item },
+                    code = reviewedObservations is not null && obs is { CodeMapped: true, TestCode: { } code, CodingSystem: { } system }
+                        ? new { text = obs.Item, coding = new[] { new { system, code } } }
+                        : (object)new { text = obs.Item },
                     subject = new { reference = patientRef },
                     valueString = string.IsNullOrWhiteSpace(obs.Unit) ? obs.Value : $"{obs.Value} {obs.Unit}"
                 }
@@ -1964,6 +2155,7 @@ public sealed class OcrReviewService(
     private static ReviewObservationFlag MapObservationFlag(string? flag) => flag?.ToUpperInvariant() switch
     {
         "H" or "HIGH" or "ABNORMAL" => ReviewObservationFlag.High,
+        "L" or "LOW" => ReviewObservationFlag.Low,
         "N" or "NORMAL" => ReviewObservationFlag.Normal,
         _ => ReviewObservationFlag.None
     };

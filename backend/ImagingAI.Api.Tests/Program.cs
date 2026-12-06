@@ -192,6 +192,7 @@ Test("Reviewer required fields keep the same layout and accept both draft and ap
         OcrReviewService.TryApplyReviewerDraft(detail, reportId, reviewerId, 2,
             JsonSerializer.Serialize(draft, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 });
+ReviewerObservationTests.Register(Test);
 AuthServiceTests.Register(Test);
 AuthVersionTests.Register(Test);
 AuthRoleSelectionTests.Register(Test);

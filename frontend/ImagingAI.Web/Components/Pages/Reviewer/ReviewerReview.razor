@@ -327,9 +327,21 @@ else
                             @foreach (var row in _detail.Observations)
                             {
                                 var flag = StatusStyles.Display(row.Flag);
-                                var isEditing = _editingObsItem == row.Item;
+                                var observationKey = row.Key ?? row.Item;
+                                var isEditing = _editingObsItem == observationKey;
                                 <tr>
-                                    <td>@row.Item</td>
+                                    <td>
+                                        @if (row.Key is not null && row.SourcePage is { } sourcePage)
+                                        {
+                                            <button type="button" class="result-text as-link" @onclick="() => HighlightObservation(row)">
+                                                @row.Item <span class="muted small">第 @sourcePage 頁</span>
+                                            </button>
+                                        }
+                                        else
+                                        {
+                                            @row.Item
+                                        }
+                                    </td>
                                     <td>
                                         @if (isEditing && !ReadOnly)
                                         {
@@ -349,7 +361,11 @@ else
                                     <td>
                                         @if (row.CodeMapped)
                                         {
-                                            <StatusBadge Tone="BadgeTone.Ok" Text="已對應" />
+                                            <StatusBadge Tone="BadgeTone.Ok" Text="@(row.TestCode ?? "已對應")" />
+                                        }
+                                        else if (IsFormal)
+                                        {
+                                            <span class="muted">未對應</span>
                                         }
                                         else
                                         {
@@ -372,7 +388,7 @@ else
                                             else
                                             {
                                                 <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm"
-                                                           OnClick="() => _editingObsItem = row.Item">
+                                                           OnClick="() => _editingObsItem = observationKey">
                                                     編輯
                                                 </MudButton>
                                             }
@@ -406,8 +422,8 @@ else
                 }
                 @if (_detail.Observations.Count > 0)
                 {
-                    <StatusBadge Tone="@(UnmappedCount > 0 ? BadgeTone.Err : BadgeTone.Ok)"
-                                 Text="@(UnmappedCount > 0 ? $"Observation {UnmappedCount} 項錯誤" : "Observation 通過")" />
+                    <StatusBadge Tone="@(UnmappedCount > 0 ? BadgeTone.Warn : BadgeTone.Ok)"
+                                 Text="@(UnmappedCount > 0 ? $"{UnmappedCount} 項缺少標準編碼" : "檢查數值已對應編碼")" />
                 }
             </div>
         }
@@ -415,7 +431,14 @@ else
         {
             <div class="fhir-error" role="alert">
                 <MudIcon Icon="@Icons.Material.Outlined.ErrorOutline" Class="fhir-error-icon" />
-                <span><b>Observation（@missing.Item）.code</b> 缺少標準編碼，不符 TW Core Observation Profile。請於「檢查數值」補上編碼後重新送出。</span>
+                @if (IsFormal)
+                {
+                    <span><b>@missing.Item</b> 等項目尚無標準編碼。可送出覆核，編碼會留空，TW Core 驗證未確認。</span>
+                }
+                else
+                {
+                    <span><b>Observation（@missing.Item）.code</b> 缺少標準編碼。請於「檢查數值」補上編碼後重新送出。</span>
+                }
             </div>
         }
         <div>
@@ -604,6 +627,8 @@ else
     private static string Fmt(double? value) => value?.ToString("0.00") ?? "—";
 
     private ImportantResult? HighlightedResult => _detail?.ImportantResults.FirstOrDefault(r => r.Key == _highlightKey);
+    private ObservationRow? HighlightedObservation => _detail?.Observations
+        .FirstOrDefault(row => row.Key is not null && row.Key == _highlightKey);
 
     private int ConfirmedCount => _detail?.ImportantResults.Count(r => r.Confirmed) ?? 0;
 
@@ -611,11 +636,13 @@ else
 
     private int UnmappedCount => _detail?.Observations.Count(o => !o.CodeMapped) ?? 0;
 
-    private string SheetNote => HighlightedResult is null
-        ? "點選右側重要結果，會在原文標示來源位置（點擊圖片可放大或還原大小）。"
-        : $"點選右側重要結果，會在原文標示來源位置（目前：{HighlightedResult.Title}，第 {HighlightedResult.SourcePage} 頁）。";
+    private string SheetNote => HighlightedObservation is { } observation
+        ? $"檢查數值來源：{observation.Item}，第 {observation.SourcePage} 頁。"
+        : HighlightedResult is { } result
+            ? $"重要結果來源：{result.Title}，第 {result.SourcePage} 頁。"
+            : "點選右側的重要結果或檢查數值，可查看原文來源。";
 
-    private string FhirStatusText => !HasFhirResult
+    private string FhirStatusText => IsFormal ? "本機 FHIR 輸出・TW Core 驗證未確認" : !HasFhirResult
         ? "尚未進行 FHIR 驗證，送出審核後會依 TW Core 轉換並驗證"
         : (_detail?.LastFhirSubmitAt is { } at ? $"上次送出 {at:MM/dd HH:mm}・" : string.Empty)
           + (UnmappedCount > 0 ? $"驗證失敗 {UnmappedCount} 項" : "驗證可通過");
@@ -782,7 +809,7 @@ else
         {
             Fields = detail.RequiredFields.Select(field => new { field.Key, field.Value }),
             Results = detail.ImportantResults.Select(item => new { item.Key, item.Title, item.Confirmed }),
-            Observations = detail.Observations.Select(row => new { row.Item, row.Value, row.CodeMapped }),
+            Observations = detail.Observations.Select(row => new { row.Key, row.Item, row.Value, row.CodeMapped }),
             detail.Comment
         });
 
@@ -815,7 +842,10 @@ else
         var css = "line";
         if (line.IsHeading) css += " heading";
         if (line.IsCenter) css += " center";
-        if (line.Key is not null && HighlightedResult?.SourceLineKey == line.Key && HighlightedResult.SourcePage == _page) css += " hl";
+        if (line.Key is not null &&
+            (HighlightedResult is { } result && result.SourceLineKey == line.Key && result.SourcePage == _page ||
+             HighlightedObservation is { } observation && observation.SourceLineKey == line.Key && observation.SourcePage == _page))
+            css += " hl";
         return css;
     }
 
@@ -848,13 +878,21 @@ else
         IsLow(field) ? $"信心值 {Fmt(field.Confidence)}，低於門檻，請逐句核對" : field.Hint;
 
     private void Highlight(ImportantResult item)
+        => HighlightSource(item.Key, item.SourcePage);
+
+    private void HighlightObservation(ObservationRow row)
     {
-        if (_page != item.SourcePage)
+        if (row.Key is { } key && row.SourcePage is { } page) HighlightSource(key, page);
+    }
+
+    private void HighlightSource(string key, int page)
+    {
+        if (_page != page)
         {
             _imageZoomed = false;
         }
-        _highlightKey = item.Key;
-        _page = item.SourcePage;
+        _highlightKey = key;
+        _page = page;
     }
 
     private void SetConfirmed(ImportantResult item, bool value)

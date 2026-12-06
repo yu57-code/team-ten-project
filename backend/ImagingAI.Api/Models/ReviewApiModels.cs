@@ -37,7 +37,8 @@ public enum ReviewObservationFlag
 {
     None,
     Normal,
-    High
+    High,
+    Low
 }
 
 public sealed class ReviewExtractedFieldDto
@@ -70,14 +71,19 @@ public sealed class ReviewImportantResultDto
     public int SourcePage { get; init; } = 1;
 }
 
-public sealed class ReviewObservationRowDto
+public sealed record ReviewObservationRowDto
 {
+    public string? Key { get; init; }
+    public int? SourcePage { get; init; }
+    public string? SourceLineKey { get; init; }
     public required string Item { get; init; }
     public required string Value { get; set; }
     public required string Unit { get; init; }
     public string ReferenceRange { get; init; } = "—";
     public ReviewObservationFlag Flag { get; init; }
     public bool CodeMapped { get; set; }
+    public string? TestCode { get; init; }
+    public string? CodingSystem { get; init; }
 }
 
 public sealed record ReviewFhirCheckDto(string Resource, bool Passed, string Label);

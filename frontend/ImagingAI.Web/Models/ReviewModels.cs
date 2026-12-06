@@ -75,12 +75,16 @@ public enum ObservationFlag
 {
     None,
     Normal,
-    High
+    High,
+    Low
 }
 
 /// <summary>檢查數值（FHIR Observation）。</summary>
 public sealed class ObservationRow
 {
+    public string? Key { get; init; }
+    public int? SourcePage { get; init; }
+    public string? SourceLineKey { get; init; }
     public required string Item { get; init; }
 
     public required string Value { get; set; }
@@ -92,6 +96,8 @@ public sealed class ObservationRow
     public ObservationFlag Flag { get; init; }
 
     public bool CodeMapped { get; set; }
+    public string? TestCode { get; init; }
+    public string? CodingSystem { get; init; }
 }
 
 public sealed record FhirCheck(string Resource, bool Passed, string Label);

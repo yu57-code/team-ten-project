@@ -66,6 +66,7 @@ public static class StatusStyles
     {
         ObservationFlag.Normal => ("正常", BadgeTone.Ok),
         ObservationFlag.High => ("偏高", BadgeTone.Warn),
+        ObservationFlag.Low => ("偏低", BadgeTone.Warn),
         _ => ("—", BadgeTone.Mute),
     };
 
