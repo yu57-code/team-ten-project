@@ -30,6 +30,7 @@ public static class DevAuthWebRegistration
     private const string ReviewerDraftRoute = ReviewerDetailRoute + "/draft";
     private const string ReviewerSubmitRoute = ReviewerDetailRoute + "/submit";
     private const string ReviewerReturnRoute = ReviewerDetailRoute + "/return";
+    private const string DevAiParseRoute = "/api/dev/ai-parse/{caseId:long:min(1)}";
     private const string StructuredOutputsRoute = "/api/reviewer/structured-outputs";
     private const string StructuredOutputDetailRoute = StructuredOutputsRoute + "/{reportId:long:min(1)}";
     private const string StructuredOutputFhirRoute = StructuredOutputDetailRoute + "/versions/{version:int:min(1)}/fhir";
@@ -270,6 +271,7 @@ public static class DevAuthWebRegistration
         AuthRoute(ReviewerDraftRoute, HttpMethods.Put, preserveOriginalHost: true),
         AuthRoute(ReviewerSubmitRoute, HttpMethods.Post, preserveOriginalHost: true),
         AuthRoute(ReviewerReturnRoute, HttpMethods.Post, preserveOriginalHost: true),
+        AuthRoute(DevAiParseRoute, HttpMethods.Post, preserveOriginalHost: true),
         AuthRoute("/api/admin/users", HttpMethods.Get),
         AuthRoute("/api/admin/users/{userId}", HttpMethods.Get),
         AuthRoute("/api/admin/roles", HttpMethods.Get),
@@ -313,7 +315,7 @@ public static class DevAuthWebRegistration
              (route.Match.Path is "/api/admin/users/{userId}" or "/api/admin/users/{userId:long:min(1)}" or
                  SecurityStepRoute or SecurityWriteRoute or UploadStatusRoute or DashboardCaseRoute or ExceptionDetailRoute or
                  ExceptionEvidenceRoute or ExceptionOriginalRoute or ExceptionCorrectionRoute or ExceptionRevalidationRoute or ExceptionClosureRoute or
-                 ReviewerPageImageRoute or ReviewerDetailRoute or ReviewerDraftRoute or ReviewerSubmitRoute or ReviewerReturnRoute or
+                 ReviewerPageImageRoute or ReviewerDetailRoute or ReviewerDraftRoute or ReviewerSubmitRoute or ReviewerReturnRoute or DevAiParseRoute or
                  StructuredOutputDetailRoute or StructuredOutputFhirRoute or ReviewerAuditDetailRoute &&
               path == route.Match.Path)) &&
             string.Equals(request.Method, route.Match.Methods![0], StringComparison.Ordinal) &&

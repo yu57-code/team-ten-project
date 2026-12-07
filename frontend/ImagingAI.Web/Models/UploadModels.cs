@@ -51,4 +51,5 @@ public sealed record UploadFile(
     IBrowserFile? BrowserFile = null);
 
 /// <summary>上傳表單送出的內容。</summary>
-public sealed record UploadRequest(IReadOnlyList<UploadFile> Files, string MedicalRecordNumber, string ReportType, string UploadedBy);
+public sealed record UploadRequest(IReadOnlyList<UploadFile> Files, string MedicalRecordNumber, string ReportType,
+    string UploadedBy, bool ConfirmSyntheticCase = false, bool AllowAiTransfer = false, bool AllowTextFallback = false);

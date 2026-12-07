@@ -1,0 +1,276 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using ImagingAI.Api.Models;
+using ImagingAI.Api.Services;
+using Microsoft.Extensions.Options;
+
+internal static class OpenAiResponsesTests
+{
+    private const string EmptyReport = """
+        {"report_type":null,"summary":null,"observations":[],"key_findings":[],"conclusion":null,"requires_human_review":true}
+        """;
+
+    private const string Report = """
+        {
+          "report_type": "合成報告",
+          "summary": "合成摘要",
+          "observations": [{"item":"測試項目","value":"≤ 0.50","unit":"mg/L","source_refs":["T1"]}],
+          "key_findings": [{"text":"合成發現","source_refs":["T1"]}],
+          "conclusion": "合成原報告結論",
+          "requires_human_review": true
+        }
+        """;
+
+    private static readonly AiTextEvidence Text = new("T1", 1, "local-line-1", "合成測試項目：≤ 0.50 mg/L");
+    private static readonly AiPngEvidence Image = new("P2", 2, Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aUp0AAAAASUVORK5CYII="));
+
+    internal static void Register(Action<string, Func<Task>> test)
+    {
+        test("OpenAI mock builds and parses text-only requests", () => VerifyMode("text", new([Text], [])));
+        test("OpenAI mock builds and parses PNG-only requests", () => VerifyMode("image", new([], [Image])));
+        test("OpenAI mock builds and parses combined requests", () => VerifyMode("combined", new([Text], [Image])));
+        test("OpenAI disabled and missing settings never send HTTP", DisabledAndMissingSettings);
+        test("OpenAI rejects missing evidence input and duplicate IDs before HTTP", InvalidInput);
+        test("OpenAI distinguishes completed refusal, incomplete, API status and HTTP failures", ResponseErrors);
+        test("OpenAI rejects malformed or schema-invalid output and accepts nulls", ValidateJson);
+        test("OpenAI distinguishes timeout from caller cancellation", TimeoutAndCancellation);
+        test("OpenAI retains candidates with missing, unknown or conflicting evidence", EvidenceIssues);
+    }
+
+    private static async Task VerifyMode(string mode, AiParseInput input)
+    {
+        var response = mode == "image" ? Report.Replace("T1", "P2", StringComparison.Ordinal) : Report;
+        using var fixture = new Fixture(async (request, token) =>
+        {
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://api.openai.com/v1/responses");
+            Check(request.Headers.Authorization is { Scheme: "Bearer", Parameter: "fake-test-key" });
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var body = document.RootElement;
+            Check(body.GetProperty("model").GetString() == "mock-configured-model");
+            Check(!body.GetProperty("store").GetBoolean());
+            Check(body.GetProperty("instructions").GetString()!.Contains("Do not diagnose", StringComparison.Ordinal));
+            var content = body.GetProperty("input")[0].GetProperty("content");
+            var imageParts = content.EnumerateArray().Where(part => part.GetProperty("type").GetString() == "input_image").ToArray();
+            Check(imageParts.Length == input.Images.Count);
+            if (mode != "text")
+            {
+                var imageIndex = mode == "image" ? 1 : 2;
+                Check(content[imageIndex].GetProperty("image_url").GetString() ==
+                    "data:image/png;base64," + Convert.ToBase64String(Image.Bytes.Span));
+                using var imageLabel = JsonDocument.Parse(content[imageIndex - 1].GetProperty("text").GetString()!);
+                Check(imageLabel.RootElement.GetProperty("evidence_id").GetString() == Image.Id);
+                Check(imageLabel.RootElement.GetProperty("page").GetInt32() == Image.Page);
+            }
+            if (mode != "image")
+            {
+                Check(content[0].GetProperty("type").GetString() == "input_text");
+                using var textLabel = JsonDocument.Parse(content[0].GetProperty("text").GetString()!);
+                Check(textLabel.RootElement.GetProperty("evidence_id").GetString() == Text.Id);
+                Check(textLabel.RootElement.GetProperty("report_text").GetString() == Text.Text);
+                Check(!textLabel.RootElement.TryGetProperty("line_key", out _) &&
+                    !textLabel.RootElement.TryGetProperty("lineKey", out _));
+            }
+
+            var format = body.GetProperty("text").GetProperty("format");
+            var schema = format.GetProperty("schema");
+            Check(format.GetProperty("type").GetString() == "json_schema" && format.GetProperty("strict").GetBoolean());
+            Check(!schema.GetProperty("additionalProperties").GetBoolean());
+            Check(schema.GetProperty("required").EnumerateArray().Select(item => item.GetString()).SequenceEqual(
+                new[] { "report_type", "summary", "observations", "key_findings", "conclusion", "requires_human_review" }));
+            foreach (var field in new[] { "observations", "key_findings" })
+            {
+                var row = schema.GetProperty("properties").GetProperty(field).GetProperty("items");
+                Check(!row.GetProperty("additionalProperties").GetBoolean() &&
+                    row.GetProperty("required").EnumerateArray().Any(name => name.GetString() == "source_refs"));
+            }
+            return Completed(response);
+        });
+
+        var result = await fixture.Service.ParseAsync(input, default);
+        var candidate = result.Candidate ?? throw new InvalidOperationException("No candidate was returned.");
+        Check(result.Error is null && fixture.Calls == 1 && candidate.RequiresHumanReview);
+        Check(candidate.ReportType == "合成報告" && candidate.CaseSummary == new AiCaseSummaryCandidate("合成摘要", "合成原報告結論"));
+        var observation = candidate.Observations.Single();
+        Check(observation is { Item: "測試項目", Value: "≤ 0.50", Unit: "mg/L" } && observation.Evidence.Issues.Count == 0);
+        Check(observation.Evidence.Locations.Single() == (mode == "image"
+            ? new AiEvidenceLocation("P2", 2, null, true)
+            : new AiEvidenceLocation("T1", 1, "local-line-1", false)));
+        Check(candidate.ImportantResults.Single().Evidence.Issues.Count == 0);
+    }
+
+    private static async Task DisabledAndMissingSettings()
+    {
+        using var disabled = new Fixture(UnexpectedRequest, new OpenAiOptions(), () => throw new InvalidOperationException());
+        Expect(await disabled.Service.ParseAsync(new([Text], []), default), AiParseError.Disabled);
+        using var missingModel = new Fixture(UnexpectedRequest, new OpenAiOptions { Enabled = true });
+        Expect(await missingModel.Service.ParseAsync(new([Text], []), default), AiParseError.MissingConfiguration);
+        using var missingKey = new Fixture(UnexpectedRequest, readKey: () => null);
+        Expect(await missingKey.Service.ParseAsync(new([Text], []), default), AiParseError.MissingConfiguration);
+        using var missingTimeout = new Fixture(UnexpectedRequest, new OpenAiOptions
+        {
+            Enabled = true, Model = "mock-configured-model", TimeoutSeconds = 0
+        });
+        Expect(await missingTimeout.Service.ParseAsync(new([Text], []), default), AiParseError.MissingConfiguration);
+        Check(disabled.Calls + missingModel.Calls + missingKey.Calls + missingTimeout.Calls == 0);
+    }
+
+    private static async Task InvalidInput()
+    {
+        using var fixture = new Fixture(UnexpectedRequest);
+        Expect(await fixture.Service.ParseAsync(new([], []), default), AiParseError.InvalidInput);
+        Expect(await fixture.Service.ParseAsync(new([Text], [Image with { Id = Text.Id }]), default), AiParseError.InvalidInput);
+        Expect(await fixture.Service.ParseAsync(new([], [Image with { Bytes = new byte[] { 1, 2 } }]), default),
+            AiParseError.InvalidInput);
+        Check(fixture.Calls == 0);
+    }
+
+    private static async Task ResponseErrors()
+    {
+        await CheckResponse(Json("""
+            {"status":"completed","output":[{"type":"message","content":[
+                {"type":"output_text","text":"{}"},{"type":"refusal","refusal":"synthetic denial"}]}]}
+            """), AiParseError.Refusal);
+        await CheckResponse(Json("""{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}"""),
+            AiParseError.Incomplete);
+        await CheckResponse(Json("""{"status":"failed","error":{"message":"synthetic upstream detail"}}"""), AiParseError.ApiError);
+        await CheckResponse(Json("synthetic upstream detail", HttpStatusCode.TooManyRequests), AiParseError.ApiError);
+        using var disconnected = new Fixture((_, _) => throw new HttpRequestException("synthetic upstream detail"));
+        Expect(await disconnected.Service.ParseAsync(new([Text], []), default), AiParseError.ApiError);
+        Check(disconnected.Calls == 1);
+    }
+
+    private static async Task ValidateJson()
+    {
+        using var valid = new Fixture((_, _) => Task.FromResult(Completed(EmptyReport)));
+        var empty = await valid.Service.ParseAsync(new([Text], []), default);
+        Check(empty.Error is null && empty.Candidate is
+        {
+            ReportType: null, CaseSummary: { Summary: null, Conclusion: null },
+            Observations.Count: 0, ImportantResults.Count: 0
+        });
+        foreach (var invalid in new[]
+        {
+            "not JSON", "{}",
+            EmptyReport.Replace("\"observations\":[]", "\"observations\":null", StringComparison.Ordinal),
+            EmptyReport.Replace("\"key_findings\":[]", "\"key_findings\":[null]", StringComparison.Ordinal),
+            EmptyReport.Replace("\"summary\":null", "\"summary\":null,\"summary\":null", StringComparison.Ordinal),
+            EmptyReport.Replace("\"summary\":null", "\"summary\":null,\"extra\":true", StringComparison.Ordinal),
+            EmptyReport.Replace("true", "false", StringComparison.Ordinal),
+            Report.Replace("\"source_refs\":[\"T1\"]", "\"source_refs\":[null]", StringComparison.Ordinal),
+            Report.Replace("\"value\":\"≤ 0.50\"", "\"value\":0.5", StringComparison.Ordinal)
+        })
+            await CheckResponse(Completed(invalid), AiParseError.InvalidJson);
+
+        await CheckResponse(Json("not an envelope"), AiParseError.InvalidJson);
+    }
+
+    private static async Task TimeoutAndCancellation()
+    {
+        using var timeout = new Fixture(async (_, token) =>
+        {
+            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException();
+        }, new OpenAiOptions { Enabled = true, Model = "mock-configured-model", TimeoutSeconds = 1 });
+        Expect(await timeout.Service.ParseAsync(new([Text], []), default), AiParseError.Timeout);
+        Check(timeout.Calls == 1);
+
+        using var cancellation = new CancellationTokenSource();
+        using var cancelled = new Fixture((_, token) =>
+        {
+            cancellation.Cancel();
+            token.ThrowIfCancellationRequested();
+            throw new InvalidOperationException();
+        });
+        Expect(await cancelled.Service.ParseAsync(new([Text], []), cancellation.Token), AiParseError.Cancelled);
+        Expect(await cancelled.Service.ParseAsync(new([Text], []), cancellation.Token), AiParseError.Cancelled);
+        Check(cancelled.Calls == 1);
+    }
+
+    private static async Task EvidenceIssues()
+    {
+        using var fixture = new Fixture((_, _) => Task.FromResult(Completed("""
+            {
+              "report_type":null,"summary":null,"conclusion":null,"requires_human_review":true,
+              "observations":[
+                {"item":"測試項目","value":"0.50","unit":"mg/L","source_refs":["T1"]},
+                {"item":"測試項目","value":"0.70","unit":"mg/L","source_refs":["T1","T1","UNKNOWN"]},
+                {"item":null,"value":null,"unit":null,"source_refs":[]},
+                {"item":"測試項目","value":"0.50","unit":"mg/L","source_refs":["P2"]},
+                {"item":"測試項目","value":"0.60","unit":"mg/L","source_refs":["P2"]}
+              ],
+              "key_findings":[{"text":"等待來源核對","source_refs":["UNKNOWN"]}]
+            }
+            """)));
+        var result = await fixture.Service.ParseAsync(new([Text], [Image]), default);
+        var candidate = result.Candidate ?? throw new InvalidOperationException("Candidates should remain available.");
+        Check(result.Error is null && candidate.Observations.Count == 5);
+        Check(candidate.Observations[0].Evidence.Issues.SequenceEqual(new[] { AiEvidenceIssue.ConflictingValues }));
+        Check(candidate.Observations[1].Evidence.Issues.SequenceEqual(
+            new[] { AiEvidenceIssue.UnknownReference, AiEvidenceIssue.ConflictingValues }));
+        Check(candidate.Observations[1].Evidence.Locations.Count == 1);
+        Check(candidate.Observations[2].Evidence.Issues.SequenceEqual(new[] { AiEvidenceIssue.MissingReference }));
+        Check(candidate.Observations.Skip(3).All(row => row.Evidence.Issues.Count == 0));
+        Check(candidate.ImportantResults.Single().Evidence.Issues.SequenceEqual(
+            new[] { AiEvidenceIssue.UnknownReference, AiEvidenceIssue.MissingReference }));
+    }
+
+    private static async Task CheckResponse(HttpResponseMessage response, AiParseError error)
+    {
+        using var fixture = new Fixture((_, _) => Task.FromResult(response));
+        Expect(await fixture.Service.ParseAsync(new([Text], []), default), error);
+        Check(fixture.Calls == 1);
+    }
+
+    private static HttpResponseMessage Completed(string json) => Json(JsonSerializer.Serialize(new
+    {
+        status = "completed",
+        output = new[] { new { type = "message", content = new[] { new { type = "output_text", text = json } } } }
+    }));
+
+    private static HttpResponseMessage Json(string json, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private static Task<HttpResponseMessage> UnexpectedRequest(HttpRequestMessage _, CancellationToken __) =>
+        throw new InvalidOperationException("There should be no request.");
+
+    private static void Expect(AiParseResult result, AiParseError error) =>
+        Check(result.Candidate is null && result.Error == error);
+
+    private static void Check(bool condition)
+    {
+        if (!condition) throw new InvalidOperationException("OpenAI mock assertion failed.");
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly MockHandler handler;
+        private readonly HttpClient http;
+
+        internal Fixture(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
+            OpenAiOptions? settings = null, Func<string?>? readKey = null)
+        {
+            handler = new(send);
+            http = new(handler);
+            var options = Options.Create(settings ?? new OpenAiOptions { Enabled = true, Model = "mock-configured-model" });
+            Service = new(new(http, options, readKey ?? (() => "fake-test-key")), new(), options);
+        }
+
+        internal AiParseService Service { get; }
+        internal int Calls => handler.Calls;
+        public void Dispose() => http.Dispose();
+    }
+
+    private sealed class MockHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return send(request, cancellationToken);
+        }
+    }
+}

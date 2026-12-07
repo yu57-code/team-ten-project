@@ -42,6 +42,7 @@ internal static class MrnWorkflowIsolationTests
             ("stale_run_cannot_publish_over_latest_run", StaleRunFencing),
             ("resume_publishes_only_verified_local_artifacts", SuccessfulResume),
             ("formal_resume_commits_through_worker_session_without_legacy_pointer", FormalResumeWithoutPointer),
+            ("formal_resume_can_stage_ai_before_pending_review", () => FormalResumePublish(AutoAiStore.QueuedStatus)),
             ("formal_resume_missing_projection_cannot_publish", FormalResumeMissingProjection),
             ("formal_resume_unknown_commit_cannot_publish_twice", FormalResumeUnknownCommit),
             ("formal_resume_lost_lease_requires_new_worker", FormalResumeLostLease),
@@ -476,7 +477,9 @@ internal static class MrnWorkflowIsolationTests
               File.Exists(Path.Combine(outputDirectory, "result_deidentified_pages", "page_001.png")));
     }
 
-    private static async Task FormalResumeWithoutPointer()
+    private static Task FormalResumeWithoutPointer() => FormalResumePublish("PENDING_REVIEW");
+
+    private static async Task FormalResumePublish(string target)
     {
         await using var f = new WorkflowFixture();
         Check((await f.Revalidate()).Passed);
@@ -489,10 +492,14 @@ internal static class MrnWorkflowIsolationTests
             {
                 sessionOpens++;
                 return f.Repository.OpenAsync(id, token);
+            }, target == "PENDING_REVIEW" ? null : (_, _, directory, _) =>
+            {
+                Check(File.Exists(Path.Combine(directory, "resume-artifact.json")));
+                return Task.FromResult(target);
             });
         Check(result && sessionOpens == 2);
         var published = f.Repository.Runs.Single(run => run.Status == "MRN_RESUME_PUBLISHED");
-        Check(f.Repository.ProcessingStatus == "PENDING_REVIEW" && published.ArtifactSha256?.Length == 64);
+        Check(f.Repository.ProcessingStatus == target && published.ArtifactSha256?.Length == 64);
         var directory = f.ResumeDirectory(published.RunId);
         Check(File.Exists(Path.Combine(directory, "resume-artifact.json")));
         Check(!File.Exists(Path.Combine(Path.GetDirectoryName(directory)!, "current.txt")));

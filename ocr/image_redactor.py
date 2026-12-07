@@ -285,11 +285,11 @@ def verify_redacted_image(output_path, masks, original_size, unmasked_blocks, *,
 # 4. 重新 OCR
 # =====================================================
 
-def rerun_ocr(image_path):
+def rerun_ocr(image_path, page_number=1):
 
     from ocr_engine import run_ocr
 
-    return run_ocr(image_path)
+    return run_ocr(image_path, timing_label=f"REOCR page={page_number}")
 
 
 # =====================================================
@@ -374,9 +374,9 @@ def main():
 
     print("去識別化圖片已保存")
 
-    print("\n開始對去識別化圖片重新 OCR...")
+    print("\n開始對去識別化圖片重新 OCR...", flush=True)
 
-    blocks = rerun_ocr(args.output)
+    blocks = rerun_ocr(args.output, page_number if page_number is not None else 1)
 
     args.reocr_json.parent.mkdir(parents=True, exist_ok=True)
 

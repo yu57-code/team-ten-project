@@ -251,7 +251,7 @@ public sealed class MrnWorkflowRepository(ImagingAiDbContext database, MrnEviden
                     throw new MrnWorkflowException(409, "OTHER_BLOCKING_EXCEPTIONS");
                 var work = MrnResumeService.SelectWork(this);
                 await journal.AppendAsync(connection, tx, new(ProtectedFormalMrnWorkStore.Schema, run.Status, work, run), token);
-                if (target == "PENDING_REVIEW")
+                if (target is "PENDING_REVIEW" or AutoAiStore.QueuedStatus)
                 {
                     if (run.Status != "MRN_RESUME_PUBLISHED" || string.IsNullOrEmpty(run.ArtifactSha256))
                         throw new InvalidDataException();
@@ -363,7 +363,8 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
     public async Task<bool> ProcessAsync(long exceptionId,
         Func<MrnResumeWork, ProtectedMrnCorrection, string, CancellationToken, Task> execute, CancellationToken token,
         Func<Guid?, CancellationToken, Task>? checkOwner = null,
-        Func<long, CancellationToken, Task<IMrnWorkflowSession?>>? openFormal = null)
+        Func<long, CancellationToken, Task<IMrnWorkflowSession?>>? openFormal = null,
+        Func<long, Guid, string, CancellationToken, Task<string>>? stageAi = null)
     {
         MrnResumeWork? work = null; MrnResumeRun? run = null;
         MrnSourceCheckpoint.SourceLease? lease = null;
@@ -440,6 +441,9 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
                 artifact = await TryArtifactAsync(work, run, executionToken, openFormal is not null) ?? throw new InvalidDataException();
             }, token);
             await CheckOwnerAsync();
+            var publicationTarget = openFormal is not null && stageAi is not null
+                ? await stageAi(work.ReportId, work.OcrAttemptId, directory, token)
+                : "PENDING_REVIEW";
             await using (var publish = await open(exceptionId, token) ?? throw new InvalidDataException())
             {
                 var currentWork = SelectWork(publish);
@@ -451,7 +455,7 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
                 await lease.VerifyAsync(token);
                 await CheckOwnerAsync();
                 await publish.CommitRunAsync(run with { Status = "MRN_RESUME_PUBLISHED", At = clock.GetUtcNow(),
-                    ArtifactSha256 = artifact }, "PENDING_REVIEW", null, token);
+                    ArtifactSha256 = artifact }, publicationTarget, null, token);
             }
             if (openFormal is not null) return true;
             try { await PublishPointerAsync(work, run, token, checkOwner); }
@@ -575,12 +579,14 @@ public sealed class MrnResumeService(IMrnWorkflowRepository repository, IProtect
         DateTimeOffset PublishedAt, string FieldsSha256, string ManifestSha256);
 
     internal async Task<FormalPublication> ResolveFormalPublicationAsync(NpgsqlConnection connection, long exceptionId,
-        long owner, FormalMrnWorkJournal journal, CancellationToken token, NpgsqlTransaction? existingTransaction = null)
+        long owner, FormalMrnWorkJournal journal, CancellationToken token, NpgsqlTransaction? existingTransaction = null,
+        bool forAi = false)
     {
         if (repository is not MrnWorkflowRepository formal) throw new InvalidDataException();
         await using var session = await formal.OpenFormalWorkerAsync(connection, exceptionId, owner, journal, token, existingTransaction)
             ?? throw new InvalidDataException();
-        if (session.ProcessingStatus != "PENDING_REVIEW") throw new InvalidDataException();
+        if (session.ProcessingStatus != (forAi ? AutoAiStore.RunningStatus : "PENDING_REVIEW"))
+            throw new InvalidDataException();
         var work = SelectWork(session);
         await ValidateAsync(session, work, token);
         var latest = LatestRun(session, work) ?? throw new InvalidDataException();

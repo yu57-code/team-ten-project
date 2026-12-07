@@ -61,7 +61,7 @@ public sealed class ImportantResult
 
     public Significance Significance { get; init; }
 
-    public double Confidence { get; init; }
+    public double? Confidence { get; init; }
 
     public bool Confirmed { get; set; }
 
@@ -98,6 +98,7 @@ public sealed class ObservationRow
     public bool CodeMapped { get; set; }
     public string? TestCode { get; init; }
     public string? CodingSystem { get; init; }
+    public string? AiSourceNote { get; init; }
 }
 
 public sealed record FhirCheck(string Resource, bool Passed, string Label);
@@ -106,6 +107,8 @@ public sealed record FhirCheck(string Resource, bool Passed, string Label);
 public sealed record DocLine(string Text, string? Key = null, bool IsHeading = false, bool IsCenter = false, bool IsPlaceholder = false);
 
 public sealed record DocPage(int Number, IReadOnlyList<DocLine> Lines);
+
+public sealed record ReviewAiSuggestion(string Label, string Text, IReadOnlyList<int> Pages, string SourceNote);
 
 /// <summary>待覆核頁面所需的完整資料。</summary>
 public sealed class CaseReviewDetail
@@ -147,6 +150,7 @@ public sealed class CaseReviewDetail
     public List<ImportantResult> ImportantResults { get; init; } = [];
 
     public List<ObservationRow> Observations { get; init; } = [];
+    public List<ReviewAiSuggestion> AiSuggestions { get; init; } = [];
 
     public List<FhirCheck> FhirChecks { get; init; } = [];
 

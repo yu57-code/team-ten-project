@@ -44,11 +44,25 @@ public class UploadController(
         IFormFile file,
         [FromForm] string medicalRecordNumber,
         CancellationToken cancellationToken,
-        [FromForm] string? reportType = null)
+        [FromForm] string? reportType = null,
+        [FromForm] bool confirmSyntheticCase = false,
+        [FromForm] bool allowAiTransfer = false,
+        [FromForm] bool allowTextFallback = false)
     {
         if (MedicalReviewerAuthorization.GetActor(User) is not { } actor)
             return Forbid(AuthRegistration.Scheme);
         var uploaderId = actor.UserId;
+        var ai = HttpContext.RequestServices.GetService<AutoAiStore>();
+        long authVersion = 0;
+        if (confirmSyntheticCase || allowAiTransfer || allowTextFallback)
+        {
+            if (!confirmSyntheticCase || !allowAiTransfer || ai is null || !ai.Enabled || !AutoAiStore.ValidMode(ai.Mode))
+                return BadRequest(new { message = "雲端 AI 未啟用或本次合成病例授權不完整。" });
+            var sid = User.FindFirst(AuthRegistration.SessionClaim)?.Value;
+            var session = HttpContext.RequestServices.GetRequiredService<AuthSessionStore>().FindSession(sid);
+            if (session is null || session.UserId != uploaderId) return Challenge(AuthRegistration.Scheme);
+            authVersion = session.OtpBinding.AuthVersion;
+        }
 
         if (string.IsNullOrWhiteSpace(medicalRecordNumber))
         {
@@ -259,6 +273,30 @@ public class UploadController(
             {
                 log.Parameters.AddWithValue("id", reportId);
                 await log.ExecuteScalarAsync(cancellationToken);
+            }
+
+            if (allowAiTransfer && ai is not null)
+            {
+                await using var consent = Command("""
+                    INSERT INTO system.processing_log (report_id, status, error_message)
+                    VALUES (@id, @status, @consent)
+                    """);
+                consent.Parameters.AddWithValue("id", reportId);
+                consent.Parameters.AddWithValue("status", AutoAiStore.ConsentStatus);
+                consent.Parameters.AddWithValue("consent", ai.ProtectIntent(reportId, uploaderId, authVersion, sha256,
+                    allowTextFallback));
+                await consent.ExecuteNonQueryAsync(cancellationToken);
+                await using var audit = Command("""
+                    INSERT INTO system.audit_trail (report_id, actor_id, action, after_json)
+                    VALUES (@report, @actor, 'AI_SYNTHETIC_CONSENT', @details)
+                    """);
+                audit.Parameters.AddWithValue("report", reportId);
+                audit.Parameters.AddWithValue("actor", uploaderId);
+                audit.Parameters.AddWithValue("details", System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    synthetic = true, transfer = true, mode = ai.Mode, allowTextFallback
+                }));
+                await audit.ExecuteNonQueryAsync(cancellationToken);
             }
 
             var protectedMrn = protector.Protect(mrn);

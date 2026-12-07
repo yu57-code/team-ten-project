@@ -25,9 +25,9 @@ public static class StepViewBuilder
 
         return stages.Select((s, i) =>
         {
-            if (s.IsPlanned) return PlannedStep(s, i);
+            if (s.IsPlanned && !c.StageStates.ContainsKey(i)) return PlannedStep(s, i);
 
-            var state = c.StageIndex >= stages.Count || i < c.StageIndex
+            var state = c.StageStates.TryGetValue(i, out var reported) ? reported : c.StageIndex >= stages.Count || i < c.StageIndex
                 ? StageState.Done
                 : i > c.StageIndex ? StageState.Todo : c.StageState;
 

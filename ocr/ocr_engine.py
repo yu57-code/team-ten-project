@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from time import perf_counter
 
 from paddleocr import PaddleOCR
 
@@ -9,23 +10,28 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 IMAGE_PATH = BASE_DIR / "test_images" / "sample.png"
 
 OUTPUT_DIR = BASE_DIR / "output"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def run_ocr(image_path):
-
-    # 初始化 PaddleOCR
-    ocr = PaddleOCR(
+def create_ocr():
+    return PaddleOCR(
         lang="ch",
         use_doc_orientation_classify=False,
         use_doc_unwarping=False,
         use_textline_orientation=False,
+        # The current Windows PaddlePaddle build fails in oneDNN inference.
         enable_mkldnn=False,
-        cpu_threads=2
+        cpu_threads=2,
     )
 
-    # 執行文字辨識
+
+def run_ocr(image_path, *, timing_label="OCR page=1"):
+    started = perf_counter()
+    ocr = create_ocr()
+    print(f"[TIMING] {timing_label} model_load={perf_counter() - started:.3f}s", flush=True)
+
+    started = perf_counter()
     results = ocr.predict(str(image_path))
+    print(f"[TIMING] {timing_label} inference={perf_counter() - started:.3f}s", flush=True)
 
     extracted_data = []
 

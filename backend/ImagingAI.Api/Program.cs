@@ -7,6 +7,7 @@ using ImagingAI.Api.Services;
 using ImagingAI.Api.Auth;
 using ImagingAI.Api.Controllers;
 using ImagingAI.Api.Services.AdminUsers;
+using ImagingAI.Api.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -101,9 +102,30 @@ builder.Services.AddScoped<FormalMrnWorkJournal>();
 
 // Scoped：使用 EF Core DbContext 查詢 PostgreSQL
 builder.Services.AddScoped<ReviewService>();
-builder.Services.AddScoped<OcrReviewService>();
+builder.Services.AddScoped(services => new OcrReviewService(services.GetRequiredService<ImagingAiDbContext>(),
+    services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IWebHostEnvironment>(),
+    services.GetRequiredService<ReviewService>()) { AiCandidates = services.GetService<AutoAiStore>() });
 builder.Services.AddScoped<DashboardService>();
 builder.Services.AddScoped<AuditService>();
+builder.Services.Configure<OpenAiOptions>(builder.Configuration.GetSection(OpenAiOptions.SectionName));
+builder.Services.AddHttpClient<OpenAiResponsesClient>(http =>
+    {
+        http.Timeout = Timeout.InfiniteTimeSpan;
+        http.MaxResponseContentBufferSize = 1024 * 1024;
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
+    .RedactLoggedHeaders(_ => true);
+builder.Services.AddSingleton<AiReviewCandidateMapper>();
+builder.Services.AddScoped<AiParseService>();
+if (developmentAuthEnabled)
+{
+    builder.Services.AddScoped<DevAiCaseSource>();
+    builder.Services.AddScoped<IDevAiCaseSource>(services => services.GetRequiredService<DevAiCaseSource>());
+    builder.Services.AddScoped<DevAiParseService>();
+    builder.Services.AddScoped<AutoAiStore>();
+    builder.Services.AddScoped<AutoAiProcessor>();
+    builder.Services.AddHostedService<AutoAiWorker>();
+}
 
 // ==========================================
 // 2. 建立應用程式
@@ -126,6 +148,7 @@ if (developmentAuthEnabled)
     app.MapReviewerSecurity();
     app.MapReviewerStructuredOutputs();
     app.MapReviewerActivity();
+    app.MapDevAiParse(builder.Environment);
 }
 if (adminReadTag is not null)
     app.MapAdminUserReads();

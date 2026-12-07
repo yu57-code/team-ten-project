@@ -1,9 +1,9 @@
 import argparse
 import json
 from pathlib import Path
+from time import perf_counter
 
-from paddleocr import PaddleOCR
-
+from ocr_engine import create_ocr
 from pdf_reader import image_to_single_page_pdf, pdf_to_images
 
 
@@ -58,14 +58,9 @@ def main():
     # 第二步：初始化 PaddleOCR
     print("初始化 PaddleOCR...")
 
-    ocr = PaddleOCR(
-        lang="ch",
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-        enable_mkldnn=False,
-        cpu_threads=2
-    )
+    started = perf_counter()
+    ocr = create_ocr()
+    print(f"[TIMING] OCR model_load={perf_counter() - started:.3f}s", flush=True)
 
     all_pages = []
 
@@ -79,7 +74,9 @@ def main():
             f"正在辨識第 {page_number} 頁..."
         )
 
+        started = perf_counter()
         results = ocr.predict(image_path)
+        print(f"[TIMING] OCR page={page_number} inference={perf_counter() - started:.3f}s", flush=True)
 
         blocks = []
 

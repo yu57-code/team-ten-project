@@ -66,7 +66,7 @@ public sealed class ExceptionService(ImagingAiDbContext database)
                 "FIELD_EXTRACTION_FAILED" or "FIELD_STORAGE_FAILED" or "MRN_REVIEW_REQUIRED" or "MRN_REVALIDATED" or
                 "DEIDENTIFYING" or "DEID_PROCESSING" or "MRN_DEID_PROCESSING" or "DEID_FAILED" or "DEID_VERIFICATION_FAILED" or
                 "PENDING_REVIEW" or "FAILED" or "EXCEPTION" or "COMPLETED" or "CLOSED" or "DUPLICATE" or
-                "AI_PARSING" or "VALIDATING" or "PROCESSING" ? row.ProcessingStatus : null;
+                 "AI_QUEUED" or "AI_PARSING" or "VALIDATING" or "PROCESSING" ? row.ProcessingStatus : null;
             return item;
         }).ToList();
     }
@@ -156,7 +156,9 @@ public sealed class ExceptionService(ImagingAiDbContext database)
         "REPORT_TYPE_MISSING" or "REPORT_TYPE_UNKNOWN" or "REPORT_TYPE_AMBIGUOUS" or
         "DEID_VERIFICATION_FAILED" or "OCR_OUTPUT_INVALID" or "OCR_CANDIDATE_CONFLICT" or
         "FIELD_STORAGE_FAILED" or "UPLOAD_MRN_UNAVAILABLE" or "OCR_FAILED" or "OCR_TIMEOUT" or
-        "OCR_EXECUTION_FAILED" or "OCR_PATIENT_WRITE_FAILED" or "OCR_PATIENT_LINK_CONFLICT" => code,
+        "OCR_EXECUTION_FAILED" or "OCR_PATIENT_WRITE_FAILED" or "OCR_PATIENT_LINK_CONFLICT" or
+        "CLOUD_UPLOAD_BLOCKED" or "AI_REFUSAL" or "AI_API_ERROR" or "AI_TIMEOUT" or "AI_INCOMPLETE" or
+        "AI_INVALID_JSON" or "AI_SOURCE_CONFLICT" or "AI_CANDIDATE_SAVE_FAILED" or "AI_REQUEST_OUTCOME_UNKNOWN" => code,
         _ => "UNKNOWN"
     };
 
@@ -213,6 +215,8 @@ public sealed class ExceptionService(ImagingAiDbContext database)
             => ExceptionCategory.MedicalRecordNumber,
         "REPORT_TYPE_MISSING" or "REPORT_TYPE_UNKNOWN" or "REPORT_TYPE_AMBIGUOUS"
             => ExceptionCategory.ReportType,
+        "AI_REFUSAL" or "AI_API_ERROR" or "AI_TIMEOUT" or "AI_INCOMPLETE" or "AI_INVALID_JSON" or
+        "AI_SOURCE_CONFLICT" or "AI_CANDIDATE_SAVE_FAILED" or "AI_REQUEST_OUTCOME_UNKNOWN" => ExceptionCategory.AiResult,
         _ => ExceptionCategory.PreParse
     };
 
@@ -247,8 +251,9 @@ public sealed class ExceptionService(ImagingAiDbContext database)
                 "UNRESOLVABLE" => ExceptionStatus.Unresolvable,
                 _ => ExceptionStatus.InProgress
             },
-            FailedStep = category == ExceptionCategory.ReportType ? 3 : 4,
-            RestartFrom = category == ExceptionCategory.ReportType ? "類型辨識" : "地端資料驗證",
+            FailedStep = category switch { ExceptionCategory.ReportType => 3, ExceptionCategory.AiResult => 5, _ => 4 },
+            RestartFrom = category switch { ExceptionCategory.ReportType => "類型辨識",
+                ExceptionCategory.AiResult => "保留地端成果，AI 重新處理暫未開放", _ => "地端資料驗證" },
             FixLabel = "唯讀異常資料",
             AllowMerge = false
         };
@@ -267,6 +272,15 @@ public sealed class ExceptionService(ImagingAiDbContext database)
         "FIELD_STORAGE_FAILED" => "候選資料保存未完成。",
         "UPLOAD_MRN_UNAVAILABLE" => "無法讀取上傳病歷號碼。",
         "OCR_FAILED" or "OCR_TIMEOUT" or "OCR_EXECUTION_FAILED" => "OCR 執行失敗或逾時。",
+        "CLOUD_UPLOAD_BLOCKED" => "雲端安全授權或發布驗證未通過。",
+        "AI_REFUSAL" => "模型拒絕解析，已保留地端成果。",
+        "AI_API_ERROR" => "雲端 API 未能完成解析。",
+        "AI_TIMEOUT" => "雲端請求逾時，未自動重送。",
+        "AI_INCOMPLETE" => "模型回傳不完整。",
+        "AI_INVALID_JSON" => "AI 回傳未通過結構驗證。",
+        "AI_SOURCE_CONFLICT" => "來源或回傳內容未通過安全驗證。",
+        "AI_CANDIDATE_SAVE_FAILED" => "AI 候選未能完整保存。",
+        "AI_REQUEST_OUTCOME_UNKNOWN" => "上次 AI 請求結果未確認，未自動重送。",
         "REPORT_TYPE_MISSING" or "REPORT_TYPE_UNKNOWN" or "REPORT_TYPE_AMBIGUOUS"
             => "報告類型缺失或無法確認。",
         _ => "地端處理異常，請依異常代碼查核。"

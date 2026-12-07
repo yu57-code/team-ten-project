@@ -86,6 +86,7 @@ public sealed class CaseRecord
 
     /// <summary>覆寫特定步驟的說明文字（例如失敗原因）。key = 步驟索引。</summary>
     public Dictionary<int, string> StageNotes { get; } = new();
+    public Dictionary<int, StageState> StageStates { get; } = new();
 
     public string? ExceptionId { get; init; }
 

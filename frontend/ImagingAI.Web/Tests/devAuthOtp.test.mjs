@@ -170,6 +170,16 @@ test("reviewer upload stops on failed CSRF and submits only authorized multipart
         assert.deepEqual([...options.body.keys()], ["file", "medicalRecordNumber", "reportType"]);
         assert.equal(options.body.get("medicalRecordNumber"), "00A7");
         assert.equal(await options.body.get("file").text(), "%PDF-fixture");
+        await reviewerApi.upload(file, "fixture.pdf", "00A7", "自動辨識", true, false, true);
+        assert.deepEqual([...requests.at(-1).options.body.keys()], ["file", "medicalRecordNumber", "reportType"]);
+        await reviewerApi.upload(file, "fixture.pdf", "00A7", "自動辨識", true, true, true);
+        const optedIn = requests.at(-1).options.body;
+        assert.deepEqual([...optedIn.keys()], [
+            "file", "medicalRecordNumber", "reportType", "confirmSyntheticCase", "allowAiTransfer", "allowTextFallback"
+        ]);
+        assert.equal(optedIn.get("confirmSyntheticCase"), "true");
+        assert.equal(optedIn.get("allowAiTransfer"), "true");
+        assert.equal(optedIn.get("allowTextFallback"), "true");
     } finally {
         globalThis.fetch = originalFetch;
     }

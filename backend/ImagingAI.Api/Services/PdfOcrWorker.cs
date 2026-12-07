@@ -173,7 +173,8 @@ public sealed class PdfOcrWorker(
             if (status is "FIELD_EXTRACTION_COMPLETED" or "DEID_PROCESSING")
             {
                 await DeidentifyAsync(connection, caseId, status, storageUri,
-                    powerShell, deidScript, python, deidPython, timeout, formal, cancellationToken);
+                    powerShell, deidScript, python, deidPython, timeout, formal,
+                    scope.ServiceProvider.GetService<AutoAiStore>(), cancellationToken);
                 return true;
             }
 
@@ -266,7 +267,9 @@ public sealed class PdfOcrWorker(
                         (work, correction, directory, ct) => RunMrnResumeDeidAsync(work, correction, directory,
                             powerShell, deidScript, ocrPython, deidPython, timeout, ct, formal: true), token,
                         (runId, ct) => CheckResumeLeaseAsync(connection, lockKey, runId, ct),
-                        (id, ct) => repository.OpenFormalWorkerAsync(connection, id, owner, journal, ct)))
+                         (id, ct) => repository.OpenFormalWorkerAsync(connection, id, owner, journal, ct),
+                         (id, attempt, directory, ct) => StageAiAsync(services.GetService<AutoAiStore>(),
+                             connection, id, attempt, directory, ct)))
                     return true;
             }
             finally
@@ -547,7 +550,7 @@ public sealed class PdfOcrWorker(
 
     private async Task DeidentifyAsync(NpgsqlConnection connection, long caseId, string previous,
         string storageUri, string powerShell, string script, string ocrPython, string deidPython,
-        TimeSpan timeout, bool formal, CancellationToken cancellationToken)
+        TimeSpan timeout, bool formal, AutoAiStore? ai, CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
         var outcome = "DEID_FAILED";
@@ -597,8 +600,10 @@ public sealed class PdfOcrWorker(
 
                 if (exitCode == 0)
                 {
-                    await VerifyAndPublishDeidAsync(connection, caseId, attempt, source, pageCount, cancellationToken);
-                    outcome = "PENDING_REVIEW";
+                    await ValidateDeidResultAsync(attempt, pageCount, cancellationToken);
+                    var next = await StageAiAsync(ai, connection, caseId, Guid.ParseExact(ocrId, "N"), attempt, cancellationToken);
+                    await VerifyAndPublishDeidAsync(connection, caseId, attempt, source, cancellationToken);
+                    outcome = next;
                     deidStatus = VerifiedDeidStatus;
                     category = null;
                 }
@@ -690,10 +695,24 @@ public sealed class PdfOcrWorker(
         }
     }
 
-    private static async Task VerifyAndPublishDeidAsync(NpgsqlConnection connection, long caseId, string attempt, string source, int pageCount,
+    private async Task<string> StageAiAsync(AutoAiStore? ai, NpgsqlConnection connection, long caseId,
+        Guid attempt, string directory, CancellationToken token)
+    {
+        if (ai is null) return "PENDING_REVIEW";
+        try { return await ai.StageAsync(connection, caseId, attempt, directory, token); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
+            InvalidDataException or InvalidOperationException or KeyNotFoundException or
+            System.Security.Cryptography.CryptographicException)
+        {
+            logger.LogWarning("AI publication sealing failed for case {CaseId} ({ErrorType})", caseId, error.GetType().Name);
+            // The AI worker will stop at the missing or invalid seal without sending anything.
+            return AutoAiStore.QueuedStatus;
+        }
+    }
+
+    private static async Task VerifyAndPublishDeidAsync(NpgsqlConnection connection, long caseId, string attempt, string source,
         CancellationToken cancellationToken)
     {
-        await ValidateDeidResultAsync(attempt, pageCount, cancellationToken);
         var pointer = Path.Combine(attempt, "current.txt");
         await File.WriteAllTextAsync(pointer, Path.GetFileName(attempt), cancellationToken);
         await CheckMainPublicationAsync(connection, caseId, "DEID_PROCESSING", cancellationToken);

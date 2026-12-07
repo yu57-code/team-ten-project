@@ -107,7 +107,7 @@ public sealed class DashboardService(ImagingAiDbContext db, ReviewService review
     private static readonly HashSet<string> ProcessingStatuses = new(StringComparer.OrdinalIgnoreCase)
     {
         "UPLOADED", "OCR_PROCESSING", "OCR_COMPLETED", "FIELD_EXTRACTION_COMPLETED", "MRN_REVALIDATED",
-        "DEIDENTIFYING", "DEID_PROCESSING", "MRN_DEID_PROCESSING", "AI_PARSING", "VALIDATING", "PROCESSING"
+        "DEIDENTIFYING", "DEID_PROCESSING", "MRN_DEID_PROCESSING", "AI_QUEUED", "AI_PARSING", "VALIDATING", "PROCESSING"
     };
 
     public async Task<DashboardStatsDto> GetDashboardStatsAsync(string? currentUserName, CancellationToken token)
@@ -246,8 +246,9 @@ public sealed class DashboardService(ImagingAiDbContext db, ReviewService review
             "OCR_COMPLETED" => ("Processing", "OCR 完成，等待欄位擷取", 1, "Todo"),
             "FIELD_EXTRACTION_COMPLETED" or "MRN_REVALIDATED" => ("Processing", "等待地端去識別化", 1, "Todo"),
             "DEIDENTIFYING" or "DEID_PROCESSING" or "MRN_DEID_PROCESSING" => ("Processing", "地端去識別化中", 1, "Running"),
-            "AI_PARSING" => ("Processing", "雲端 AI 解析（尚未接入）", 3, "Todo"),
-            "VALIDATING" => ("Processing", "結構化資料驗證（自動前檢未啟用）", 4, "Todo"),
+            "AI_QUEUED" => ("Processing", "雲端授權及發布驗證中", 2, "Running"),
+            "AI_PARSING" => ("Processing", "GPT 解析中", 3, "Running"),
+            "VALIDATING" => ("Processing", "結構化資料驗證中", 4, "Running"),
             "PROCESSING" => ("Processing", "處理中，階段未確認", 0, "Todo"),
             _ => ("Processing", "處理階段未確認", 0, "Todo")
         };

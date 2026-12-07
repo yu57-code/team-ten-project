@@ -51,7 +51,8 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
     };
 
     private sealed record BrowserResponse(int Status, string Body);
-    private sealed record UploadStatus(CaseStatus Status, string StatusLabel, int StageIndex, StageState StageState);
+    private sealed record UploadStatus(CaseStatus Status, string StatusLabel, int StageIndex, StageState StageState,
+        Dictionary<int, string>? StageNotes, Dictionary<int, StageState>? StageStates);
 
     public async Task<IReadOnlyList<string>> GetReportTypesAsync(CancellationToken token)
     {
@@ -67,12 +68,15 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
             return null;
         EnsureSuccess(response.Status);
         var result = JsonSerializer.Deserialize<UploadStatus>(response.Body, JsonOptions) ?? throw new JsonException();
-        return new CaseRecord
+        var progress = new CaseRecord
         {
             CaseId = job.CaseId, UploadedAt = job.CreatedAt, MaskedMrn = "",
             Status = result.Status, StatusLabel = result.StatusLabel,
             StageIndex = result.StageIndex, StageState = result.StageState
         };
+        foreach (var (step, note) in result.StageNotes ?? []) progress.StageNotes[step] = note;
+        foreach (var (step, state) in result.StageStates ?? []) progress.StageStates[step] = state;
+        return progress;
     }
 
     private async Task<BrowserResponse> GetAsync(string path, CancellationToken token)
@@ -123,7 +127,8 @@ public sealed class ApiUploadService(IJSRuntime js) : IUploadService
             using var stream = new DotNetStreamReference(browserStream, leaveOpen: true);
             await using var module = await js.InvokeAsync<IJSObjectReference>("import", timeout.Token, "./js/reviewerUpload.js");
             var response = await module.InvokeAsync<BrowserResponse>("upload", timeout.Token, stream,
-                file.FileName, normalizedInputMrn, request.ReportType);
+                file.FileName, normalizedInputMrn, request.ReportType, request.ConfirmSyntheticCase,
+                request.AllowAiTransfer, request.AllowTextFallback);
 
             if (response.Status == 409)
                 throw BuildConflictException(response.Body, file.FileName, normalizedInputMrn);

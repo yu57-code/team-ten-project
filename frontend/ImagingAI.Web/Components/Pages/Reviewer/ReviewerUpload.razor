@@ -6,6 +6,7 @@
 @inject ISnackbar Snackbar
 @inject NavigationManager Navigation
 @inject IDialogService DialogService
+@inject IConfiguration Configuration
 
 <PageTitle>上傳病例｜影像病例結構化平台</PageTitle>
 
@@ -88,8 +89,16 @@
                 </div>
             </div>
 
+            @if (ShowAiConsent)
+            {
+                <div class="fields">
+                    <label><input type="checkbox" @bind="_confirmSynthetic" disabled="@_submitting" /> 確認本次上傳均為合成虛擬病例</label>
+                    <label><input type="checkbox" @bind="_allowAiTransfer" disabled="@_submitting" /> 同意本次去識別化後的文字及圖片傳送至雲端</label>
+                    <label><input type="checkbox" @bind="_allowTextFallback" disabled="@(!_confirmSynthetic || !_allowAiTransfer || _submitting)" /> 允許圖片技術不相容時改用純文字</label>
+                </div>
+            }
             <div class="submit-row">
-                <span class="muted small">個資會先在院內完成遮蔽，才會傳送到雲端解析。</span>
+                <span class="muted small">經去識別化、安全驗證及明確授權後，合成病例才可傳送至雲端。</span>
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
                            Disabled="_submitting" OnClick="SubmitAsync">
                     上傳並建立處理任務
@@ -316,6 +325,10 @@
     private bool _reportTypeOpen;
     private bool _dragOver;
     private bool _submitting;
+    private bool _confirmSynthetic;
+    private bool _allowAiTransfer;
+    private bool _allowTextFallback;
+    private bool ShowAiConsent => FormalUpload is not null && bool.TryParse(Configuration["OpenAi:Enabled"], out var enabled) && enabled;
     private bool _disposed;
     private readonly CancellationTokenSource _progressCancellation = new();
     private Task? _progressLoop;
@@ -578,6 +591,11 @@
             Snackbar.Add("請輸入病歷號", Severity.Warning);
             return;
         }
+        if (ShowAiConsent && _allowAiTransfer && !_confirmSynthetic)
+        {
+            Snackbar.Add("請先確認本次上傳為合成虛擬病例", Severity.Warning);
+            return;
+        }
 
         _submitting = true;
         _conflictInfo = null;
@@ -585,8 +603,9 @@
         try
         {
             var normalizedMrn = _mrn.Trim();
-            var created = await UploadService.StartAsync(
-                new UploadRequest(_selectedFiles.ToList(), normalizedMrn, _reportType, UserName));
+            var authorize = ShowAiConsent && _confirmSynthetic && _allowAiTransfer;
+            var created = await UploadService.StartAsync(new UploadRequest(_selectedFiles.ToList(),
+                normalizedMrn, _reportType, UserName, authorize, authorize, authorize && _allowTextFallback));
             if (_disposed) return;
             _jobs = created.Concat(_jobs).DistinctBy(job => job.CaseId).ToList();
             _tracked = created.FirstOrDefault(job => job.State == UploadJobState.Running)
@@ -607,6 +626,7 @@
                 Snackbar.Add($"已建立 {created.Count} 筆處理任務", Severity.Success);
                 _selectedFiles.Clear();
                 _mrn = string.Empty;
+                _confirmSynthetic = _allowAiTransfer = _allowTextFallback = false;
             }
             await LoadReportTypesAsync();
         }

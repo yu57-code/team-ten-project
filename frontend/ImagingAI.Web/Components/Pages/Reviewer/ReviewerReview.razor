@@ -297,7 +297,7 @@ else
                             var sig = StatusStyles.Display(item.Significance);
                             <StatusBadge Tone="sig.Tone" Text="@sig.Label" />
                             <StatusBadge Tone="@(item.Confidence < _detail.ConfidenceThreshold ? BadgeTone.Warn : BadgeTone.Mute)"
-                                         Text="@($"信心 {item.Confidence:0.00}")" />
+                                         Text="@($"信心 {Fmt(item.Confidence)}")" />
                             <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="ReadOnly"
                                        OnClick="() => _editingKey = item.Key">修正</MudButton>
                         }
@@ -307,6 +307,19 @@ else
 
             <div class="ia-card block block--table">
                 <h2 class="card-title pad">檢查數值（Observation）</h2>
+                @if (_detail.AiSuggestions.Count > 0)
+                {
+                    <details class="pad">
+                        <summary>待確認資料與來源（@_detail.AiSuggestions.Count）</summary>
+                        <ul>
+                            @foreach (var suggestion in _detail.AiSuggestions)
+                            {
+                                <li>@suggestion.Label：@suggestion.Text（@suggestion.SourceNote@if (suggestion.Pages.Count > 0)
+                                    {<text>・第 @string.Join("、", suggestion.Pages) 頁</text>}）</li>
+                            }
+                        </ul>
+                    </details>
+                }
                 <div class="ia-table-wrap">
                     <table class="ia-table">
                         <thead>
@@ -351,6 +364,10 @@ else
                                         else
                                         {
                                             @row.Value
+                                        }
+                                        @if (row.AiSourceNote is { } aiSource)
+                                        {
+                                            <span class="muted small">@aiSource</span>
                                         }
                                     </td>
                                     <td>@row.Unit</td>

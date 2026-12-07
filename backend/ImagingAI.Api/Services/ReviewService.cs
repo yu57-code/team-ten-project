@@ -613,7 +613,8 @@ public sealed class ReviewService(
 
     internal async Task<ReviewPreviewResult> GetPreviewAsync(
         long reportId, int page, CancellationToken cancellationToken, string? expectedPublication = null,
-        ReviewFieldsResult? summaryFields = null, Func<ReviewFieldsDto, byte[], Task>? readVerifiedManifest = null)
+        ReviewFieldsResult? summaryFields = null, Func<ReviewFieldsDto, byte[], Task>? readVerifiedManifest = null,
+        bool forAi = false)
     {
         if (page < 1)
             return new(ReviewPreviewStatus.InvalidPage);
@@ -627,7 +628,8 @@ public sealed class ReviewService(
 
             if (report is null)
                 return new(ReviewPreviewStatus.ReportNotFound);
-            if (report.ProcessingStatus != "PENDING_REVIEW" || report.DeidStatus != VerifiedDeidStatus)
+            if (report.ProcessingStatus != (forAi ? AutoAiStore.RunningStatus : "PENDING_REVIEW") ||
+                report.DeidStatus != VerifiedDeidStatus)
                 return new(ReviewPreviewStatus.ReportNotEligible);
         }
         catch (Exception exception) when (exception is DbException or TimeoutException or
@@ -641,7 +643,7 @@ public sealed class ReviewService(
             var root = Path.GetFullPath(environment.ContentRootPath);
             var reportDirectory = Path.Combine(root, "PrivateUploads", "ocr",
                 reportId.ToString(CultureInfo.InvariantCulture));
-            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken, forAi);
             var published = formal?.Directory;
             var attemptId = formal?.OcrAttemptId;
             if (published is null)
@@ -705,10 +707,10 @@ public sealed class ReviewService(
     internal sealed record ReviewerPublication(string Directory, string Version, Guid OcrAttemptId,
         byte[] Manifest, ReviewCandidateFieldsDto? FormalFields);
 
-    internal async Task<ReviewerPublication?> ReadReviewerPublicationAsync(long reportId, CancellationToken token)
+    internal async Task<ReviewerPublication?> ReadReviewerPublicationAsync(long reportId, CancellationToken token, bool forAi = false)
     {
         var root = Path.GetFullPath(environment.ContentRootPath);
-        var formal = await ResolveFormalPublicationAsync(reportId, token);
+        var formal = await ResolveFormalPublicationAsync(reportId, token, forAi);
         var directory = formal?.Directory;
         var ocrAttemptId = formal?.OcrAttemptId ?? Guid.Empty;
         if (directory is null)
@@ -753,7 +755,8 @@ public sealed class ReviewService(
     internal async Task<string?> ResolveFormalPreviewAsync(long reportId, CancellationToken token)
         => (await ResolveFormalPublicationAsync(reportId, token))?.Directory;
 
-    private async Task<MrnResumeService.FormalPublication?> ResolveFormalPublicationAsync(long reportId, CancellationToken token)
+    private async Task<MrnResumeService.FormalPublication?> ResolveFormalPublicationAsync(long reportId, CancellationToken token,
+        bool forAi = false)
     {
         if (!await dbContext.ProcessingLogs.AsNoTracking()
                 .AnyAsync(log => log.ReportId == reportId && log.Status == "FORMAL_MRN_QUEUED", token))
@@ -770,7 +773,7 @@ public sealed class ReviewService(
         try
         {
             return await resume.ResolveFormalPublicationAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
-                source[0].ExceptionId, source[0].UploadedBy, journal, token, transaction);
+                source[0].ExceptionId, source[0].UploadedBy, journal, token, transaction, forAi);
         }
         finally { if (transaction is null) await dbContext.Database.CloseConnectionAsync(); }
     }
@@ -796,7 +799,7 @@ public sealed class ReviewService(
         return attempt;
     }
 
-    private static async Task<byte[]> ReadPreviewFileAsync(
+    internal static async Task<byte[]> ReadPreviewFileAsync(
         string root, string path, int maximumBytes, CancellationToken cancellationToken)
     {
         var fullPath = Path.GetFullPath(path);
@@ -841,7 +844,7 @@ public sealed class ReviewService(
         }
     }
 
-    private static (int Width, int Height)? ValidatePreviewManifest(
+    internal static (int Width, int Height)? ValidatePreviewManifest(
         JsonElement document, int page, string filename)
     {
         if (!HasPreviewString(document, "schema_version", "deid_ocr/v1") ||
@@ -885,7 +888,7 @@ public sealed class ReviewService(
             value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out number);
     }
 
-    private static bool IsPreviewPng(ReadOnlySpan<byte> bytes, int width, int height)
+    internal static bool IsPreviewPng(ReadOnlySpan<byte> bytes, int width, int height)
     {
         ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
         if (!bytes.StartsWith(signature))
@@ -938,16 +941,17 @@ public sealed class ReviewService(
     };
 
     internal async Task<ReviewFieldsResult> GetFieldsAsync(
-        long reportId, CancellationToken cancellationToken)
+        long reportId, CancellationToken cancellationToken, bool forAi = false)
     {
         try
         {
+            var expectedStatus = forAi ? AutoAiStore.RunningStatus : "PENDING_REVIEW";
             if (!await UnconfirmedReports().AnyAsync(
                     report => report.ReportId == reportId && !report.IsDeleted
-                        && report.ProcessingStatus == "PENDING_REVIEW", cancellationToken))
+                         && report.ProcessingStatus == expectedStatus, cancellationToken))
                 return ReviewFieldsResult.Failed(ReviewFieldsError.ReportNotFound);
 
-            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken);
+            var formal = await ResolveFormalPublicationAsync(reportId, cancellationToken, forAi);
             if (formal is not null)
             {
                 var fields = await ReadFormalFieldsAsync(formal, cancellationToken);
@@ -976,7 +980,7 @@ public sealed class ReviewService(
                     LEFT JOIN system.ocr_candidate_batch AS batch
                       ON batch.report_id = report.report_id AND batch.ocr_attempt_id = @attempt
                     WHERE report.report_id = @report AND NOT report.is_deleted
-                      AND report.processing_status = 'PENDING_REVIEW'
+                      AND report.processing_status = @processing
                       AND NOT EXISTS (
                         SELECT 1 FROM system.review_record AS review
                         WHERE review.report_id = report.report_id AND review.review_status = @confirmed)
@@ -984,6 +988,7 @@ public sealed class ReviewService(
                 command.Parameters.AddWithValue("report", reportId);
                 command.Parameters.AddWithValue("attempt", attemptId);
                 command.Parameters.AddWithValue("confirmed", ConfirmedStatus);
+                command.Parameters.AddWithValue("processing", expectedStatus);
                 await using var row = await command.ExecuteReaderAsync(cancellationToken);
                 if (!await row.ReadAsync(cancellationToken))
                     return ReviewFieldsResult.Failed(ReviewFieldsError.ReportNotFound);

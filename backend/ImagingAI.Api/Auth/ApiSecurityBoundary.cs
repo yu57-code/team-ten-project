@@ -29,7 +29,7 @@ internal static class ApiSecurityBoundary
                  ReviewerSecurityEndpoints.IsAllowed(context) || IsReviewerUpload(context) || IsReviewerDashboard(context) ||
                  IsReviewerExceptionRead(context) || IsReviewerCorrection(context) || IsReviewerPendingRead(context) ||
                  IsReviewerReviewWrite(context) || ReviewerStructuredOutputEndpoints.IsAllowed(context) ||
-                 ReviewerActivityEndpoints.IsAllowed(context)))
+                 ReviewerActivityEndpoints.IsAllowed(context) || DevAiParseEndpoints.IsAllowed(context)))
             {
                 return next(context);
             }

@@ -101,6 +101,7 @@ internal static class Phase52AdminSecurityTests
             },
             services.GetRequiredService<AuthSessionStore>()));
         builder.Services.AddSystemAdminAuthorization();
+        var aiMock = DevAiParseTests.AddEndpointFixture(builder.Services, long.Parse(reviewer));
         builder.Services.AddSingleton<AdminSessionAntiforgery>();
         builder.Services.AddScoped(services => new EmailOtpService(
             (accountId, _) =>
@@ -119,6 +120,8 @@ internal static class Phase52AdminSecurityTests
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapControllers();
+        app.MapReviewerSecurity();
+        app.MapDevAiParse(builder.Environment);
         app.MapGet("/unknown-endpoint", () => { addEffect(); return Results.NoContent(); });
         app.MapGet("/phase52-probe/csrf", (HttpContext context, AdminSessionAntiforgery csrf) =>
             Results.Json(new { token = csrf.Issue(context) })).RequireAuthorization(SystemAdminAuthorization.PolicyName);
@@ -232,6 +235,11 @@ internal static class Phase52AdminSecurityTests
         }
 
         var sameOrigin = first.BaseAddress!.GetLeftPart(UriPartial.Authority);
+        const string aiRoute = "/api/dev/ai-parse/52";
+        Task<HttpResponseMessage> ParseAi(HttpClient client, string? csrf = null, string? origin = null,
+            string path = aiRoute, object? body = null) =>
+            Send(client, HttpMethod.Post, path, csrf is null ? null : ReviewerSessionAntiforgery.HeaderName, csrf,
+                body ?? new { confirmSyntheticCase = true }, origin);
         Task<HttpResponseMessage> Write(HttpClient client, string? token, string? origin, string? rawCookie = null) =>
             Send(client, HttpMethod.Post, "/phase52-probe/write",
                 token is null ? null : AdminSessionAntiforgery.HeaderName, token, origin: origin, rawCookie: rawCookie);
@@ -255,6 +263,9 @@ internal static class Phase52AdminSecurityTests
 
         setStage("anonymous and default-deny routes");
         await Expect(() => Write(first, null, sameOrigin), 401);
+        await Expect(() => ParseAi(first), 401);
+        await Expect(() => first.GetAsync(aiRoute), 404);
+        Check(aiMock.Calls == 0);
         await Expect(() => first.GetAsync("/unknown-endpoint"), 404);
         await Expect(() => first.GetAsync("/api/auth/login"), 404);
         await Expect(() => first.GetAsync("/api/health"), 404);
@@ -264,6 +275,8 @@ internal static class Phase52AdminSecurityTests
         setStage("first administrator login and verified management token");
         var anonymousToken = await LoginCsrf(first);
         await Login(first);
+        await Expect(() => ParseAi(first), 403);
+        Check(aiMock.Calls == 0);
         var firstToken = await AdminCsrf(first);
         setStage("invalid management CSRF and zero side effects");
         await Expect(() => Write(first, null, sameOrigin), 400);
@@ -323,6 +336,25 @@ internal static class Phase52AdminSecurityTests
         setStage("authenticated single-role reviewer rejects forged admin headers");
         await Login(reviewerClient, reviewer, medical);
         await Expect(() => Write(reviewerClient, null, sameOrigin), 403);
+        setStage("Development AI endpoint uses the reviewer session, CSRF and owner scope");
+        var reviewerCsrf = await Token(reviewerClient, "/api/reviewer/csrf", "requestToken");
+        await Expect(() => ParseAi(reviewerClient, origin: sameOrigin), 403);
+        await Expect(() => ParseAi(reviewerClient, reviewerCsrf, "https://example.invalid"), 403);
+        await Expect(() => ParseAi(reviewerClient, reviewerCsrf, sameOrigin, "/api/dev/ai-parse/53"), 404);
+        await Expect(() => ParseAi(reviewerClient, reviewerCsrf, sameOrigin,
+            body: new { confirmSyntheticCase = false }), 409);
+        await Expect(() => ParseAi(reviewerClient, reviewerCsrf, sameOrigin,
+            body: new { confirmSyntheticCase = true, text = "caller supplied text" }), 400);
+        Check(aiMock.Calls == 0);
+        using (var response = await ParseAi(reviewerClient, reviewerCsrf, sameOrigin))
+        {
+            Check(response.StatusCode == HttpStatusCode.OK && response.Headers.CacheControl?.NoStore == true);
+            using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Check(result.RootElement.GetProperty("succeeded").GetBoolean() &&
+                result.RootElement.GetProperty("result").GetProperty("requires_human_review").GetBoolean() &&
+                result.RootElement.GetProperty("candidate").GetProperty("observations").GetArrayLength() == 1);
+        }
+        Check(aiMock.Calls == 1);
         setStage("authenticated dual-role reviewer rejects forged admin headers");
         await Login(dualReviewer, dual, medical);
         await Expect(() => Write(dualReviewer, null, sameOrigin), 403);

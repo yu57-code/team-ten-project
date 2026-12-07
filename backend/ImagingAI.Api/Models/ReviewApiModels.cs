@@ -65,7 +65,7 @@ public sealed class ReviewImportantResultDto
     public required string Title { get; set; }
     public required string Source { get; init; }
     public ReviewSignificance Significance { get; init; }
-    public double Confidence { get; init; }
+    public double? Confidence { get; init; }
     public bool Confirmed { get; set; }
     public string? SourceLineKey { get; init; }
     public int SourcePage { get; init; } = 1;
@@ -84,6 +84,7 @@ public sealed record ReviewObservationRowDto
     public bool CodeMapped { get; set; }
     public string? TestCode { get; init; }
     public string? CodingSystem { get; init; }
+    public string? AiSourceNote { get; init; }
 }
 
 public sealed record ReviewFhirCheckDto(string Resource, bool Passed, string Label);
@@ -96,6 +97,8 @@ public sealed record ReviewDocLineDto(
     bool IsPlaceholder = false);
 
 public sealed record ReviewDocPageDto(int Number, IReadOnlyList<ReviewDocLineDto> Lines);
+
+public sealed record ReviewAiSuggestionDto(string Label, string Text, IReadOnlyList<int> Pages, string SourceNote);
 
 public sealed class CaseReviewDetailDto
 {
@@ -117,6 +120,7 @@ public sealed class CaseReviewDetailDto
     public List<ReviewExtractedFieldDto> RequiredFields { get; init; } = [];
     public List<ReviewImportantResultDto> ImportantResults { get; init; } = [];
     public List<ReviewObservationRowDto> Observations { get; init; } = [];
+    public List<ReviewAiSuggestionDto> AiSuggestions { get; init; } = [];
     public List<ReviewFhirCheckDto> FhirChecks { get; init; } = [];
     public string? FhirErrorTarget { get; set; }
     public string? FhirErrorMessage { get; set; }

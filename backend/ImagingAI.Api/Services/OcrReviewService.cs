@@ -20,6 +20,8 @@ public sealed class OcrReviewService(
     IWebHostEnvironment environment,
     ReviewService reviewService)
 {
+    internal AutoAiStore? AiCandidates { get; init; }
+
     private const int ReviewerDraftSchema = 1;
     private const int MaxReviewerDraftBytes = 48 * 1024;
     private const string ObservationSourcePrefix = "ocr-observation:";
@@ -629,6 +631,12 @@ public sealed class OcrReviewService(
         var storedObservations = await db.ObservationResults.AsNoTracking()
             .Where(observation => observation.ReportId == id).ToListAsync(token);
         var observations = ProjectReviewerObservations(payload.Pages, publication.OcrAttemptId, storedObservations, publication.Manifest);
+        var requiresAiCandidate = await db.ProcessingLogs.AsNoTracking().AnyAsync(log => log.ReportId == id &&
+            log.Status.StartsWith("AI_DONE_"), token);
+        var aiCandidate = requiresAiCandidate && AiCandidates is not null
+            ? await AiCandidates.ReadCandidateAsync(id, actor.UserId, publication, token) : null;
+        if (requiresAiCandidate && aiCandidate is null) return null;
+
         var detail = new CaseReviewDetailDto
         {
             CaseId = id.ToString(CultureInfo.InvariantCulture), PublicationVersion = publication.Version,
@@ -648,6 +656,7 @@ public sealed class OcrReviewService(
                 SourcePage = ParsePage(item.LineKey), SourceLineKey = item.LineKey
             }).ToList()
         };
+        if (aiCandidate is not null) ProjectAiCandidate(detail, aiCandidate.Candidate);
         if (draftRecord is not null)
         {
             if (!TryApplyReviewerDraft(detail, id, actor.UserId, draftRecord.DataVersion,
@@ -667,6 +676,91 @@ public sealed class OcrReviewService(
             ReviewService.CreateFieldSourceVersion(latestPublication.Version, latestFields.Data) != fieldSourceVersion)
             return null;
         return detail;
+    }
+
+    internal static void ProjectAiCandidate(CaseReviewDetailDto detail, AiReviewCandidate candidate)
+    {
+        var reportType = detail.RequiredFields.Single(field => field.Key == "reportType");
+        if (candidate.ReportType is { Length: > 0 and <= 50 } proposedType &&
+            reportType.Options.FirstOrDefault(option => option.Equals(proposedType.Trim(), StringComparison.OrdinalIgnoreCase)) is { } catalogType &&
+            string.IsNullOrWhiteSpace(reportType.Value))
+            reportType.Value = catalogType;
+        else if (!string.IsNullOrWhiteSpace(candidate.ReportType) &&
+            !string.Equals(candidate.ReportType, reportType.Value, StringComparison.OrdinalIgnoreCase))
+            detail.AiSuggestions.Add(new("報告類型", candidate.ReportType[..Math.Min(50, candidate.ReportType.Length)], [],
+                "請依本機報告類型目錄確認"));
+
+        var summary = string.Join("\n", new[] { ("【GPT 摘要】", candidate.CaseSummary.Summary),
+            ("【原報告結論】", candidate.CaseSummary.Conclusion) }
+            .Where(part => !string.IsNullOrWhiteSpace(part.Item2)).Select(part => part.Item1 + part.Item2));
+        if (summary.Length > 0 && !HasUnsafeControlCharacters(summary, allowNewlines: true))
+        {
+            if (summary.Length <= ReviewerFieldMaxLength("case_summary"))
+            {
+                var index = detail.RequiredFields.FindIndex(field => field.Key == "case_summary");
+                if (index >= 0)
+                {
+                    var originalSummary = detail.RequiredFields[index].Value;
+                    if (originalSummary.Length > 0)
+                        detail.AiSuggestions.Add(new("地端檢查摘要／結論", originalSummary, [], "地端 OCR"));
+                    detail.RequiredFields[index] = new ReviewExtractedFieldDto
+                    {
+                        Key = "case_summary", Label = detail.RequiredFields[index].Label,
+                        Value = summary, Hint = "GPT 待人工確認", Kind = ReviewFieldKind.TextArea,
+                        Rows = detail.RequiredFields[index].Rows
+                    };
+                }
+            }
+            else detail.AiSuggestions.Add(new("摘要／結論", summary[..2000], [], "篇幅超過現有欄位限制，僅顯示前段"));
+        }
+
+        var knownPages = detail.Pages.Select(page => page.Number).ToHashSet();
+        foreach (var (finding, index) in candidate.ImportantResults.Take(128).Select((item, index) => (item, index)))
+        {
+            if (finding.Text.Length is < 1 or > 2000 || finding.Text.Any(char.IsControl) ||
+                detail.ImportantResults.Any(item => item.Title == finding.Text)) continue;
+            var pages = EvidencePages(finding.Evidence);
+            if (finding.Evidence.Issues.Count != 0 || pages.Length == 0 || detail.ImportantResults.Count >= 512)
+            {
+                detail.AiSuggestions.Add(new("重要結果", finding.Text, pages, Note(finding.Evidence)));
+                continue;
+            }
+            detail.ImportantResults.Add(new()
+            {
+                Key = FormattableString.Invariant($"ai-finding-{index + 1}"), Title = finding.Text,
+                Source = $"GPT 待確認・第 {string.Join("、", pages)} 頁", SourcePage = pages[0],
+                Confidence = null, Confirmed = false, Significance = ReviewSignificance.Significant
+            });
+        }
+
+        foreach (var observation in candidate.Observations.Take(128))
+        {
+            var pages = EvidencePages(observation.Evidence);
+            var matchingRows = observation.Evidence.Issues.Count == 0
+                ? detail.Observations.Select((row, index) => (row, index)).Where(item =>
+                    item.row.Item == observation.Item && item.row.Value == observation.Value &&
+                    item.row.Unit == (observation.Unit ?? "") &&
+                    item.row.SourcePage is { } page && pages.Contains(page)).Take(2).ToArray()
+                : [];
+            if (matchingRows is [{ } match])
+            {
+                detail.Observations[match.index] = match.row with
+                {
+                    AiSourceNote = $"GPT 候選與地端值一致・第 {string.Join("、", pages)} 頁"
+                };
+                continue;
+            }
+            var text = string.Join(' ', new[] { observation.Item, observation.Value, observation.Unit }
+                .Where(value => !string.IsNullOrWhiteSpace(value)));
+            if (text.Length is < 1 or > 2000 || text.Any(char.IsControl)) continue;
+            detail.AiSuggestions.Add(new("檢查數值", text, pages, Note(observation.Evidence)));
+        }
+
+        int[] EvidencePages(AiCandidateEvidence evidence) => evidence.Locations.Select(item => item.Page)
+            .Where(knownPages.Contains).Distinct().Order().ToArray();
+        static string Note(AiCandidateEvidence evidence) =>
+            evidence.Issues.Contains(AiEvidenceIssue.ConflictingValues) ? "數值衝突，請核對原報告" :
+            evidence.Issues.Count > 0 ? "來源缺失或無法核對" : "請對照原報告確認";
     }
 
     internal static List<ReviewExtractedFieldDto> BuildReviewerRequiredFields(DeidDiskPayload payload,
@@ -2185,7 +2279,7 @@ public sealed class OcrReviewService(
                         SourceLocation = item.Source,
                         ClinicalSignificance = "SIGNIFICANT",
                         ResultOrder = orderIndex,
-                        ConfidenceScore = (decimal)item.Confidence,
+                        ConfidenceScore = (decimal?)item.Confidence,
                         ResultStatus = markConfirmedAsApproved ? "APPROVED" : "CONFIRMED",
                         ReviewedBy = reviewerId,
                         ReviewedAt = DateTime.Now
