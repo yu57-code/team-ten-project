@@ -47,7 +47,7 @@ public sealed class OcrReviewService(
     {
         "年齡", "歲數", "性別", "科別", "檢查科別", "開單科別", "床號", "病房", "檢查項目", "檢查名稱",
         "報告名稱", "報告編號", "申請單號", "檢查單號", "Age", "DOB", "Date of Birth", "MRN", "Patient ID",
-        "Patient Name", "Accession No", "Accession No.", "Exam ID", "Order No", "Report Type", "Report Title",
+        "Patient Name", "Accession No", "Accession No.", "Exam ID", "Order No", "Study Number", "Report Type", "Report Title",
         "Department", "Specialty", "Division", "Gender", "Sex", "Bed No", "ID", "Name", "Patient Number",
         "身分證", "身分證字號", "身份證", "身份證字號", "電話"
     };
@@ -915,6 +915,12 @@ public sealed class OcrReviewService(
         Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token) =>
         RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
         {
+            var fields = submitted.RequiredFields;
+            if (fields is null)
+                return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
+            var studyNumber = fields.FirstOrDefault(field => field?.Key == "study_number");
+            if (studyNumber?.Value is { } value && string.IsNullOrWhiteSpace(value))
+                studyNumber.Value = string.Empty;
             if (!CanApplyReviewerEdits(current, submitted))
                 return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
             if (submitted.ImportantResults.Any(item => !current.ImportantResults.Any(existing => existing.Key == item.Key)))
@@ -929,7 +935,7 @@ public sealed class OcrReviewService(
             var snapshot = new ReviewerDraftSnapshot(
                 ReviewerDraftSchema, reportId, actor.UserId, current.PublicationVersion!,
                 current.FieldSourceVersion!, current.OcrAttemptId, version, DateTimeOffset.UtcNow,
-                submitted.RequiredFields.ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal),
+                fields.ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal),
                 submitted.ImportantResults.Select(item => new ReviewerDraftResult(item.Key, item.Title, item.Confirmed)).ToList(),
                 submitted.Observations.Select(item => new ReviewerDraftObservation(item.Item, item.Unit, item.Value, item.CodeMapped, item.Key)).ToList(),
                 submitted.Comment);
@@ -960,6 +966,8 @@ public sealed class OcrReviewService(
         Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token) =>
         RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
         {
+            if (!HasReviewerStudyNumber(submitted.RequiredFields))
+                return new(false, "未辨識到檢查單號，請核對原始報告並補填。");
             if (!CanApplyReviewerEdits(current, submitted))
                 return new(false, "病例資料版本或來源已變更，請重新載入後再送出。");
             if (submitted.ImportantResults.Any(item => !item.Confirmed))
@@ -1125,6 +1133,9 @@ public sealed class OcrReviewService(
         if (current == int.MaxValue) throw new InvalidOperationException("Review version exhausted.");
         return current + 1;
     }
+
+    internal static bool HasReviewerStudyNumber(IEnumerable<ReviewExtractedFieldDto>? fields) =>
+        fields?.Any(field => field?.Key == "study_number" && !string.IsNullOrWhiteSpace(field.Value)) == true;
 
     internal static bool CanApplyReviewerEdits(CaseReviewDetailDto current, CaseReviewDetailDto submitted)
     {
@@ -1809,7 +1820,7 @@ public sealed class OcrReviewService(
         return output?.FhirJson;
     }
 
-    private async Task<DeidDiskPayload?> TryLoadDeidPayloadFromDiskAsync(long reportId, CancellationToken token,
+    internal async Task<DeidDiskPayload?> TryLoadDeidPayloadFromDiskAsync(long reportId, CancellationToken token,
         byte[]? verifiedManifest = null)
     {
         try
@@ -1869,9 +1880,7 @@ public sealed class OcrReviewService(
             double? reportHeaderConfidence = null;
             int? reportHeaderPage = null;
             var hasExplicitReportHeader = false;
-            string? studyNumber = null;
-            double? studyNumberConf = null;
-            int? studyNumberPage = null;
+            var studyNumbers = new Dictionary<string, OcrBlock>(StringComparer.Ordinal);
             string? studyDate = null;
             double? studyDateConf = null;
             int? studyDatePage = null;
@@ -1959,6 +1968,17 @@ public sealed class OcrReviewService(
                             var valueBlock = inlineValue.Length > 0 ? orderedRow[k] :
                                 k + 1 < orderedRow.Count ? orderedRow[k + 1] : null;
                             var value = inlineValue.Length > 0 ? inlineValue : valueBlock?.RawText;
+
+                            if (IsStudyNumberLabel(label))
+                            {
+                                if (valueBlock is not null && value is not null && IsStudyNumberValue(value) &&
+                                    (inlineValue.Length > 0 ||
+                                     (valueBlock.X > orderedRow[k].X &&
+                                      (k + 2 == orderedRow.Count || orderedRow[k + 2].X > valueBlock.X))))
+                                    studyNumbers.TryAdd(value, valueBlock);
+                                continue;
+                            }
+
                             if (value is null || !IsOcrFieldValue(value) || value.IndexOfAny(['：', ':']) >= 0) continue;
 
                             switch (label.ToUpperInvariant())
@@ -1974,12 +1994,6 @@ public sealed class OcrReviewService(
                                     studyDate = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                                     studyDateConf = valueBlock?.Confidence;
                                     studyDatePage = pageGroup.Key;
-                                    break;
-                                case "檢查單號" or "申請單號" or "報告編號" or "ACCESSION NO" or "ACCESSION NO." or "EXAM ID" or "ORDER NO"
-                                    when studyNumber is null:
-                                    studyNumber = value;
-                                    studyNumberConf = valueBlock?.Confidence;
-                                    studyNumberPage = pageGroup.Key;
                                     break;
                                 case "檢查項目" or "報告名稱" or "檢查名稱" or "REPORT TYPE" or "EXAM TYPE" or "REPORT TITLE"
                                     when !hasExplicitReportHeader && IsValidReportTypeLabel(value):
@@ -2058,6 +2072,7 @@ public sealed class OcrReviewService(
                     ? diagnosisItems.Average(d => d.Confidence) : null;
             }
 
+            var studyNumber = studyNumbers.Count == 1 ? studyNumbers.Single() : default;
             return new DeidDiskPayload(
                 pages,
                 maskedCount,
@@ -2065,9 +2080,9 @@ public sealed class OcrReviewService(
                 reportHeaderTitle,
                 reportHeaderConfidence,
                 reportHeaderPage,
-                studyNumber,
-                studyNumberConf,
-                studyNumberPage,
+                studyNumber.Key,
+                studyNumber.Value?.Confidence,
+                studyNumber.Value?.Page,
                 studyDate,
                 studyDateConf,
                 studyDatePage,
@@ -2098,6 +2113,16 @@ public sealed class OcrReviewService(
         return separator < 0 ? (text.Trim(), string.Empty) :
             (text[..separator].Trim(), text[(separator + 1)..].Trim());
     }
+
+    private static bool IsStudyNumberLabel(string label) => label.ToUpperInvariant() is
+        "檢查單號" or "申請單號" or "報告編號" or "ACCESSION NO" or "ACCESSION NO." or "EXAM ID" or "ORDER NO" or "STUDY NUMBER";
+
+    private static bool IsStudyNumberValue(string value) =>
+        value.Length <= ReviewerFieldMaxLength("study_number") && IsOcrFieldValue(value) &&
+        char.IsAsciiLetterOrDigit(value[0]) && value.Any(char.IsAsciiDigit) &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '/' or '.' or '#' or '+' or ':') &&
+        !ObservationMetadataLabels.Contains(SplitOcrLabel(value).Label) &&
+        !TryParseOcrDate(value, out _);
 
     private static bool IsOcrUiNoise(string text) =>
         text.Contains("回查詢畫面", StringComparison.Ordinal) ||

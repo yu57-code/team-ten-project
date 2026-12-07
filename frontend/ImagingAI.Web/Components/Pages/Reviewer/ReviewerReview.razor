@@ -234,11 +234,17 @@ else
                                     }
                                 </select>
                             }
+                            else if (field.Key is "study_number" or "specialty")
+                            {
+                                <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind="field.Value" @bind:event="oninput"
+                                       disabled="@EditsDisabled" aria-required="@(field.Key == "study_number" ? "true" : null)"
+                                       aria-invalid="@(StudyNumberMissing(field) ? "true" : null)" aria-describedby="@($"hint-{field.Key}")" />
+                            }
                             else
                             {
                                 <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind="field.Value" disabled="@EditsDisabled" />
                             }
-                            <span class="@HintClass(field)">@HintText(field)</span>
+                            <span id="@($"hint-{field.Key}")" class="@HintClass(field)">@HintText(field)</span>
                             @foreach (var source in field.Sources)
                             {
                                 <span class="muted small">@source.Source・第 @source.Page 頁・座標 @string.Join(",", source.Bbox)</span>
@@ -461,7 +467,7 @@ else
                 <span class="muted small">@ConfirmHint</span>
                 <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="_busy" OnClick="SaveDraftAsync">儲存草稿</MudButton>
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                           Disabled="@(!AllConfirmed || _busy)" OnClick="SubmitAsync">
+                           Disabled="@(!AllConfirmed || !HasStudyNumber || _busy)" OnClick="SubmitAsync">
                     送出審核並轉換 FHIR
                 </MudButton>
             </div>
@@ -641,6 +647,11 @@ else
     private int ConfirmedCount => _detail?.ImportantResults.Count(r => r.Confirmed) ?? 0;
 
     private bool AllConfirmed => _detail is not null && ConfirmedCount == _detail.ImportantResults.Count;
+
+    private bool HasStudyNumber => _detail?.RequiredFields.Any(field =>
+        field.Key == "study_number" && !string.IsNullOrWhiteSpace(field.Value)) == true;
+
+    private const string StudyNumberRequiredHint = "未辨識到檢查單號，請核對原始報告並補填。";
 
     private static bool HasObservationCode(ObservationRow row) =>
         row.CodeMapped && !string.IsNullOrWhiteSpace(row.TestCode);
@@ -874,19 +885,32 @@ else
 
     private bool IsLow(ExtractedField field) => field.Confidence < _detail!.ConfidenceThreshold;
 
+    private static bool StudyNumberMissing(ExtractedField field) =>
+        field.Key == "study_number" && string.IsNullOrWhiteSpace(field.Value);
+
+    private static bool SpecialtyMissing(ExtractedField field) =>
+        field.Key == "specialty" && string.IsNullOrWhiteSpace(field.Value);
+
     private string FieldClass(ExtractedField field)
     {
         var css = "ia-field";
         if (field.Kind == FieldKind.Mono) css += " ia-mono";
-        if (IsLow(field)) css += " ia-field--low";
+        if (StudyNumberMissing(field)) css += " ia-field--missing";
+        else if (!SpecialtyMissing(field) && IsLow(field)) css += " ia-field--low";
         return css;
     }
 
     private string HintClass(ExtractedField field) =>
+        StudyNumberMissing(field) ? "hint hint--missing" : SpecialtyMissing(field) ? "hint" :
         IsLow(field) ? "hint hint--low" : field.HintPositive ? "hint hint--ok" : "hint";
 
-    private string HintText(ExtractedField field) =>
-        IsLow(field) ? $"信心值 {Fmt(field.Confidence)}，低於門檻，請逐句核對" : field.Hint;
+    private string HintText(ExtractedField field)
+    {
+        if (StudyNumberMissing(field)) return StudyNumberRequiredHint;
+        if (SpecialtyMissing(field)) return "未辨識到科別，可依原始報告補填。";
+        if (field.Key is "study_number" or "specialty" && field.Hint == "請依授權單據補填") return string.Empty;
+        return IsLow(field) ? $"信心值 {Fmt(field.Confidence)}，低於門檻，請逐句核對" : field.Hint;
+    }
 
     private void Highlight(ImportantResult item)
         => HighlightSource(item.Key, item.SourcePage);
@@ -962,6 +986,12 @@ else
 
     private async Task SubmitAsync()
     {
+        if (!HasStudyNumber)
+        {
+            Snackbar.Add(StudyNumberRequiredHint, Severity.Warning);
+            return;
+        }
+
         _busy = true;
         try
         {

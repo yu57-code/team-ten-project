@@ -80,6 +80,10 @@ new() { Key = "report_type", Label = "報告類型 report_type", Kind = FieldKin
 
 new() { Key = "study_date", Label = "檢查日期 study_date" },
 
+new() { Key = "study_number", Label = "檢查單號", Kind = FieldKind.Mono },
+
+new() { Key = "specialty", Label = "科別" },
+
 new() { Key = "result_text", Label = "主要病例結果 result_text", Kind = FieldKind.TextArea, Rows = 2 },
 
 new() { Key = "case_summary", Label = "病例總結 case_summary（AI 生成）", Kind = FieldKind.TextArea, Rows = 3 },

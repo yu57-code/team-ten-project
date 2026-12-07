@@ -645,6 +645,14 @@
     font-weight: 600;
 }
 
+.field .ia-field--missing {
+    border-color: #B42318;
+}
+
+.hint--missing {
+    color: #B42318;
+}
+
 /* 重要結果 */
 .confirm-count {
     font-size: 13px;

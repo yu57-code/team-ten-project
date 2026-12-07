@@ -100,6 +100,44 @@ Test("Verified MATCH and formal MRN summary projection counts the same diagnosis
             (1, 10, 10, "執行日期：", 0.9), (2, 80, 10, "20260103", 0.9)]).Date is not null)
         throw new InvalidOperationException("Extended study date labels must retain date confidence and page boundaries.");
 });
+Test("Reviewer projects a unique study number from verified OCR blocks", async () =>
+{
+    var service = new OcrReviewService(null!, null!, new TestEnvironment(Path.GetTempPath()), null!);
+
+    var sameRow = await Project((1, 10, 40, "Study Number"), (1, 100, 45, "EX-0007/A_1.2"),
+        (1, 10, 80, "MRN: 12345"), (1, 10, 120, "Patient ID: 36429"),
+        (1, 10, 160, "Study Date: 2026-01-05"));
+    if (sameRow is not { StudyNumber: "EX-0007/A_1.2", StudyNumberPage: 1, StudyNumberConf: .93, Specialty: null })
+        throw new InvalidOperationException("The same-row study number lost its value or source.");
+
+    var repeated = await Project((1, 10, 40, "Accession No.: 000701"), (2, 10, 40, "study NUMBER：000701"),
+        (2, 10, 80, "Department: Cardiology"));
+    if (repeated is not { StudyNumber: "000701", Specialty: "Cardiology" })
+        throw new InvalidOperationException("Repeated identifiers or explicitly labeled specialty were not projected.");
+
+    foreach (var blocks in new (int, int, int, string)[][]
+    {
+        [(1, 10, 40, "檢查單號：EX-0007"), (2, 10, 40, "Study Number: EX-0008")],
+        [(1, 10, 40, "Study Number"), (1, 110, 45, "MRN:36429")],
+        [(1, 10, 40, "Study Number"), (1, 110, 45, "Patient ID"), (1, 200, 45, "36429")],
+        [(1, 10, 40, "Study Number"), (1, 110, 45, "Study Date"), (1, 200, 45, "2026-01-05")],
+        [(1, 10, 40, "Study Number: 2026-01-05")],
+        [(1, 10, 40, "Study Number: [ID]")],
+        [(1, 10, 40, "Study Number"), (1, 110, 80, "EX-0007")],
+        [(1, 10, 40, "Study Number"), (1, 110, 45, "EX-0007"), (1, 110, 45, "EX-0008")],
+        [(1, 10, 40, "MRN: 12345"), (1, 10, 80, "Patient ID: 36429"), (1, 10, 120, "Study Date: 2026-01-05")]
+    })
+    {
+        if (await Project(blocks) is not { StudyNumber: null, StudyNumberConf: null, StudyNumberPage: null })
+            throw new InvalidOperationException("An ambiguous or unrelated value was projected as a study number.");
+    }
+
+    Task<OcrReviewService.DeidDiskPayload?> Project(params (int Page, int X, int Y, string Text)[] blocks) =>
+        service.TryLoadDeidPayloadFromDiskAsync(1, default, JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            blocks = blocks.Select(b => new { page = b.Page, text = b.Text, confidence = .93, bbox = new[] { b.X, b.Y } })
+        }));
+});
 Test("Reviewer required fields keep the same layout and accept both draft and approval edits", () =>
 {
     const long reportId = 42;
@@ -133,6 +171,19 @@ Test("Reviewer required fields keep the same layout and accept both draft and ap
         if (!OcrReviewService.CanApplyReviewerEdits(current, CreateDetail(evidence)))
             throw new InvalidOperationException("Empty fields must be accepted.");
 
+        var required = CreateDetail(evidence);
+        required.RequiredFields[3].Value = string.Empty;
+        foreach (var blank in new[] { string.Empty, "   ", "\t\r\n\u3000" })
+        {
+            required.RequiredFields[0].Value = blank;
+            if (OcrReviewService.HasReviewerStudyNumber(required.RequiredFields))
+                throw new InvalidOperationException("A blank study number passed the submission requirement.");
+        }
+        required.RequiredFields[0].Value = "EX-0007";
+        if (!OcrReviewService.HasReviewerStudyNumber(required.RequiredFields) ||
+            !OcrReviewService.CanApplyReviewerEdits(current, required))
+            throw new InvalidOperationException("A blank specialty prevented an otherwise valid submission.");
+
         var submitted = CreateDetail(evidence);
         string[] edited = ["EXAM-42", "2026-01-05", "胸部 X 光檢查報告", "放射科", "第一行\n第二行"];
         foreach (var (field, value) in submitted.RequiredFields.Zip(edited))
@@ -155,6 +206,15 @@ Test("Reviewer required fields keep the same layout and accept both draft and ap
         var reloaded = CreateDetail(evidence);
         if (!LoadDraft(reloaded, snapshot) || !reloaded.RequiredFields.Select(field => field.Value).SequenceEqual(edited))
             throw new InvalidOperationException("The five fields did not survive the draft round trip.");
+
+        foreach (var draftValue in new[] { string.Empty, "MANUAL-0001" })
+        {
+            var fields = new Dictionary<string, string>(snapshot.Fields) { ["study_number"] = draftValue };
+            var withPrefill = CreateDetail(evidence);
+            withPrefill.RequiredFields[0].Value = "EX-0007";
+            if (!LoadDraft(withPrefill, snapshot with { Fields = fields }) || withPrefill.RequiredFields[0].Value != draftValue)
+                throw new InvalidOperationException("A newly projected identifier replaced the reviewer's draft value.");
+        }
 
         var previous = snapshot with
         {
