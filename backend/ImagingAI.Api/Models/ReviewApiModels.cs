@@ -29,7 +29,8 @@ public enum ReviewSignificance
     Moderate,
     Normal,
     Procedure,
-    Outcome
+    Outcome,
+    Undetermined
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -67,12 +68,24 @@ public sealed class ReviewImportantResultDto
     public ReviewSignificance Significance { get; init; }
     public double? Confidence { get; init; }
     public bool Confirmed { get; set; }
+    public bool Rejected { get; set; }
+    public string? ReviewedTitle { get; set; }
+    public string? OriginalTitle { get; set; }
+    public bool EvidenceReviewed { get; set; }
     public string? SourceLineKey { get; init; }
     public int SourcePage { get; init; } = 1;
+    public bool ProjectionOnly { get; init; }
+    public string? MeasurementKey { get; init; }
+    public string? EvidenceNote { get; init; }
+    public string? ComparisonSourceKey { get; init; }
 }
 
 public sealed record ReviewObservationRowDto
 {
+    public bool Confirmed { get; set; }
+    public bool Rejected { get; set; }
+    public string? ReviewedValue { get; set; }
+    public string? OriginalValue { get; set; }
     public string? Key { get; init; }
     public int? SourcePage { get; init; }
     public string? SourceLineKey { get; init; }
@@ -85,6 +98,8 @@ public sealed record ReviewObservationRowDto
     public string? TestCode { get; init; }
     public string? CodingSystem { get; init; }
     public string? AiSourceNote { get; init; }
+    public bool ProjectionOnly { get; init; }
+    public string? MeasurementKey { get; init; }
 }
 
 public sealed record ReviewFhirCheckDto(string Resource, bool Passed, string Label);
@@ -97,6 +112,12 @@ public sealed record ReviewDocLineDto(
     bool IsPlaceholder = false);
 
 public sealed record ReviewDocPageDto(int Number, IReadOnlyList<ReviewDocLineDto> Lines);
+
+public sealed record ReviewOcrSourceDto(int Page, string BlockId, IReadOnlyList<int> Bbox, string LineKey)
+{
+    internal string Text { get; init; } = string.Empty;
+}
+public sealed record ReviewOcrSourcesDto(IReadOnlyList<int> Pages, IReadOnlyList<ReviewOcrSourceDto> Blocks);
 
 public sealed record ReviewAiSuggestionDto(string Label, string Text, IReadOnlyList<int> Pages, string SourceNote);
 
@@ -121,12 +142,18 @@ public sealed class CaseReviewDetailDto
     public List<ReviewImportantResultDto> ImportantResults { get; init; } = [];
     public List<ReviewObservationRowDto> Observations { get; init; } = [];
     public List<ReviewAiSuggestionDto> AiSuggestions { get; init; } = [];
+    public Dictionary<string, ReviewOcrSourcesDto> OcrSources { get; init; } = new(StringComparer.Ordinal);
     public List<ReviewFhirCheckDto> FhirChecks { get; init; } = [];
     public string? FhirErrorTarget { get; set; }
     public string? FhirErrorMessage { get; set; }
     public DateTime? LastFhirSubmitAt { get; set; }
     public string Comment { get; set; } = string.Empty;
     public bool DraftSourceConflict { get; set; }
+    public bool AggregateSummaryPending { get; set; }
+    public string? ReviewedSummary { get; set; }
+    public bool ReviewDraftVerified { get; set; }
+    public string? DecisionApprovalBlock { get; set; }
+    internal Services.ReviewerMeasurementProjection? PressureEvidence { get; set; }
 }
 
 public sealed record SaveReviewRequest(CaseReviewDetailDto Detail, string ReviewerName);
@@ -137,7 +164,11 @@ public sealed record ReturnReviewRequest(string Reason, string ReviewerName);
 
 public sealed record ReviewerReturnRequest(string Reason, int ExpectedVersion, string PublicationVersion);
 
-public sealed record ReviewOperationResponse(bool Succeeded, string Message);
+public sealed record ReviewOperationResponse(bool Succeeded, string Message)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DraftVersion { get; init; }
+}
 
 public sealed record StructuredFieldItemDto(string Label, string Value, bool IsManuallyEdited);
 

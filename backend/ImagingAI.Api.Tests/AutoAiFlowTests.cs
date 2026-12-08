@@ -21,6 +21,7 @@ internal static class AutoAiFlowTests
         test("Automatic AI requests preserve text, image and combined wire content and model metadata", WireModes);
         test("Automatic AI fallback only handles an explicit image input error with consent", Fallback);
         test("Automatic AI candidate projection preserves local values and represents conflicts and unknown confidence", Projection);
+        test("Reviewer locates AI evidence only by unique blocks in the displayed OCR publication", OcrFindingLocations);
         test("Automatic AI upload progress reports actual mode, failures and skipped phases", Progress);
     }
 
@@ -160,6 +161,75 @@ internal static class AutoAiFlowTests
         Check(detail.Observations.Single().Value == "1" && detail.AiSuggestions.Any(x => x.Text == "Unbound finding") &&
             detail.AiSuggestions.Count(x => x.SourceNote == "數值衝突，請核對原報告") == 2);
         return Task.CompletedTask;
+    }
+
+    private static async Task OcrFindingLocations()
+    {
+        var verification = new { passed_automated_checks = true };
+        var manifest = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema_version = "deid_ocr/v1", deid_status = "AUTO_REDACTED_PENDING_REVIEW", review_status = "PENDING_REVIEW",
+            cloud_upload_allowed = false, page_count = 2, verification,
+            pages = Enumerable.Range(1, 2).Select(page => new { page, image_file = $"page_{page:D3}.png",
+                image_size = new { width = 500, height = 600 }, verification }),
+            blocks = new[]
+            {
+                Block(1, "diagnosis", "Diagnosis", [10, 20, 80, 40]),
+                Block(1, "text-a", "Synthetic finding", [10, 80, 140, 100]),
+                Block(1, "text-b", "Details", [150, 84, 220, 101]),
+                Block(1, "hr-a", "HR", [10, 120, 40, 140]),
+                Block(1, "hr-b", "HR", [10, 160, 40, 180]),
+                Block(1, "duplicate", "Repeated identifier", [10, 200, 120, 220]),
+                Block(1, "duplicate", "", [10, 240, 120, 260]),
+                Block(1, "invalid", "Out of bounds", [450, 280, 520, 300]),
+                Block(2, "text-a", "Cross-page details", [10, 40, 170, 61])
+            }
+        });
+        var service = new OcrReviewService(null!, null!, new TestEnvironment(Path.GetTempPath()), null!);
+        var payload = await service.TryLoadDeidPayloadFromDiskAsync(42, default, manifest, includeOcrSources: true)
+            ?? throw new InvalidOperationException("Test manifest could not be read.");
+        var attempt = Guid.NewGuid();
+        var index = new ReviewerOcrSourceIndex("verified", attempt, payload.OcrSources);
+        var candidate = new AiReviewCandidate(null, new(null, null), [],
+        [
+            Finding("Multi-block", new("T2", 2, "text-a", false), new("T1", 1, "text-a", false),
+                new("T3", 1, "text-b", false), new("P1", 1, null, true)),
+            Finding("Page only", new AiEvidenceLocation("P2", 2, null, true)),
+            Finding("Ambiguous label", new AiEvidenceLocation("T4", 1, "HR", false)),
+            Finding("Repeated block ID", new AiEvidenceLocation("T5", 1, "duplicate", false)),
+            Finding("Malformed anchor", new AiEvidenceLocation("T6", 1, "invalid", false)),
+            new("Unknown citation", new([new("T1", 1, "text-a", false)], [AiEvidenceIssue.UnknownReference]))
+        ], true);
+
+        var detail = Detail("verified", attempt);
+        OcrReviewService.ProjectAiCandidate(detail, candidate, index);
+        var located = detail.ImportantResults.Single(r => r.Title == "Multi-block");
+        var sources = detail.OcrSources[located.Key];
+        var blocks = sources.Blocks;
+        Check(blocks.Count == 3 && sources.Pages.SequenceEqual([1, 2]) &&
+            located.SourcePage == 1 && located.SourceLineKey == "deid-p1-r1" &&
+            blocks[0].Bbox.SequenceEqual([10, 80, 140, 100]) && blocks[0].LineKey == blocks[1].LineKey &&
+            blocks[2].Page == 2 && blocks[2].LineKey == "deid-p2-r0" &&
+            blocks.All(block => detail.Pages.Single(page => page.Number == block.Page).Lines.Any(line => line.Key == block.LineKey)));
+        Check(detail.ImportantResults.Single(r => r.Title == "Page only") is { SourcePage: 2, SourceLineKey: null } &&
+            detail.ImportantResults.Where(r => r.Key != located.Key).All(r => r.SourceLineKey is null &&
+                detail.OcrSources[r.Key].Blocks.Count == 0) &&
+            detail.AiSuggestions.Any(s => s.Text == "Unknown citation"));
+        Check(payload.DiagnosisItems.First().LineKey == "deid-p1-r1" && detail.Observations.Count == 0);
+
+        foreach (var stale in new[] { Detail("stale", attempt), Detail("verified", Guid.NewGuid()) })
+        {
+            OcrReviewService.ProjectAiCandidate(stale, candidate, index);
+            Check(stale.OcrSources.Count == 0 && stale.ImportantResults.Count == 0);
+        }
+
+        CaseReviewDetailDto Detail(string version, Guid id) => new()
+        {
+            CaseId = "42", MaskedMrn = "local", PublicationVersion = version, OcrAttemptId = id, Pages = payload.Pages,
+            RequiredFields = [new() { Key = "reportType", Label = "type" }]
+        };
+        static AiFindingCandidate Finding(string title, params AiEvidenceLocation[] locations) => new(title, new(locations, []));
+        static object Block(int page, string id, string text, int[] bbox) => new { page, block_id = id, text, bbox };
     }
 
     private static Task Progress()

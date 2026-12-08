@@ -253,6 +253,9 @@ Test("Reviewer required fields keep the same layout and accept both draft and ap
             JsonSerializer.Serialize(draft, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 });
 ReviewerObservationTests.Register(Test);
+ReviewerMeasurementProjectionTests.Register(Test);
+ReviewerDecisionTests.Register(Test, args);
+ReviewerSubmissionTests.Register(Test);
 OpenAiResponsesTests.Register(Test);
 DevAiParseTests.Register(Test);
 AutoAiFlowTests.Register(Test);

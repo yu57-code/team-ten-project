@@ -59,6 +59,7 @@ public static class StatusStyles
         Significance.Moderate => ("中度", BadgeTone.Warn),
         Significance.Normal => ("正常", BadgeTone.Ok),
         Significance.Procedure => ("處置", BadgeTone.Info),
+        Significance.Undetermined => ("待判定", BadgeTone.Mute),
         _ => ("結果", BadgeTone.Info),
     };
 

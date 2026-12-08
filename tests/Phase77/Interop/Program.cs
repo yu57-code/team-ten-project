@@ -54,8 +54,11 @@ Test("review summary distinguishes unknown, zero and nonzero important result co
 });
 Test("review edit comparison covers all editable values", () =>
 {
-    var capture = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview)
-        .GetMethod("CaptureEdits", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var submissionType = typeof(ImagingAI.Web.Components.Pages.Reviewer.ReviewerReview).Assembly
+        .GetType("ImagingAI.Web.Services.ReviewerSubmission", throwOnError: true)!;
+    var submission = Activator.CreateInstance(submissionType, nonPublic: true)!;
+    var reset = submissionType.GetMethod("Reset")!;
+    var hasUnsavedChanges = submissionType.GetMethod("HasUnsavedChanges")!;
     var field = new ExtractedField { Key = "case_summary", Label = "Summary", Value = "Original" };
     var result = new ImportantResult { Key = "diag-1", Title = "Finding", Source = "Page 1" };
     var observation = new ObservationRow { Item = "Synthetic result", Value = "12", Unit = "mm" };
@@ -64,28 +67,28 @@ Test("review edit comparison covers all editable values", () =>
         CaseId = "1", MaskedMrn = "—", RequiredFields = [field],
         ImportantResults = [result], Observations = [observation]
     };
-    string Capture() => (string)capture.Invoke(null, [detail])!;
-    var saved = Capture();
+    reset.Invoke(submission, [detail]);
+    bool HasUnsavedChanges() => (bool)hasUnsavedChanges.Invoke(submission, [detail])!;
     field.Value = "Edited";
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     field.Value = "Original";
     result.Confirmed = true;
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     result.Confirmed = false;
     result.Title = "Edited";
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     result.Title = "Finding";
     observation.Value = "13";
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     observation.Value = "12";
     observation.CodeMapped = true;
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     observation.CodeMapped = false;
     detail.Comment = "Edited";
-    Check(Capture() != saved);
+    Check(HasUnsavedChanges());
     detail.Comment = "";
     detail.Version++;
-    Check(Capture() == saved);
+    Check(!HasUnsavedChanges());
     return Task.CompletedTask;
 });
 var synthetic = "auth-transport-synthetic";

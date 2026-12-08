@@ -1,6 +1,7 @@
 @page "/reviewer/review"
 @page "/reviewer/review/{CaseId}"
 @using System.Text.RegularExpressions
+@using ImagingAI.Web.Services
 @using ImagingAI.Web.Services.Api
 @implements IDisposable
 @inject IServiceProvider Services
@@ -8,8 +9,10 @@
 @inject IDialogService DialogService
 @inject NavigationManager Nav
 @inject ImagingAI.Web.Services.BrowserDownloadService Downloader
+@inject IJSRuntime JS
 
 <PageTitle>待覆核｜影像病例結構化平台</PageTitle>
+<NavigationLock OnBeforeInternalNavigation="PreventNavigationWhileBusy" />
 
 @if (_loading)
 {
@@ -50,7 +53,7 @@ else
             @if (IsFormal)
             {
                 <MudButton Variant="Variant.Outlined" Class="ia-btn"
-                           StartIcon="@Icons.Material.Outlined.ArrowBack"
+                           StartIcon="@Icons.Material.Outlined.ArrowBack" Disabled="@NavigationDisabled"
                            OnClick='() => NavigateFromReviewAsync("/reviewer/review", forceLoad: true)'>
                     返回待覆核清單
                 </MudButton>
@@ -60,11 +63,12 @@ else
                 <div class="queue-switcher" role="group" aria-label="切換待覆核病例">
                     <MudIconButton Icon="@Icons.Material.Outlined.ChevronLeft"
                                    Size="Size.Small"
-                                   Disabled="@(CurrentQueueIndex <= 0)"
+                                   Disabled="@(NavigationDisabled || CurrentQueueIndex <= 0)"
                                    OnClick="GoPrevCase"
                                    title="上一筆待覆核病例" />
                     <button type="button"
                             class="queue-drawer-btn"
+                            disabled="@NavigationDisabled"
                             @onclick="OpenQueueDrawer"
                             title="開啟待覆核案件清單抽屜">
                         <MudIcon Icon="@Icons.Material.Outlined.FormatListBulleted" Class="queue-btn-icon" />
@@ -75,14 +79,14 @@ else
                     </button>
                     <MudIconButton Icon="@Icons.Material.Outlined.ChevronRight"
                                    Size="Size.Small"
-                                   Disabled="@(CurrentQueueIndex < 0 || CurrentQueueIndex >= _pendingSummaries.Count - 1)"
+                                   Disabled="@(NavigationDisabled || CurrentQueueIndex < 0 || CurrentQueueIndex >= _pendingSummaries.Count - 1)"
                                    OnClick="GoNextCase"
                                    title="下一筆待覆核病例" />
                 </div>
             }
             @if (!ReadOnly)
             {
-                <MudButton Variant="Variant.Outlined" Class="ia-btn" OnClick="() => _showReturn = !_showReturn">退回異常佇列</MudButton>
+                <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(NavigationDisabled || _submission.NeedsVerification)" OnClick="() => _showReturn = !_showReturn">退回異常佇列</MudButton>
             }
             <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(_detail.Status != CaseStatus.Completed || (IsFormal && _busy))"
                        OnClick="ExportAsync" StartIcon="@Icons.Material.Outlined.Download">
@@ -117,10 +121,10 @@ else
         <section class="ia-card return-card">
             <label class="ia-label" for="return-reason">退回原因（會寫入異常佇列與稽核軌跡）</label>
             <textarea id="return-reason" class="ia-field" rows="2" placeholder="例如：Findings 與原始文件不符，需重新解析"
-                      @bind="_returnReason" @bind:event="oninput"></textarea>
+                      @bind="_returnReason" @bind:event="oninput" disabled="@NavigationDisabled"></textarea>
             <div class="row-end">
                 <MudButton Variant="Variant.Outlined" Class="ia-btn" OnClick="() => _showReturn = false">取消</MudButton>
-                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--danger" Disabled="_busy" OnClick="ReturnAsync">確認退回</MudButton>
+                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--danger" Disabled="@(_busy || _submission.NeedsVerification)" OnClick="ReturnAsync">確認退回</MudButton>
             </div>
         </section>
     }
@@ -178,7 +182,8 @@ else
                     }
 
                     @* 下半部：掃描文字檔獨立捲動區 *@
-                    <div class="ocr-text-scroll">
+                    <div class="ocr-text-scroll" @ref="_ocrTextScroll" data-ocr-selection="@_ocrSelection">
+                        @{ var highlightedLines = HighlightedLineKeys(); }
                         @if (CurrentPage is null)
                         {
                             <p class="sheet-empty">尚無原始文件內容。串接後會顯示地端 OCR 與 Presidio 去識別化後的文字。</p>
@@ -191,7 +196,7 @@ else
                             }
                             else
                             {
-                                <div class="@LineClass(line)">
+                                <div class="@LineClass(line, highlightedLines)">
                                     @foreach (var token in Tokenize(line.Text))
                                     {
                                         if (token.IsMask)
@@ -208,7 +213,7 @@ else
                         }
                     </div>
                 </div>
-                <p class="sheet-note">@SheetNote</p>
+                <p class="sheet-note" aria-live="polite">@SheetNote</p>
             </div>
         </section>
 
@@ -226,7 +231,8 @@ else
                             <label class="ia-label" for="@($"f-{field.Key}")">@field.Label</label>
                             @if (field.Kind == FieldKind.Select)
                             {
-                                <select id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind="field.Value" disabled="@EditsDisabled">
+                                <select id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind:get="field.Value"
+                                        @bind:set="value => EditWideField(field, value ?? string.Empty)" disabled="@EditsDisabled">
                                     <option value="">請選擇</option>
                                     @foreach (var option in field.Options)
                                     {
@@ -236,13 +242,15 @@ else
                             }
                             else if (field.Key is "study_number" or "specialty")
                             {
-                                <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind="field.Value" @bind:event="oninput"
+                                <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind:get="field.Value"
+                                       @bind:set="value => EditWideField(field, value ?? string.Empty)" @bind:event="oninput"
                                        disabled="@EditsDisabled" aria-required="@(field.Key == "study_number" ? "true" : null)"
                                        aria-invalid="@(StudyNumberMissing(field) ? "true" : null)" aria-describedby="@($"hint-{field.Key}")" />
                             }
                             else
                             {
-                                <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind="field.Value" disabled="@EditsDisabled" />
+                                <input id="@($"f-{field.Key}")" class="@FieldClass(field)" @bind:get="field.Value"
+                                       @bind:set="value => EditWideField(field, value ?? string.Empty)" disabled="@EditsDisabled" />
                             }
                             <span id="@($"hint-{field.Key}")" class="@HintClass(field)">@HintText(field)</span>
                             @foreach (var source in field.Sources)
@@ -256,14 +264,27 @@ else
                 {
                     <div class="field">
                         <label class="ia-label" for="@($"f-{field.Key}")">@field.Label</label>
-                        <textarea id="@($"f-{field.Key}")" class="@FieldClass(field)" rows="@field.Rows" @bind="field.Value" disabled="@EditsDisabled"></textarea>
-                        @if (IsLow(field) || (string.IsNullOrWhiteSpace(field.Value) && !string.IsNullOrWhiteSpace(field.Hint)))
+                        <textarea id="@($"f-{field.Key}")" class="@FieldClass(field)" rows="@field.Rows"
+                                  @bind:get="field.Value" @bind:set="value => EditWideField(field, value ?? string.Empty)" @bind:event="oninput"
+                                  disabled="@EditsDisabled"></textarea>
+                        @if (IsLow(field) || (string.IsNullOrWhiteSpace(field.Value) && !string.IsNullOrWhiteSpace(field.Hint)) ||
+                             (field.Key == "case_summary" && field.Hint == "僅供草稿覆核，來源證據不足"))
                         {
                             <span class="@HintClass(field)">@HintText(field)</span>
                         }
                         @foreach (var source in field.Sources)
                         {
                             <span class="muted small">@source.Source・第 @source.Page 頁・座標 @string.Join(",", source.Bbox)</span>
+                        }
+                        @if (field.Key == "case_summary" && (RequiresDecisionWorkflow || !string.IsNullOrWhiteSpace(field.Value)))
+                        {
+                            <MudCheckBox T="bool" Label="@(field.Value.Length == 0 ? "已核對並保留空白結論" : "已核對摘要／結論")" Disabled="EditsDisabled"
+                                         Value="@(_detail.ReviewedSummary == field.Value)"
+                                         ValueChanged="@((bool reviewed) => SetSummaryReviewed(field, reviewed))" />
+                            @if (RequiresDecisionWorkflow)
+                            {
+                                <span class="muted small">摘要引用數值時，請逐行使用表格內已採用的項目、數值及單位。</span>
+                            }
                         }
                     </div>
                 }
@@ -275,6 +296,10 @@ else
                     <span class="confirm-count">已確認 @ConfirmedCount / @_detail.ImportantResults.Count</span>
                 </div>
                 <p class="muted small">逐項確認是否符合醫療人員認定的結果；有誤請點「修正」。點文字可在原文標示來源。</p>
+                @if (_detail.ImportantResults.Any(item => item.ProjectionOnly))
+                {
+                    <p class="muted small">待確認結果的勾選與修正在送出前記錄於草稿。</p>
+                }
                 @if (_detail.ImportantResults.Count == 0)
                 {
                     <p class="empty-box">尚無 AI 擷取的重要結果。</p>
@@ -283,36 +308,86 @@ else
                 {
                     <div class="@(item.Confirmed ? "result is-on" : "result")">
                         <MudCheckBox T="bool" Value="item.Confirmed" ValueChanged="@((bool v) => SetConfirmed(item, v))"
-                                     Color="Color.Primary" Disabled="EditsDisabled" Class="result-check"
+                                     Color="Color.Primary" Disabled="@(EditsDisabled || item.Rejected || LinkedConflict(item))" Class="result-check"
                                      aria-label="@($"確認 {item.Title}")" />
                         @if (_editingKey == item.Key)
                         {
                             <div class="result-text">
                                 <label class="ia-sr-only" for="@($"edit-{item.Key}")">修正 @item.Title</label>
-                                <input id="@($"edit-{item.Key}")" class="ia-field" @bind="item.Title" @bind:event="oninput" disabled="@EditsDisabled" />
+                                @if (LinkedConflict(item))
+                                {
+                                    <span class="muted small">請先在檢查數值表格選擇採用的來源。</span>
+                                }
+                                else if (SelectedObservation(item) is { } linked)
+                                {
+                                    <input id="@($"edit-{item.Key}")" class="ia-field" @bind:get="linked.Value"
+                                           @bind:set="value => EditObservation(linked, value ?? string.Empty, fromResult: true)" @bind:event="oninput" disabled="@(EditsDisabled || linked.Rejected)" />
+                                }
+                                else if (item.MeasurementKey is null)
+                                {
+                                    <input id="@($"edit-{item.Key}")" class="ia-field" @bind:get="item.Title"
+                                           @bind:set="value => EditResult(item, value ?? string.Empty)" @bind:event="oninput" disabled="@(EditsDisabled || item.Rejected)" />
+                                }
+                                @if (ReviewerSubmission.NeedsEvidenceReview(item))
+                                {
+                                    <MudCheckBox T="bool" Label="已核對完整來源" Value="item.EvidenceReviewed" Disabled="@(EditsDisabled || item.Rejected)"
+                                                 ValueChanged="@((bool value) => ReviewEvidence(item, value))" />
+                                }
+                                @if (item.MeasurementKey is null || SelectedObservation(item) is not null || RestorableObservation(item) is not null)
+                                {
+                                    <button type="button" class="as-link small text-decoration-underline" disabled="@EditsDisabled"
+                                            @onclick="() => SetResultRejected(item, !item.Rejected)">
+                                        @(item.Rejected ? "恢復採用" : "不採用此筆資料")
+                                    </button>
+                                }
                             </div>
                             <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn ia-btn--sm"
-                                       OnClick="() => FinishEdit(item)">完成</MudButton>
+                                       Disabled="EditsDisabled" OnClick="() => FinishEdit(item)">完成</MudButton>
                         }
                         else
                         {
-                            <button type="button" class="result-text as-link" @onclick="() => Highlight(item)">
-                                <span class="result-title">@item.Title</span>
-                                <span class="result-src">@item.Source</span>
-                            </button>
+                            <div class="result-text">
+                                <button type="button" class="result-link as-link" @onclick="() => Highlight(item)">
+                                    <span class="result-title">@item.Title</span>
+                                    <span class="result-src">@item.Source</span>
+                                    @if (item.Rejected) { <span class="result-src">不採用</span> }
+                                </button>
+                                @foreach (var sourcePage in AlternateSourcePages(item))
+                                {
+                                    <button type="button" class="as-link small text-decoration-underline"
+                                            aria-label="@($"{item.Title}，第 {sourcePage} 頁來源")"
+                                            @onclick="() => HighlightSource(item.Key, sourcePage)">第 @sourcePage 頁來源</button>
+                                }
+                                @if (item.EvidenceNote is { } note)
+                                {
+                                    <span class="result-src">@note</span>
+                                }
+                                @if (item.OriginalTitle is { } originalTitle && originalTitle != item.Title)
+                                {
+                                    <span class="result-src">原始結果：@originalTitle</span>
+                                }
+                                @if (item.ComparisonSourceKey is not null)
+                                {
+                                    <button type="button" class="as-link small text-decoration-underline"
+                                            @onclick="() => HighlightComparison(item)">核對地端表格</button>
+                                }
+                            </div>
                             var sig = StatusStyles.Display(item.Significance);
                             <StatusBadge Tone="sig.Tone" Text="@sig.Label" />
                             <StatusBadge Tone="@(item.Confidence < _detail.ConfidenceThreshold ? BadgeTone.Warn : BadgeTone.Mute)"
                                          Text="@($"信心 {Fmt(item.Confidence)}")" />
-                            <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="ReadOnly"
-                                       OnClick="() => _editingKey = item.Key">修正</MudButton>
+                            <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="EditsDisabled"
+                                       OnClick="() => StartEdit(item)">修正</MudButton>
                         }
                     </div>
                 }
             </div>
 
             <div class="ia-card block block--table">
-                <h2 class="card-title pad">檢查數值（Observation）</h2>
+                <div class="block-head pad">
+                    <h2 class="card-title">檢查數值（Observation）</h2>
+                    <span class="confirm-count">已確認 @ObservationConfirmedCount / @ObservationReviewCount</span>
+                </div>
                 @if (_detail.AiSuggestions.Count > 0)
                 {
                     <details class="pad">
@@ -330,6 +405,7 @@ else
                     <table class="ia-table">
                         <thead>
                             <tr>
+                                <th scope="col" aria-label="覆核確認"></th>
                                 <th>項目</th>
                                 <th>數值</th>
                                 <th>單位</th>
@@ -350,31 +426,59 @@ else
                                 var isEditing = _editingObsItem == observationKey;
                                 <tr>
                                     <td>
-                                        @row.Item
+                                        <MudCheckBox T="bool" Value="row.Confirmed"
+                                                     ValueChanged="@((bool value) => SetObservationConfirmed(row, value))"
+                                                     Disabled="@(EditsDisabled || row.Rejected || HasObservationConflict(row))"
+                                                     aria-label="@($"確認 {row.Item} {row.Value}")" />
+                                    </td>
+                                    <td>
+                                        @if (row.Key is not null && row.SourcePage is not null)
+                                        {
+                                            <button type="button" class="as-link" @onclick="() => HighlightObservation(row)">@row.Item</button>
+                                        }
+                                        else { @row.Item }
                                         @if (row.Key is not null && row.SourcePage is { } sourcePage)
                                         {
                                             <button type="button" class="as-link small ms-1 text-decoration-underline"
                                                     @onclick="() => HighlightObservation(row)" aria-label="@($"{row.Item}，第 {sourcePage} 頁")">
                                                 第 @sourcePage 頁
                                             </button>
+                                            @foreach (var alternatePage in AlternateSourcePages(row.Key, sourcePage))
+                                            {
+                                                <button type="button" class="as-link small ms-1 text-decoration-underline"
+                                                        @onclick="() => HighlightSource(row.Key, alternatePage)">第 @alternatePage 頁</button>
+                                            }
                                         }
                                     </td>
-                                    <td>
-                                        @if (isEditing && !ReadOnly)
-                                        {
-                                            <input class="ia-field obs-input"
-                                                   aria-label="@($"{row.Item} 數值")"
-                                                   @bind="row.Value"
-                                                   @bind:event="oninput" disabled="@EditsDisabled" />
-                                        }
-                                        else
-                                        {
-                                            @row.Value
-                                        }
+                                    <td class="is-wrap">
+                                        <div class="obs-value">
+                                            @if (isEditing && !ReadOnly)
+                                            {
+                                                <input class="ia-field obs-input"
+                                                       aria-label="@($"{row.Item} 數值")"
+                                                       @bind:get="row.Value" @bind:set="value => EditObservation(row, value ?? string.Empty)"
+                                                       @bind:event="oninput" disabled="@(EditsDisabled || row.Rejected)" />
+                                            }
+                                            else if (row.Key is not null && row.SourcePage is not null)
+                                            {
+                                                <button type="button" class="as-link" @onclick="() => HighlightObservation(row)"
+                                                        aria-label="@($"查看 {row.Item} {row.Value} 的原始來源")">@row.Value</button>
+                                            }
+                                            else
+                                            {
+                                                @row.Value
+                                            }
+                                        </div>
                                         @if (row.AiSourceNote is { } aiSource)
                                         {
-                                            <span class="muted small">@aiSource</span>
+                                            <div class="muted obs-secondary">@aiSource</div>
                                         }
+                                        @if (row.OriginalValue is { } originalValue && originalValue != row.Value)
+                                        {
+                                            <div class="muted obs-secondary">原始值：@originalValue</div>
+                                        }
+                                        @if (row.Rejected) { <div class="muted obs-secondary">不採用</div> }
+                                        else if (HasObservationConflict(row)) { <div class="muted obs-secondary">請先選擇採用來源</div> }
                                     </td>
                                     <td>@row.Unit</td>
                                     <td>@row.ReferenceRange</td>
@@ -395,16 +499,24 @@ else
                                             @if (isEditing)
                                             {
                                                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false"
-                                                           Class="ia-btn ia-btn--sm" OnClick="() => FinishObsEdit(row)">
+                                                            Class="ia-btn ia-btn--sm" Disabled="EditsDisabled" OnClick="() => FinishObsEdit(row)">
                                                     完成
                                                 </MudButton>
+                                                @if (HasObservationConflict(row) && !row.Rejected)
+                                                {
+                                                    <button type="button" class="as-link small text-decoration-underline" disabled="@EditsDisabled"
+                                                            @onclick="() => SelectObservationSource(row)">選為採用來源</button>
+                                                }
+                                                <button type="button" class="as-link small text-decoration-underline" disabled="@EditsDisabled"
+                                                        @onclick="() => SetObservationRejected(row, !row.Rejected)">
+                                                    @(row.Rejected ? "恢復採用" : "不採用此筆資料")
+                                                </button>
                                             }
                                             else
                                             {
-                                                <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm"
-                                                           OnClick="() => _editingObsItem = observationKey">
-                                                    編輯
-                                                </MudButton>
+                                                <MudIconButton Icon="@Icons.Material.Outlined.Edit" Size="Size.Small"
+                                                               Disabled="EditsDisabled" OnClick="() => StartObsEdit(observationKey)"
+                                                               title="@($"編輯 {row.Item}")" aria-label="@($"編輯 {row.Item}")" />
                                             }
                                         </td>
                                     }
@@ -412,7 +524,7 @@ else
                             }
                             @if (_detail.Observations.Count == 0)
                             {
-                                <tr><td colspan="@(ReadOnly ? 6 : 7)" class="empty-row">尚無檢查數值</td></tr>
+                                <tr><td colspan="@(ReadOnly ? 7 : 8)" class="empty-row">尚無檢查數值</td></tr>
                             }
                         </tbody>
                     </table>
@@ -459,15 +571,40 @@ else
             <label class="ia-label" for="review-comment">審核意見</label>
             <textarea id="review-comment" class="ia-field" rows="2" disabled="@EditsDisabled"
                       placeholder="記錄修正內容或需他人確認的事項（寫入 ReviewRecord 與稽核軌跡）"
-                      @bind="_detail.Comment" @bind:event="oninput"></textarea>
+                      @bind:get="_detail.Comment" @bind:set="EditComment" @bind:event="oninput"></textarea>
         </div>
         @if (!ReadOnly)
         {
+            var blockers = _submission.GetBlockers(_detail, IsFormal);
             <div class="row-end">
-                <span class="muted small">@ConfirmHint</span>
-                <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="_busy" OnClick="SaveDraftAsync">儲存草稿</MudButton>
+                <span id="review-submit-status" class="muted small" role="status" aria-live="polite">
+                    @if (_submission.Progress is { } progress)
+                    {
+                        @progress
+                    }
+                    else
+                    {
+                        @if (_submission.Error is { } error)
+                        {
+                            @foreach (var reason in error.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                            {
+                                <span class="d-block">@reason</span>
+                            }
+                        }
+                        @foreach (var blocker in blockers)
+                        {
+                            <span class="d-block">@blocker</span>
+                        }
+                        @if (blockers.Count == 0 && _submission.Error is null)
+                        {
+                            <span>覆核條件已完成</span>
+                        }
+                    }
+                </span>
+                <MudButton Variant="Variant.Outlined" Class="ia-btn" Disabled="@(_busy || NavigationDisabled || _detail.DraftSourceConflict || _submission.ReloadRequired)" OnClick="SaveDraftAsync">儲存草稿</MudButton>
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" DropShadow="false" Class="ia-btn"
-                           Disabled="@(!AllConfirmed || !HasStudyNumber || _busy)" OnClick="SubmitAsync">
+                           aria-describedby="review-submit-status"
+                           Disabled="@(NavigationDisabled || _busy || blockers.Count > 0)" OnClick="SubmitAsync">
                     送出審核並轉換 FHIR
                 </MudButton>
             </div>
@@ -517,6 +654,7 @@ else
                     var isCurrent = string.Equals(item.CaseId, _detail?.CaseId, StringComparison.OrdinalIgnoreCase);
                     <button type="button"
                             class="@(isCurrent ? "qd-item is-current" : "qd-item")"
+                            disabled="@NavigationDisabled"
                             @onclick="() => SelectCaseFromDrawer(item.CaseId)">
                         <div class="qd-item-top">
                             <span class="qd-case-id ia-mono">#@item.CaseId</span>
@@ -561,13 +699,20 @@ else
     private CaseReviewDetail? _detail;
     private IReadOnlyList<PendingReviewSummary> _pendingSummaries = [];
     private bool _loading = true;
-    private bool _busy;
+    private readonly ReviewerSubmission _submission = new();
+    private bool _otherBusy;
+    private bool _busy => _otherBusy || _submission.IsBusy;
     private bool _confirmingNavigation;
-    private string? _savedEdits;
     private int _page = 1;
     private string? _highlightKey;
+    private int? _highlightPage;
+    private ElementReference _ocrTextScroll;
+    private int _ocrSelection;
+    private bool _ocrScrollPending;
     private string? _editingKey;
     private string? _editingObsItem;
+    private bool _resultValueEdited;
+    private bool _observationValueEdited;
     private bool _showReturn;
     private string _returnReason = string.Empty;
 
@@ -618,7 +763,8 @@ else
     private string? _loadedFormalCaseId;
 
     private bool ReadOnly => _detail?.Status != CaseStatus.PendingReview || (IsFormal && !_formalWriteReady);
-    private bool EditsDisabled => ReadOnly || (IsFormal && (_busy || _confirmingNavigation));
+    private bool NavigationDisabled => IsFormal && (_busy || _confirmingNavigation);
+    private bool EditsDisabled => ReadOnly || _busy || NavigationDisabled || _submission.NeedsVerification;
 
     private string StatusText => _detail?.Status switch
     {
@@ -634,9 +780,7 @@ else
 
     private bool HasFhirResult => _detail is not null && (_detail.FhirChecks.Count > 0 || _detail.Observations.Count > 0);
 
-    private string ConfirmHint => _detail!.ImportantResults.Count == 0
-        ? "沒有需要勾選的重要結果"
-        : AllConfirmed ? "全部重要結果已確認" : $"尚有 {_detail.ImportantResults.Count - ConfirmedCount} 項重要結果未確認";
+    private bool RequiresDecisionWorkflow => IsFormal && _detail is { } detail && _submission.RequiresWorkflow(detail);
 
     private static string Fmt(double? value) => value?.ToString("0.00") ?? "—";
 
@@ -646,23 +790,29 @@ else
 
     private int ConfirmedCount => _detail?.ImportantResults.Count(r => r.Confirmed) ?? 0;
 
-    private bool AllConfirmed => _detail is not null && ConfirmedCount == _detail.ImportantResults.Count;
-
-    private bool HasStudyNumber => _detail?.RequiredFields.Any(field =>
-        field.Key == "study_number" && !string.IsNullOrWhiteSpace(field.Value)) == true;
-
-    private const string StudyNumberRequiredHint = "未辨識到檢查單號，請核對原始報告並補填。";
+    private int ObservationReviewCount => _detail?.Observations.Count(row => !row.Rejected) ?? 0;
+    private int ObservationConfirmedCount => _detail?.Observations.Count(row => row.Confirmed && !row.Rejected) ?? 0;
 
     private static bool HasObservationCode(ObservationRow row) =>
         row.CodeMapped && !string.IsNullOrWhiteSpace(row.TestCode);
 
     private int UnmappedCount => _detail?.Observations.Count(row => !HasObservationCode(row)) ?? 0;
 
-    private string SheetNote => HighlightedObservation is { } observation
-        ? $"檢查數值來源：{observation.Item}，第 {observation.SourcePage} 頁。"
-        : HighlightedResult is { } result
-            ? $"重要結果來源：{result.Title}，第 {result.SourcePage} 頁。"
-            : "點選右側的重要結果或檢查數值，可查看原文來源。";
+    private string SheetNote
+    {
+        get
+        {
+            if (_highlightKey is null) return "點選右側的重要結果或檢查數值，可查看原文來源。";
+            if (_highlightPage is not { } sourcePage) return "無法精確定位原文，請核對報告。";
+            var keys = HighlightedLineKeys();
+            var lines = CurrentPage?.Lines.Where(line => !line.IsPlaceholder && line.Key is not null && keys.Contains(line.Key))
+                .Select(line => line.Text).ToArray() ?? [];
+            if (lines.Length == 0) return $"第 {sourcePage} 頁・無法精確定位原文，請核對該頁報告。";
+            var label = _detail!.ImportantResults.Any(item => item.ComparisonSourceKey == _highlightKey) ? "地端對照來源" :
+                HighlightedObservation is null ? "重要結果來源" : "檢查數值來源";
+            return $"{label}：第 {sourcePage} 頁・{string.Join(" ／ ", lines)}";
+        }
+    }
 
     private string FhirStatusText => IsFormal ? "本機 FHIR 輸出・TW Core 驗證未確認" : !HasFhirResult
         ? "尚未進行 FHIR 驗證，送出審核後會依 TW Core 轉換並驗證"
@@ -697,21 +847,36 @@ else
         _pendingSummaries = await summariesTask;
         _detail = await detailTask;
 
-        _page = 1;
+        SelectPage(1);
         _editingKey = null;
         _editingObsItem = null;
         _showReturn = false;
         _queueDrawerOpen = false;
         _imageZoomed = false;
-        _highlightKey = _detail?.ImportantResults.FirstOrDefault()?.Key;
         _loading = false;
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender || !IsFormal) return;
-        _formalInteropReady = true;
-        await LoadFormalReviewAsync(_lifetime.Token);
+        if (firstRender && IsFormal)
+        {
+            _formalInteropReady = true;
+            await LoadFormalReviewAsync(_lifetime.Token);
+            return;
+        }
+
+        if (!_ocrScrollPending || _lifetime.IsCancellationRequested) return;
+        _ocrScrollPending = false;
+        var selection = _ocrSelection;
+        var token = _lifetime.Token;
+        try
+        {
+            await using var module = await JS.InvokeAsync<IJSObjectReference>("import", token, "./js/reviewerOcr.js");
+            if (selection == _ocrSelection)
+                await module.InvokeVoidAsync("scrollToHighlight", token, _ocrTextScroll, selection);
+        }
+        catch (JSDisconnectedException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private async Task LoadFormalReviewAsync(CancellationToken token)
@@ -725,6 +890,7 @@ else
         _formalWriteReady = false;
         _loading = true;
         _detail = null;
+        SelectPage(1);
         _pendingSummaries = [];
         try
         {
@@ -736,12 +902,10 @@ else
             _pendingSummaries = summaries;
             _formalQueueLoaded = true;
             _detail = detail is { PublicationVersion.Length: > 0 } ? detail : null;
-            _savedEdits = _detail is null ? null : CaptureEdits(_detail);
+            _submission.Reset(_detail);
             if (_detail?.DraftSourceConflict == true)
-                Snackbar.Add("既有草稿來源版本無法核對，未套用該草稿；請依目前文件重新確認後再儲存。", Severity.Warning);
+                Snackbar.Add("既有草稿來源無法核對，原草稿已保留。請先人工處理，再儲存或送出。", Severity.Warning);
             _formalWriteReady = _detail is { Status: CaseStatus.PendingReview };
-            _page = 1;
-            _highlightKey = _detail?.ImportantResults.FirstOrDefault()?.Key;
             _editingKey = null;
             _editingObsItem = null;
             _showReturn = false;
@@ -789,14 +953,22 @@ else
     {
         _page = pageNumber;
         _imageZoomed = false;
+        _highlightKey = null;
+        _highlightPage = null;
+        _ocrSelection++;
+        _ocrScrollPending = false;
     }
 
-    private void OpenQueueDrawer() => _queueDrawerOpen = true;
+    private void OpenQueueDrawer()
+    {
+        if (!NavigationDisabled) _queueDrawerOpen = true;
+    }
 
     private void CloseQueueDrawer() => _queueDrawerOpen = false;
 
     private async Task SelectCaseFromDrawer(string targetId)
     {
+        if (NavigationDisabled) return;
         if (string.Equals(targetId, _detail?.CaseId, StringComparison.OrdinalIgnoreCase))
         {
             CloseQueueDrawer();
@@ -826,20 +998,16 @@ else
     private static string FormatImportantResultCount(int? count) =>
         count is int value ? $"重要結果 {value} 項" : "重要結果 —";
 
-    private static string CaptureEdits(CaseReviewDetail detail) =>
-        System.Text.Json.JsonSerializer.Serialize(new
-        {
-            Fields = detail.RequiredFields.Select(field => new { field.Key, field.Value }),
-            Results = detail.ImportantResults.Select(item => new { item.Key, item.Title, item.Confirmed }),
-            Observations = detail.Observations.Select(row => new { row.Key, row.Item, row.Value, row.CodeMapped }),
-            detail.Comment
-        });
+    private void PreventNavigationWhileBusy(LocationChangingContext context)
+    {
+        if (IsFormal && _submission.IsBusy) context.PreventNavigation();
+    }
 
     private async Task NavigateFromReviewAsync(string target, bool forceLoad = false)
     {
-        if (IsFormal && (_busy || _confirmingNavigation)) return;
+        if (NavigationDisabled) return;
         var detail = _detail;
-        if (IsFormal && detail is not null && _savedEdits is not null && CaptureEdits(detail) != _savedEdits)
+        if (IsFormal && detail is not null && _submission.HasUnsavedChanges(detail))
         {
             _confirmingNavigation = true;
             try
@@ -859,15 +1027,30 @@ else
         Nav.NavigateTo(target, forceLoad);
     }
 
-    private string LineClass(DocLine line)
+    private HashSet<string> HighlightedLineKeys()
+    {
+        if (_highlightKey is null || _highlightPage != _page) return [];
+        if (_detail!.OcrSources.TryGetValue(_highlightKey, out var sources))
+            return sources.Blocks.Where(block => block.Page == _page).Select(block => block.LineKey).ToHashSet(StringComparer.Ordinal);
+
+        var lineKey = HighlightedResult?.SourceLineKey ?? HighlightedObservation?.SourceLineKey;
+        return lineKey is not null ? [lineKey] : [];
+    }
+
+    private IEnumerable<int> AlternateSourcePages(ImportantResult item) =>
+        AlternateSourcePages(item.Key, item.SourcePage);
+
+    private IEnumerable<int> AlternateSourcePages(string key, int selectedPage) =>
+        _detail!.OcrSources.TryGetValue(key, out var sources)
+            ? sources.Pages.Where(page => page != selectedPage)
+            : [];
+
+    private static string LineClass(DocLine line, HashSet<string> highlightedLines)
     {
         var css = "line";
         if (line.IsHeading) css += " heading";
         if (line.IsCenter) css += " center";
-        if (line.Key is not null &&
-            (HighlightedResult is { } result && result.SourceLineKey == line.Key && result.SourcePage == _page ||
-             HighlightedObservation is { } observation && observation.SourceLineKey == line.Key && observation.SourcePage == _page))
-            css += " hl";
+        if (line.Key is not null && highlightedLines.Contains(line.Key)) css += " hl";
         return css;
     }
 
@@ -906,7 +1089,7 @@ else
 
     private string HintText(ExtractedField field)
     {
-        if (StudyNumberMissing(field)) return StudyNumberRequiredHint;
+        if (StudyNumberMissing(field)) return ReviewerSubmission.StudyNumberRequired;
         if (SpecialtyMissing(field)) return "未辨識到科別，可依原始報告補填。";
         if (field.Key is "study_number" or "specialty" && field.Hint == "請依授權單據補填") return string.Empty;
         return IsLow(field) ? $"信心值 {Fmt(field.Confidence)}，低於門檻，請逐句核對" : field.Hint;
@@ -915,6 +1098,13 @@ else
     private void Highlight(ImportantResult item)
         => HighlightSource(item.Key, item.SourcePage);
 
+    private void HighlightComparison(ImportantResult item)
+    {
+        if (item.ComparisonSourceKey is { } key && _detail!.OcrSources.TryGetValue(key, out var sources) &&
+            sources.Blocks.FirstOrDefault() is { } first)
+            HighlightSource(key, first.Page);
+    }
+
     private void HighlightObservation(ObservationRow row)
     {
         if (row.Key is { } key && row.SourcePage is { } page) HighlightSource(key, page);
@@ -922,123 +1112,313 @@ else
 
     private void HighlightSource(string key, int page)
     {
-        if (_page != page)
+        _highlightKey = key;
+        _highlightPage = _detail?.Pages.Any(candidate => candidate.Number == page) == true ? page : null;
+        _ocrSelection++;
+        _ocrScrollPending = false;
+        if (_highlightPage is not { } sourcePage) return;
+        if (_page != sourcePage)
         {
             _imageZoomed = false;
+            _page = sourcePage;
         }
-        _highlightKey = key;
-        _page = page;
+        var keys = HighlightedLineKeys();
+        _ocrScrollPending = CurrentPage?.Lines.Any(line => !line.IsPlaceholder && line.Key is not null && keys.Contains(line.Key)) == true;
     }
 
     private void SetConfirmed(ImportantResult item, bool value)
     {
-        item.Confirmed = value;
+        if (EditsDisabled || item.Rejected || LinkedConflict(item)) return;
+        if (SelectedObservation(item) is { } row)
+        {
+            SetObservationConfirmed(row, value);
+        }
+        else if (item.MeasurementKey is null)
+        {
+            if (value && ReviewerSubmission.NeedsEvidenceReview(item) && !item.EvidenceReviewed)
+            {
+                Snackbar.Add("請先在修正模式核對完整來源。", Severity.Warning);
+                return;
+            }
+            item.Confirmed = value;
+            item.ReviewedTitle = value ? item.Title : null;
+        }
         Highlight(item);
+    }
+
+    private void EditWideField(ExtractedField field, string value)
+    {
+        if (EditsDisabled || field.Value == value) return;
+        field.Value = value;
+        _submission.ClearError();
+        if (field.Key == "case_summary") _detail!.ReviewedSummary = null;
+    }
+
+    private void SetSummaryReviewed(ExtractedField field, bool reviewed)
+    {
+        if (EditsDisabled) return;
+        _detail!.ReviewedSummary = reviewed ? field.Value : null;
+        _submission.ClearError();
+    }
+
+    private void EditComment(string? value)
+    {
+        if (EditsDisabled) return;
+        _detail!.Comment = value ?? string.Empty;
+        _submission.ClearError();
+    }
+
+    private IEnumerable<ObservationRow> MeasurementRows(string? key) =>
+        key is null ? [] : _detail!.Observations.Where(row => row.MeasurementKey == key);
+
+    private bool HasObservationConflict(ObservationRow row) =>
+        MeasurementRows(row.MeasurementKey).Count(candidate => !candidate.Rejected) > 1;
+
+    private bool LinkedConflict(ImportantResult item) =>
+        MeasurementRows(item.MeasurementKey).Count(row => !row.Rejected) > 1;
+
+    private ObservationRow? SelectedObservation(ImportantResult item)
+    {
+        var rows = MeasurementRows(item.MeasurementKey).Where(row => !row.Rejected).Take(2).ToArray();
+        return rows.Length == 1 ? rows[0] : null;
+    }
+
+    private ObservationRow? RestorableObservation(ImportantResult item)
+    {
+        if (!item.Rejected) return null;
+        var rows = MeasurementRows(item.MeasurementKey).ToArray();
+        if (rows.Length == 1) return rows[0];
+        var exact = rows.Where(row => $"{row.Item} {row.Value} {row.Unit}".TrimEnd() == item.Title).Take(2).ToArray();
+        return exact.Length == 1 ? exact[0] : null;
+    }
+
+    private void SetObservationConfirmed(ObservationRow row, bool value)
+    {
+        if (EditsDisabled || row.Rejected || HasObservationConflict(row)) return;
+        row.Confirmed = value;
+        _submission.ClearError();
+        row.ReviewedValue = value ? row.Value : null;
+        SyncMeasurement(row);
+        HighlightObservation(row);
+    }
+
+    private void EditObservation(ObservationRow row, string value, bool fromResult = false)
+    {
+        if (EditsDisabled || row.Rejected || row.Value == value) return;
+        if (fromResult) _resultValueEdited = true;
+        else _observationValueEdited = true;
+        row.Value = value;
+        _submission.ClearError();
+        row.Confirmed = false;
+        row.ReviewedValue = null;
+        _detail!.ReviewedSummary = null;
+        SyncMeasurement(row);
+    }
+
+    private void SetObservationRejected(ObservationRow row, bool rejected)
+    {
+        if (EditsDisabled) return;
+        row.Rejected = rejected;
+        _submission.ClearError();
+        row.Confirmed = false;
+        row.ReviewedValue = null;
+        foreach (var alternative in MeasurementRows(row.MeasurementKey))
+        {
+            alternative.Confirmed = false;
+            alternative.ReviewedValue = null;
+        }
+        _detail!.ReviewedSummary = null;
+        SyncMeasurement(row);
+    }
+
+    private void SelectObservationSource(ObservationRow row)
+    {
+        if (EditsDisabled || row.Rejected || !HasObservationConflict(row)) return;
+        _submission.ClearError();
+        foreach (var alternative in MeasurementRows(row.MeasurementKey))
+        {
+            alternative.Rejected = !ReferenceEquals(row, alternative);
+            alternative.Confirmed = false;
+            alternative.ReviewedValue = null;
+        }
+        _detail!.ReviewedSummary = null;
+        SyncMeasurement(row);
+    }
+
+    private void SyncMeasurement(ObservationRow row)
+    {
+        if (row.MeasurementKey is null) return;
+        foreach (var item in _detail!.ImportantResults.Where(item => item.MeasurementKey == row.MeasurementKey))
+        {
+            var selected = SelectedObservation(item);
+            item.Rejected = MeasurementRows(item.MeasurementKey).All(candidate => candidate.Rejected);
+            item.Confirmed = selected?.Confirmed == true;
+            if (selected is not null) item.Title = $"{selected.Item} {selected.Value} {selected.Unit}".TrimEnd();
+            item.ReviewedTitle = item.Confirmed ? item.Title : null;
+        }
+    }
+
+    private void SetResultRejected(ImportantResult item, bool rejected)
+    {
+        if (EditsDisabled) return;
+        if ((SelectedObservation(item) ?? RestorableObservation(item)) is { } linked)
+        {
+            SetObservationRejected(linked, rejected);
+            return;
+        }
+        if (item.MeasurementKey is not null) return;
+        item.Rejected = rejected;
+        _submission.ClearError();
+        item.Confirmed = false;
+        item.ReviewedTitle = null;
+        item.EvidenceReviewed = false;
+        _detail!.ReviewedSummary = null;
+    }
+
+    private void EditResult(ImportantResult item, string value)
+    {
+        if (EditsDisabled || item.Rejected || item.Title == value) return;
+        _resultValueEdited = true;
+        item.Title = value;
+        _submission.ClearError();
+        item.Confirmed = false;
+        item.ReviewedTitle = null;
+        item.EvidenceReviewed = false;
+        _detail!.ReviewedSummary = null;
+    }
+
+    private void ReviewEvidence(ImportantResult item, bool value)
+    {
+        if (EditsDisabled || item.Rejected || item.EvidenceReviewed == value) return;
+        item.EvidenceReviewed = value;
+        _submission.ClearError();
+        item.Confirmed = false;
+        item.ReviewedTitle = null;
+    }
+
+    private void StartEdit(ImportantResult item)
+    {
+        if (EditsDisabled) return;
+        _editingKey = item.Key;
+        _resultValueEdited = false;
+    }
+
+    private void StartObsEdit(string key)
+    {
+        if (EditsDisabled) return;
+        _editingObsItem = key;
+        _observationValueEdited = false;
     }
 
     private void FinishEdit(ImportantResult item)
     {
+        if (EditsDisabled) return;
         _editingKey = null;
-        Snackbar.Add($"已修正：{item.Title}（儲存草稿或送出後寫入）", Severity.Info);
+        ShowEditCompletion(_resultValueEdited, !item.Confirmed && !item.Rejected,
+            ReviewerSubmission.NeedsEvidenceReview(item) && !item.EvidenceReviewed && !item.Rejected);
     }
 
     private void FinishObsEdit(ObservationRow row)
     {
+        if (EditsDisabled) return;
         _editingObsItem = null;
-        Snackbar.Add($"已更新 {row.Item} 數值為 {row.Value} {row.Unit}（儲存草稿或送出後寫入）", Severity.Info);
+        ShowEditCompletion(_observationValueEdited, !row.Confirmed && !row.Rejected);
+    }
+
+    private void ShowEditCompletion(bool changed, bool needsConfirmation, bool needsEvidence = false)
+    {
+        if (!changed) return;
+        var message = "已更新覆核內容。";
+        if (needsEvidence) message += "請先重新核對完整來源。";
+        if (needsConfirmation) message += "請重新勾選確認此筆資料。";
+        if (RequiresDecisionWorkflow && _detail!.ReviewedSummary is null) message += "請重新核對摘要／結論。";
+        Snackbar.Add(message, Severity.Info);
     }
 
     private async Task SaveDraftAsync()
     {
-        var submittedEdits = IsFormal ? CaptureEdits(_detail!) : null;
-        _busy = true;
+        if (_busy || NavigationDisabled || ReadOnly || _submission.ReloadRequired ||
+            _detail is not { DraftSourceConflict: false } detail) return;
+        if (IsFormal)
+        {
+            await RunFormalReviewAsync(detail, submit: false);
+            return;
+        }
+
+        _otherBusy = true;
         try
         {
-            var result = IsFormal
-                ? await Services.GetRequiredService<ApiCaseService.ReviewerDashboard>().SaveReviewerDraftAsync(_detail!, _lifetime.Token)
-                : await CaseService.SaveReviewDraftAsync(_detail!, UserName);
-            if (result.Succeeded)
-            {
-                if (IsFormal)
-                {
-                    _savedEdits = submittedEdits;
-                    await RefreshFormalReviewAsync();
-                }
-                else
-                {
-                    _detail!.Version++;
-                }
-            }
-            else if (IsFormal && result.Message.StartsWith("登入或安全驗證已失效", StringComparison.Ordinal))
-                ExpireFormalSession();
+            var result = await CaseService.SaveReviewDraftAsync(detail, UserName);
+            if (result.Succeeded) detail.Version++;
             Snackbar.Add(result.Message, result.Succeeded ? Severity.Success : Severity.Error);
         }
-        catch (Exception ex) when (!IsFormal)
-        {
-            Snackbar.Add($"儲存草稿失敗：{ex.Message}", Severity.Error);
-        }
-        catch (Exception) { Snackbar.Add("儲存草稿失敗，請重新載入病例後再試。", Severity.Error); }
-        finally
-        {
-            _busy = false;
-        }
+        catch (Exception ex) { Snackbar.Add($"儲存草稿失敗：{ex.Message}", Severity.Error); }
+        finally { _otherBusy = false; }
     }
 
     private async Task SubmitAsync()
     {
-        if (!HasStudyNumber)
+        if (_busy || NavigationDisabled || ReadOnly || _detail is not { } detail ||
+            _submission.GetBlockers(detail, IsFormal).Count > 0) return;
+
+        if (IsFormal)
         {
-            Snackbar.Add(StudyNumberRequiredHint, Severity.Warning);
+            await RunFormalReviewAsync(detail, submit: true);
             return;
         }
 
-        _busy = true;
+        _otherBusy = true;
         try
         {
-            var result = IsFormal
-                ? await Services.GetRequiredService<ApiCaseService.ReviewerDashboard>().SubmitReviewerAsync(_detail!, _lifetime.Token)
-                : await CaseService.SubmitReviewAsync(_detail!, UserName);
+            var result = await CaseService.SubmitReviewAsync(detail, UserName);
             if (result.Succeeded)
             {
-                if (IsFormal)
-                {
-                    _detail!.Status = CaseStatus.Completed;
-                    _formalWriteReady = false;
-                    await RefreshFormalQueueAsync();
-                }
-                else
-                {
-                    _detail = await CaseService.GetReviewAsync(_detail!.CaseId);
-                    _pendingSummaries = await CaseService.GetPendingReviewSummariesAsync();
-                    Badges.NotifyStateChanged();
-                }
+                _detail = await CaseService.GetReviewAsync(detail.CaseId);
+                _pendingSummaries = await CaseService.GetPendingReviewSummariesAsync();
+                Badges.NotifyStateChanged();
+                ShowSubmitSuccess(result);
+            }
+            else Snackbar.Add(result.Message, Severity.Warning);
+        }
+        catch (Exception ex) { Snackbar.Add($"送出審核失敗：{ex.Message}", Severity.Error); }
+        finally { _otherBusy = false; }
+    }
 
-                Snackbar.Add(
-                    $"{result.Message} 可前往左側「結構化資料」頁面查看最終結果。",
-                    Severity.Success,
-                    config => config.VisibleStateDuration = 6000);
-            }
-            else
-            {
-                if (IsFormal && result.Message.StartsWith("登入或安全驗證已失效", StringComparison.Ordinal))
-                    ExpireFormalSession();
-                Snackbar.Add(result.Message, Severity.Warning);
-            }
-        }
-        catch (Exception ex) when (!IsFormal)
+    private async Task RunFormalReviewAsync(CaseReviewDetail detail, bool submit)
+    {
+        var api = Services.GetRequiredService<ApiCaseService.ReviewerDashboard>();
+        OperationResult? result;
+        try
         {
-            Snackbar.Add($"送出審核失敗：{ex.Message}", Severity.Error);
+            result = await _submission.RunAsync(detail, submit, api.SaveReviewerDraftAsync, api.GetReviewDetailAsync,
+                api.SubmitReviewerAsync, refreshed => _detail = refreshed, StateHasChanged, _lifetime.Token);
         }
-        catch (Exception) { Snackbar.Add("送出審核失敗，請重新載入病例後再試。", Severity.Error); }
-        finally
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+
+        if (result is not { Succeeded: true }) return;
+        if (!submit)
         {
-            _busy = false;
+            Snackbar.Add(result.Message, Severity.Success);
+            return;
+        }
+
+        _formalWriteReady = false;
+        ShowSubmitSuccess(result);
+        try { await RefreshFormalQueueAsync(); }
+        catch (Exception ex) when (ex is HttpRequestException or JSException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            Snackbar.Add("覆核已送出，待覆核清單暫未更新。", Severity.Info);
         }
     }
 
+    private void ShowSubmitSuccess(OperationResult result) =>
+        Snackbar.Add($"{result.Message} 可前往左側「結構化資料」頁面查看最終結果。", Severity.Success,
+            config => config.VisibleStateDuration = 6000);
+
     private async Task ReturnAsync()
     {
-        _busy = true;
+        if (_busy || NavigationDisabled || ReadOnly || _submission.NeedsVerification) return;
+        _otherBusy = true;
         try
         {
             var result = IsFormal
@@ -1059,22 +1439,8 @@ else
         catch (Exception) { Snackbar.Add("退回異常佇列失敗，請重新載入病例後再試。", Severity.Error); }
         finally
         {
-            _busy = false;
+            _otherBusy = false;
         }
-    }
-
-    private async Task RefreshFormalReviewAsync()
-    {
-        var id = _detail?.CaseId;
-        if (id is null) return;
-        var api = Services.GetRequiredService<ApiCaseService.ReviewerDashboard>();
-        var summaries = await api.GetReviewSummariesAsync(_lifetime.Token);
-        var refreshed = await api.GetReviewDetailAsync(id, _lifetime.Token);
-        _pendingSummaries = summaries;
-        _detail = refreshed;
-        _savedEdits = refreshed is null ? null : CaptureEdits(refreshed);
-        _formalWriteReady = refreshed is { Status: CaseStatus.PendingReview };
-        await RefreshFormalQueueAsync();
     }
 
     private async Task RefreshFormalQueueAsync(bool refreshSummaries = true, CancellationToken? requestToken = null)
@@ -1110,7 +1476,7 @@ else
             if (_busy || _detail is not { Status: CaseStatus.Completed } completed ||
                 !long.TryParse(completed.CaseId, System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture, out var reportId)) return;
-            _busy = true;
+            _otherBusy = true;
             var token = _lifetime.Token;
             try
             {
@@ -1132,7 +1498,7 @@ else
                     else Snackbar.Add("無法取得該病例的核准 FHIR 成果。", Severity.Error);
                 }
             }
-            finally { _busy = false; }
+            finally { _otherBusy = false; }
             return;
         }
         var json = await CaseService.ExportFhirBundleAsync(_detail!.CaseId);

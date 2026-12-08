@@ -47,7 +47,8 @@ public enum Significance
     Moderate,
     Normal,
     Procedure,
-    Outcome
+    Outcome,
+    Undetermined
 }
 
 /// <summary>需要人工勾選確認的重要結果。</summary>
@@ -64,11 +65,19 @@ public sealed class ImportantResult
     public double? Confidence { get; init; }
 
     public bool Confirmed { get; set; }
+    public bool Rejected { get; set; }
+    public string? ReviewedTitle { get; set; }
+    public string? OriginalTitle { get; set; }
+    public bool EvidenceReviewed { get; set; }
 
     /// <summary>對應原始文件中的行（用來標示來源位置）。</summary>
     public string? SourceLineKey { get; init; }
 
     public int SourcePage { get; init; } = 1;
+    public bool ProjectionOnly { get; init; }
+    public string? MeasurementKey { get; init; }
+    public string? EvidenceNote { get; init; }
+    public string? ComparisonSourceKey { get; init; }
 }
 
 public enum ObservationFlag
@@ -82,6 +91,10 @@ public enum ObservationFlag
 /// <summary>檢查數值（FHIR Observation）。</summary>
 public sealed class ObservationRow
 {
+    public bool Confirmed { get; set; }
+    public bool Rejected { get; set; }
+    public string? ReviewedValue { get; set; }
+    public string? OriginalValue { get; set; }
     public string? Key { get; init; }
     public int? SourcePage { get; init; }
     public string? SourceLineKey { get; init; }
@@ -99,6 +112,8 @@ public sealed class ObservationRow
     public string? TestCode { get; init; }
     public string? CodingSystem { get; init; }
     public string? AiSourceNote { get; init; }
+    public bool ProjectionOnly { get; init; }
+    public string? MeasurementKey { get; init; }
 }
 
 public sealed record FhirCheck(string Resource, bool Passed, string Label);
@@ -107,6 +122,9 @@ public sealed record FhirCheck(string Resource, bool Passed, string Label);
 public sealed record DocLine(string Text, string? Key = null, bool IsHeading = false, bool IsCenter = false, bool IsPlaceholder = false);
 
 public sealed record DocPage(int Number, IReadOnlyList<DocLine> Lines);
+
+public sealed record ReviewOcrSource(int Page, string BlockId, IReadOnlyList<int> Bbox, string LineKey);
+public sealed record ReviewOcrSources(IReadOnlyList<int> Pages, IReadOnlyList<ReviewOcrSource> Blocks);
 
 public sealed record ReviewAiSuggestion(string Label, string Text, IReadOnlyList<int> Pages, string SourceNote);
 
@@ -151,6 +169,7 @@ public sealed class CaseReviewDetail
 
     public List<ObservationRow> Observations { get; init; } = [];
     public List<ReviewAiSuggestion> AiSuggestions { get; init; } = [];
+    public Dictionary<string, ReviewOcrSources> OcrSources { get; init; } = new(StringComparer.Ordinal);
 
     public List<FhirCheck> FhirChecks { get; init; } = [];
 
@@ -162,4 +181,8 @@ public sealed class CaseReviewDetail
 
     public string Comment { get; set; } = string.Empty;
     public bool DraftSourceConflict { get; init; }
+    public bool AggregateSummaryPending { get; init; }
+    public string? ReviewedSummary { get; set; }
+    public bool ReviewDraftVerified { get; init; }
+    public string? DecisionApprovalBlock { get; init; }
 }
