@@ -722,7 +722,11 @@ public sealed class OcrReviewService(
                 record.ReportId == id && record.ReviewerId == actor.UserId && record.ReviewStatus == "DRAFT", token);
         }
         if (detail.ReviewDraftVerified && ReviewerDecisionPolicy.UsesWorkflow(detail))
-            detail.DecisionApprovalBlock = ReviewerDecisionPolicy.ValidateApproval(detail, detail, out _);
+        {
+            detail.ApprovalBlocks = ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _);
+            if (detail.ApprovalBlocks.Count > 0)
+                detail.DecisionApprovalBlock = string.Join('\n', detail.ApprovalBlocks.Select(block => block.Message));
+        }
         var latestPublication = await reviewService.ReadReviewerPublicationAsync(id, token);
         var latestFields = await reviewService.GetFieldsAsync(id, token);
         if (latestPublication is null || latestFields.Data is null ||
@@ -861,7 +865,12 @@ public sealed class OcrReviewService(
                 ReviewerMeasurementProjection.SameValue(entry.row.Value, measurement.Value) &&
                 ReviewerMeasurementProjection.SameUnit(entry.row.Unit, measurement.Unit)).Take(2).ToArray();
             var blocks = new[] { valueBlock }.Concat(measurement.Blocks.Where(block => !SameBlock(block, valueBlock))).ToArray();
-            if (existing is [{ } match] && match.row.Key is { } existingKey)
+            if (existing is [{ } match] && match.row.Key is { } existingKey &&
+                projection.Local.Count(candidate => candidate.ValueBlock.Page == valueBlock.Page &&
+                    candidate.ValueBlock.LineKey == valueBlock.LineKey &&
+                    ReviewerMeasurementProjection.Label(candidate.Item) == ReviewerMeasurementProjection.Label(measurement.Item) &&
+                    ReviewerMeasurementProjection.SameValue(candidate.Value, measurement.Value) &&
+                    ReviewerMeasurementProjection.SameUnit(candidate.Unit, measurement.Unit)) == 1)
             {
                 detail.Observations[match.index] = match.row with { MeasurementKey = key };
                 detail.OcrSources[existingKey] = SourceGroup(blocks);
@@ -900,7 +909,8 @@ public sealed class OcrReviewService(
             entry.row.Key is { } rowKey && entry.row.MeasurementKey is not null &&
             ReviewerMeasurementProjection.Label(entry.row.Item) == ReviewerMeasurementProjection.Label(item) &&
             detail.OcrSources.TryGetValue(rowKey, out var group) && group.Blocks.Count > 0 &&
-            citations.Any(block => SameBlock(block, group.Blocks[0]))).Take(2).ToArray();
+            citations.Any(block => SameBlock(block, group.Blocks[0])) &&
+            citations.All(block => group.Blocks.Any(source => SameBlock(block, source)))).Take(2).ToArray();
         var match = matches.Length == 1 ? matches[0].row : null;
         if (match is not null && ReviewerMeasurementProjection.SameValue(match.Value, value) &&
             (unit.Length == 0 || ReviewerMeasurementProjection.SameUnit(match.Unit, unit)))
@@ -1174,7 +1184,6 @@ public sealed class OcrReviewService(
         Func<CancellationToken, Task<bool>> revalidateSession, CancellationToken token) =>
         RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
         {
-            if (ReviewerProjectionWriteBlock(current, submitting: false) is { } reason) return new(false, reason);
             var fields = submitted.RequiredFields;
             if (fields is null)
                 return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
@@ -1182,12 +1191,14 @@ public sealed class OcrReviewService(
             if (studyNumber?.Value is { } value && string.IsNullOrWhiteSpace(value))
                 studyNumber.Value = string.Empty;
             if (!CanApplyReviewerEdits(current, submitted))
-                return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
+                return ReviewerEditFailure(current, submitted);
             if (submitted.ImportantResults.Any(item => !current.ImportantResults.Any(existing => existing.Key == item.Key)))
                 return new(false, "覆核項目來源不符，無法儲存。");
-            var fullDraft = ReviewerDecisionPolicy.UsesWorkflow(current) || ReviewerDecisionPolicy.UsesWorkflow(submitted);
+            // Recovery appends a source-bound draft without updating the clinical report.
+            var fullDraft = current.DraftSourceConflict || ReviewerDecisionPolicy.UsesWorkflow(current) ||
+                ReviewerDecisionPolicy.UsesWorkflow(submitted);
             if (fullDraft && !ReviewerDecisionPolicy.ValidDraft(submitted))
-                return new(false, "檢查數值、重要結果或摘要的覆核狀態不一致，無法儲存。");
+                return ReviewerWriteFailure("invalid_review_decisions", "檢查數值、重要結果或摘要的覆核狀態不一致，無法儲存。");
             var before = JsonSerializer.Serialize(new { report.StudyNumber, report.StudyDate, report.ReportType,
                 report.PhysicianSpecialty, report.CaseSummary, report.Comment }, JsonOptions);
             if (!fullDraft)
@@ -1196,7 +1207,7 @@ public sealed class OcrReviewService(
             var snapshot = CreateReviewerDraft(current, submitted, reportId, actor.UserId, version, fullDraft);
             var snapshotJson = JsonSerializer.Serialize(snapshot, JsonOptions);
             if (System.Text.Encoding.UTF8.GetByteCount(snapshotJson) > MaxReviewerDraftBytes)
-                return new(false, "草稿內容超過安全上限，請縮減後再儲存。");
+                return ReviewerWriteFailure("draft_size_limit", "草稿內容超過安全上限，請縮減後再儲存。");
             db.ReviewRecords.Add(new ReviewRecord
             {
                 ReportId = reportId, ReviewerId = actor.UserId, ReviewStatus = "DRAFT_SAVED",
@@ -1222,14 +1233,19 @@ public sealed class OcrReviewService(
         RunReviewerWriteAsync(reportId, scope, actor, submitted, revalidateSession, async (report, current) =>
         {
             if (!HasReviewerStudyNumber(submitted.RequiredFields))
-                return new(false, "未辨識到檢查單號，請核對原始報告並補填。");
-            if (ReviewerProjectionWriteBlock(current, submitting: false) is { } reason) return new(false, reason);
+                return ReviewerWriteFailure("study_number_required", "未辨識到檢查單號，請核對原始報告並補填。", "study_number");
+            if (ReviewerProjectionWriteBlock(current, submitting: false) is { } reason)
+                return ReviewerWriteFailure("draft_source_conflict", reason);
             if (!CanApplyReviewerEdits(current, submitted))
-                return new(false, "病例資料版本或來源已變更，請重新載入後再送出。");
+                return ReviewerEditFailure(current, submitted);
             var usesDecisions = ReviewerDecisionPolicy.UsesWorkflow(current) || ReviewerDecisionPolicy.UsesWorkflow(submitted);
             ReviewerDecisionPolicy.Approval? approval = null;
-            if (usesDecisions && ReviewerDecisionPolicy.ValidateApproval(current, submitted, out approval) is { } decisionError)
-                return new(false, decisionError);
+            if (usesDecisions)
+            {
+                var blocks = ReviewerDecisionPolicy.ApprovalBlocks(current, submitted, out approval);
+                if (blocks.Count > 0)
+                    return new(false, string.Join('\n', blocks.Select(block => block.Message))) { ApprovalBlocks = blocks };
+            }
             if (approval is null && ReviewerProjectionWriteBlock(current, submitting: true) is { } hold) return new(false, hold);
             if (!usesDecisions && submitted.ImportantResults.Any(item => !item.Confirmed))
                 return new(false, "尚有重要結果未勾選確認，無法送出審核。");
@@ -1237,7 +1253,7 @@ public sealed class OcrReviewService(
                 ? TryApplyApprovedObservations(report, current.Observations, approval, out var reviewedObservations)
                 : TryApplyReviewerObservations(report, current.Observations, submitted.Observations, out reviewedObservations);
             if (!observationsApplied)
-                return new(false, "既有檢查數值與已驗證來源不符，無法送出。");
+                return ReviewerWriteFailure("stored_observation_source_mismatch", "既有檢查數值與已驗證來源不符，無法送出。", "observations");
 
             report.Patient = await db.Patients.FirstOrDefaultAsync(patient => patient.PatientId == report.PatientId, token);
             var before = JsonSerializer.Serialize(new { report.ProcessingStatus, report.CaseSummary, report.Comment }, JsonOptions);
@@ -1375,9 +1391,13 @@ public sealed class OcrReviewService(
         Func<ClinicalReport, CaseReviewDetailDto, Task<ReviewOperationResponse>> operation, CancellationToken token)
     {
         var current = await GetReviewerDetailAsync(reportId, scope, actor, token);
-        if (current is null || current.Version != submitted.Version || current.PublicationVersion != submitted.PublicationVersion ||
-            current.OcrAttemptId != submitted.OcrAttemptId)
-            return new(false, "病例資料版本或來源已變更，請重新載入後再儲存。");
+        if (current is null)
+            return ReviewerWriteFailure("review_case_unavailable", "病例無法載入或已不符合待覆核資格。");
+        if (current.Version != submitted.Version)
+            return ReviewerWriteFailure("draft_version_mismatch", "草稿版本已變更，請重新載入後再操作。", "version");
+        if (current.PublicationVersion != submitted.PublicationVersion || current.OcrAttemptId != submitted.OcrAttemptId ||
+            current.FieldSourceVersion != submitted.FieldSourceVersion)
+            return ReviewerWriteFailure("source_version_mismatch", "OCR、出版或欄位來源版本已變更，請重新載入後再操作。");
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, token);
         var connection = (NpgsqlConnection)db.Database.GetDbConnection();
         var postgresTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
@@ -1388,20 +1408,22 @@ public sealed class OcrReviewService(
             """, connection, postgresTransaction);
         claim.Parameters.AddWithValue("report", reportId);
         claim.Parameters.AddWithValue("actor", actor.UserId);
-        if (await claim.ExecuteScalarAsync(token) is not string status || status != "PENDING_REVIEW")
-            return new(false, "病例不存在或已不符合待覆核資格。");
-        if (!await IsReviewerWriteEligibleAsync(reportId, scope, actor, token) ||
-            await reviewService.ReadReviewerPublicationAsync(reportId, token) is not { } publication ||
+        if (await claim.ExecuteScalarAsync(token) is not string status || status != "PENDING_REVIEW" ||
+            !await IsReviewerWriteEligibleAsync(reportId, scope, actor, token))
+            return ReviewerWriteFailure("review_case_unavailable", "病例不存在或已不符合待覆核資格。");
+        if (await reviewService.ReadReviewerPublicationAsync(reportId, token) is not { } publication ||
             publication.Version != submitted.PublicationVersion ||
-            await reviewService.GetReviewerFieldSourceVersionAsync(reportId, token) != submitted.FieldSourceVersion ||
-            await CurrentReviewerVersionAsync(reportId, token) != submitted.Version ||
-            !await revalidateSession(token))
-            return new(false, "登入狀態或病例資格已變更，請重新載入後再試。");
+            await reviewService.GetReviewerFieldSourceVersionAsync(reportId, token) != submitted.FieldSourceVersion)
+            return ReviewerWriteFailure("source_version_mismatch", "出版或欄位來源版本已變更，請重新載入後再操作。");
+        if (await CurrentReviewerVersionAsync(reportId, token) != submitted.Version)
+            return ReviewerWriteFailure("draft_version_mismatch", "草稿版本已變更，請重新載入後再操作。", "version");
+        if (!await revalidateSession(token))
+            return ReviewerWriteFailure("review_session_expired", "登入狀態已失效。");
         var report = await db.ClinicalReports.Include(row => row.CaseResults)
             .Include(row => row.ObservationResults).SingleAsync(row => row.ReportId == reportId, token);
         var validation = await operation(report, current);
         if (!validation.Succeeded) return validation;
-        if (!await revalidateSession(token)) return new(false, "登入狀態已失效。");
+        if (!await revalidateSession(token)) return ReviewerWriteFailure("review_session_expired", "登入狀態已失效。");
         await transaction.CommitAsync(token);
         return validation;
     }
@@ -1432,6 +1454,30 @@ public sealed class OcrReviewService(
 
     internal static bool HasReviewerStudyNumber(IEnumerable<ReviewExtractedFieldDto>? fields) =>
         fields?.Any(field => field?.Key == "study_number" && !string.IsNullOrWhiteSpace(field.Value)) == true;
+
+    private static ReviewOperationResponse ReviewerWriteFailure(string code, string message, string? field = null,
+        string? row = null, string? item = null) =>
+        new(false, message) { ApprovalBlocks = [new(code, message, field, row, item)] };
+
+    private static ReviewOperationResponse ReviewerEditFailure(CaseReviewDetailDto current, CaseReviewDetailDto submitted)
+    {
+        foreach (var field in current.RequiredFields)
+        {
+            var edited = submitted.RequiredFields?.FirstOrDefault(item => item?.Key == field.Key);
+            if (edited is not null && !ValidReviewerFieldValue(field, edited.Value))
+                return ReviewerWriteFailure("field_value_invalid", $"「{field.Label}」的內容或格式無法驗證。", field.Key);
+        }
+        foreach (var row in submitted.Observations ?? [])
+            if (row is not null && !IsValidReviewedObservationValue(row.Value))
+                return ReviewerWriteFailure("observation_value_invalid", $"檢查數值「{row.Item}」的內容或格式無法驗證。",
+                    "observations", row.Key, row.Item);
+        foreach (var finding in submitted.ImportantResults ?? [])
+            if (finding?.Title is { } title && (title.Length > 2000 || title.Any(char.IsControl)))
+                return ReviewerWriteFailure("finding_value_invalid", "重要結果的文字長度或格式無法驗證。", "importantResults", finding.Key);
+        if (submitted.Comment is { } comment && (comment.Length > 2000 || HasUnsafeControlCharacters(comment, allowNewlines: true)))
+            return ReviewerWriteFailure("comment_value_invalid", "審核意見的文字長度或格式無法驗證。", "comment");
+        return ReviewerWriteFailure("review_shape_or_source_mismatch", "覆核欄位、資料列或來源與目前病例不符，請重新載入後再操作。");
+    }
 
     internal static bool CanApplyReviewerEdits(CaseReviewDetailDto current, CaseReviewDetailDto submitted)
     {
@@ -1846,15 +1892,7 @@ public sealed class OcrReviewService(
 
         var fhirChecks = new List<ReviewFhirCheckDto>();
         if (latestOutput is not null && !string.IsNullOrWhiteSpace(latestOutput.FhirJson))
-        {
-            var allObsMapped = observations.All(o => o.CodeMapped);
-            fhirChecks.Add(new ReviewFhirCheckDto("Patient", true, "TW Core Patient 通過"));
-            fhirChecks.Add(new ReviewFhirCheckDto("DiagnosticReport", true, "TW Core DiagnosticReport 通過"));
-            if (observations.Count == 0)
-            {
-                fhirChecks.Add(new ReviewFhirCheckDto("Observation", allObsMapped, "Observation 檢查通過"));
-            }
-        }
+            fhirChecks.Add(new ReviewFhirCheckDto("LocalBundle", true, "FHIR JSON 已存本機"));
 
         var rawMrn = !string.IsNullOrWhiteSpace(report.Patient?.Mrn)
             ? report.Patient.Mrn

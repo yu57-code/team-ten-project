@@ -185,4 +185,5 @@ public sealed class CaseReviewDetail
     public string? ReviewedSummary { get; set; }
     public bool ReviewDraftVerified { get; init; }
     public string? DecisionApprovalBlock { get; init; }
+    public IReadOnlyList<ReviewApprovalBlock> ApprovalBlocks { get; init; } = [];
 }

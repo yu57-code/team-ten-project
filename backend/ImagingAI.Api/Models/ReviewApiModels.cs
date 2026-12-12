@@ -153,6 +153,7 @@ public sealed class CaseReviewDetailDto
     public string? ReviewedSummary { get; set; }
     public bool ReviewDraftVerified { get; set; }
     public string? DecisionApprovalBlock { get; set; }
+    public IReadOnlyList<ReviewApprovalBlockDto> ApprovalBlocks { get; set; } = [];
     internal Services.ReviewerMeasurementProjection? PressureEvidence { get; set; }
 }
 
@@ -164,10 +165,14 @@ public sealed record ReturnReviewRequest(string Reason, string ReviewerName);
 
 public sealed record ReviewerReturnRequest(string Reason, int ExpectedVersion, string PublicationVersion);
 
+public sealed record ReviewApprovalBlockDto(string Code, string Message, string? FieldKey = null,
+    string? RowKey = null, string? Item = null);
+
 public sealed record ReviewOperationResponse(bool Succeeded, string Message)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? DraftVersion { get; init; }
+    public IReadOnlyList<ReviewApprovalBlockDto> ApprovalBlocks { get; init; } = [];
 }
 
 public sealed record StructuredFieldItemDto(string Label, string Value, bool IsManuallyEdited);

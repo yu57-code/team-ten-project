@@ -16,6 +16,7 @@ internal static class ReviewerDecisionTests
     internal static void Register(Action<string, Func<Task>> test, string[] args)
     {
         test("Reviewer v2 draft preserves decisions, validates identity and isolates rejected values", DecisionRoundTrip);
+        test("Non-cardiac corrected findings use OCR evidence and expose precise source blockers", NonCardiacEvidence);
         if (args.Contains("--phase53bc-isolated", StringComparer.Ordinal))
             test("Isolated PostgreSQL reviewer draft, rollback, concurrent submit, and accepted-only FHIR", async () =>
             {
@@ -59,6 +60,15 @@ internal static class ReviewerDecisionTests
         Check(!ReviewerDecisionPolicy.ValidDraft(forged), "confirmation survived a value edit");
         Check(ReviewerDecisionPolicy.ValidateApproval(reloaded, reloaded, out var approved) is null &&
             approved is not null && approved.Observations.Count == 1, "valid saved approval");
+        var rewritten = Copy(reloaded);
+        Field(rewritten, "case_summary").Value = "Pulse was 70 BPM.";
+        rewritten.ReviewedSummary = Field(rewritten, "case_summary").Value;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(rewritten, rewritten, out _).Count == 0,
+            "a faithful rewrite of the accepted value must not be blocked by a rejected value with the same name");
+        Field(rewritten, "case_summary").Value = "Pulse was 89 BPM.";
+        rewritten.ReviewedSummary = Field(rewritten, "case_summary").Value;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(rewritten, rewritten, out _).Single() is
+            { Code: "summary_claim_unverified", FieldKey: "case_summary" }, "alias reintroduced rejected value");
         var untraceable = Copy(reloaded);
         Field(untraceable, "case_summary").Value = "Pulse eighty-nine per minute";
         untraceable.ReviewedSummary = Field(untraceable, "case_summary").Value;
@@ -95,6 +105,35 @@ internal static class ReviewerDecisionTests
             !structured.Contains("Unused finding", StringComparison.Ordinal) && !fhirJson.Contains("Unused finding", StringComparison.Ordinal) &&
             observationCode.GetProperty("text").GetString() == "HR" && !observationCode.TryGetProperty("coding", out _),
             "clinical, snapshot or FHIR output mismatch");
+        return Task.CompletedTask;
+    }
+
+    private static Task NonCardiacEvidence()
+    {
+        var detail = new CaseReviewDetailDto
+        {
+            CaseId = "43", MaskedMrn = "synthetic",
+            ReportType = "胸部 X 光檢查報告", ReviewDraftVerified = true, ReviewedSummary = "右肺結節。",
+            RequiredFields = [new() { Key = "case_summary", Label = "摘要", Value = "右肺結節。" }],
+            Pages = [new(1, [new("右肺結節", "l1")])],
+            ImportantResults = [new()
+            {
+                Key = "finding", Title = "右肺結節。", OriginalTitle = "左肺結節", Source = "GPT",
+                ProjectionOnly = true, EvidenceReviewed = true, Confirmed = true, ReviewedTitle = "右肺結節。",
+                EvidenceNote = "來源需要核對", SourcePage = 1, SourceLineKey = "l1"
+            }]
+        };
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "source_missing", RowKey: "finding" }, "approval without source");
+        detail.OcrSources["finding"] = new([2], [new(2, "b1", [0, 0, 1, 1], "l1")]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "source_location_mismatch", RowKey: "finding" }, "approval against a different page");
+        detail.OcrSources["finding"] = new([1], [new(1, "b1", [0, 0, 1, 1], "l1")]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approved).Count == 0 &&
+            approved?.Results.Single().Title == "右肺結節。", "non-cardiac source-backed correction should pass");
+        detail.ImportantResults[0].Title = detail.ImportantResults[0].ReviewedTitle = "左肺結節。";
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "finding_claim_unverified", RowKey: "finding" }, "location change accepted without evidence");
         return Task.CompletedTask;
     }
 

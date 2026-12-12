@@ -66,11 +66,127 @@ internal static class ReviewerSubmissionTests
             Check((await fixture.Click()).Succeeded, "saved draft did not submit");
             Check(fixture.Calls.SequenceEqual(["submit:4"]), "duplicate draft or reload");
         });
+        test("Rendered important result uses one confirmation and repairs incomplete old drafts only on click", async () =>
+        {
+            var detail = new Fixture(alreadySaved: true).Visible;
+            detail.ImportantResults[0] = new()
+            {
+                Key = "finding", Source = "fixture", Title = "finding", ProjectionOnly = true,
+                Confirmed = true, ReviewedTitle = "finding", EvidenceReviewed = false
+            };
+            await WithReviewRenderer(detail, async (renderer, api) =>
+            {
+                Check(!renderer.ResultChecked() && !renderer.SubmitEnabled() &&
+                    renderer.ContainsText("原確認未完成") && !api.Calls.Contains("draft"),
+                    "old draft appeared confirmed or was written on load");
+                await renderer.ClickButton("修正");
+                Check(!renderer.HasCheckboxLabel("已核對完整來源"), "edit mode retained the second checkbox");
+                await renderer.ClickButton("完成");
+                Check(!renderer.ResultChecked(), "closing edit auto-confirmed an old draft");
+                await renderer.SetResultChecked(true);
+                Check(renderer.ResultChecked() && renderer.SubmitEnabled(), "one click did not complete confirmation");
+                api.Calls.Clear();
+                await renderer.ClickSubmit();
+                Check(api.Calls.Take(3).SequenceEqual(["draft", "read-detail", "submit"]) &&
+                    api.Submitted?.ImportantResults[0] is { Confirmed: true, EvidenceReviewed: true, ReviewedTitle: "finding" },
+                    "combined confirmation was not saved, reloaded and submitted");
+            });
+        });
+        test("Rendered single checkbox resets on uncheck, edit and rejection while keeping Observation linkage", async () =>
+        {
+            var detail = new Fixture(alreadySaved: true).Visible;
+            detail.ImportantResults[0] = new()
+            {
+                Key = "finding", Source = "fixture", Title = "finding", ProjectionOnly = true,
+                Confirmed = true, EvidenceReviewed = true, ReviewedTitle = "finding"
+            };
+            detail.ImportantResults.Add(new()
+            {
+                Key = "linked", Source = "fixture", Title = "HR 69 BPM", MeasurementKey = "hr", ProjectionOnly = true,
+                Confirmed = true, ReviewedTitle = "HR 69 BPM"
+            });
+            await WithReviewRenderer(detail, async (renderer, api) =>
+            {
+                await renderer.ClickButton("修正");
+                await renderer.ClickButton("完成");
+                await renderer.ClickButton("儲存草稿");
+                Check(api.SavedDraft?.ImportantResults[0] is { Confirmed: true, EvidenceReviewed: true, ReviewedTitle: "finding" },
+                    "finishing without changes cleared confirmation");
+                await renderer.SetResultChecked(false);
+                await renderer.ClickButton("儲存草稿");
+                Check(api.SavedDraft?.ImportantResults[0] is { Confirmed: false, EvidenceReviewed: false, ReviewedTitle: null },
+                    "uncheck did not clear the flags");
+                await renderer.SetResultChecked(true);
+                await renderer.ClickButton("修正");
+                await renderer.ChangeFinding("corrected");
+                await renderer.ClickButton("完成");
+                await renderer.ClickButton("儲存草稿");
+                Check(!renderer.ResultChecked() && !renderer.SubmitEnabled() &&
+                    api.SavedDraft is { ReviewedSummary: null } &&
+                    api.SavedDraft.ImportantResults[0] is { Title: "corrected", Confirmed: false, EvidenceReviewed: false, ReviewedTitle: null },
+                    "editing did not invalidate the current decision and summary");
+                await renderer.SetResultChecked(true);
+                await renderer.ClickButton("修正");
+                await renderer.ClickButton("不採用此筆資料");
+                await renderer.ClickButton("完成");
+                await renderer.SetResultChecked(false, index: 1);
+                await renderer.ClickButton("儲存草稿");
+                Check(api.SavedDraft?.ImportantResults[0] is { Rejected: true, Confirmed: false, EvidenceReviewed: false, ReviewedTitle: null } &&
+                    api.SavedDraft.ImportantResults[1] is { Confirmed: false, ReviewedTitle: null } &&
+                    api.SavedDraft.Observations[0] is { Confirmed: false, ReviewedValue: null },
+                    "rejecting a finding or unchecking the linked finding lost decision coherence");
+                await renderer.SetResultChecked(true, index: 1);
+                await renderer.ClickButton("儲存草稿");
+                Check(api.SavedDraft?.ImportantResults[1] is { Confirmed: true, EvidenceReviewed: false, ReviewedTitle: "HR 69 BPM" } &&
+                    api.SavedDraft.Observations[0] is { Confirmed: true, ReviewedValue: "69" } && api.SavedDraft.Observations[1].Rejected,
+                    "linked confirmation did not preserve the selected Observation");
+            });
+        });
         test("Reviewer Submit click stops at a failed draft save", async () =>
         {
             var fixture = new Fixture { SaveFailure = "草稿來源已變更" };
             Check(!(await fixture.Click()).Succeeded && fixture.Submission.Error == fixture.SaveFailure &&
                 fixture.Calls.SequenceEqual(["save:4"]) && fixture.Visible.Observations[0].Value == "70", "save failure continued or lost edits");
+        });
+        test("Rendered conflicted draft can be rebuilt manually before it can submit", async () =>
+        {
+            var detail = Copy(new Fixture().Visible, conflict: true);
+            var finding = detail.ImportantResults[0];
+            finding.Confirmed = false;
+            finding.ReviewedTitle = null;
+            await WithReviewRenderer(detail, async (renderer, api) =>
+            {
+                Check(renderer.ContainsText("原草稿已保留") && !renderer.ResultChecked() &&
+                    !renderer.SubmitEnabled() && api.Calls.SequenceEqual(["read-detail"]),
+                    "opening the conflicted draft carried over confirmation or started a write");
+                await renderer.SetResultChecked(true);
+                await renderer.ChangeStudyNumber("S-CURRENT");
+                Check(!renderer.SubmitEnabled(), "confirmation bypassed the source conflict");
+                api.Calls.Clear();
+                await renderer.ClickButton("儲存草稿");
+                Check(api.Calls.SequenceEqual(["draft", "read-detail"]) &&
+                    api.SavedDraft is { Version: 4, DraftSourceConflict: true } &&
+                    api.SavedDraft.RequiredFields[0].Value == "S-CURRENT" && renderer.SubmitEnabled(),
+                    "manual recovery did not save current edits and verify the replacement before enabling submit");
+                api.Calls.Clear();
+                await renderer.ClickSubmit();
+                Check(api.Calls.Take(1).SequenceEqual(["submit"]) &&
+                    api.Submitted is { Version: 5, ReviewDraftVerified: true, DraftSourceConflict: false },
+                    "approval did not use the verified replacement version");
+            });
+        });
+        test("Conflict recovery stays blocked until a verified replacement is reloaded", async () =>
+        {
+            var fixture = new Fixture(conflict: true) { AlterReload = detail => Copy(detail, verified: false) };
+            Check(!(await fixture.ClickRaw(submit: false))!.Succeeded &&
+                fixture.Visible.DraftSourceConflict && fixture.Submission.NeedsVerification &&
+                fixture.Calls.SequenceEqual(["save:4", "reload:42"]), "unverified recovery cleared the conflict");
+            Check(!(await fixture.Click()).Succeeded && fixture.Calls.Count == 2, "submit retried or bypassed recovery");
+            fixture.AlterReload = null;
+            Check((await fixture.ClickRaw(submit: false))!.Succeeded &&
+                fixture.Calls.SequenceEqual(["save:4", "reload:42", "reload:42"]) &&
+                fixture.Visible is { Version: 5, DraftSourceConflict: false, ReviewDraftVerified: true },
+                "manual retry did not verify the previously stored replacement");
         });
         test("Reviewer Submit click stops on failed reload and retries verification without re-saving", async () =>
         {
@@ -91,6 +207,8 @@ internal static class ReviewerSubmissionTests
                 ("草稿來源", detail => Copy(detail, source: "changed")),
                 ("完整覆核驗證", detail => Copy(detail, verified: false)),
                 ("來源不足", detail => Copy(detail, block: "來源不足")),
+                ("重要結果第 1 筆｜來源頁面不符", detail => Copy(detail, blocks:
+                    [new("source_location_mismatch", "來源頁面不符", "importantResults", detail.ImportantResults[0].Key, null)])),
                 ("摘要／結論有誤", detail => Copy(detail, block: "摘要／結論有誤")),
                 ("審核意見有誤", detail => Copy(detail, block: "審核意見有誤")),
                 ("草稿內容", detail => { detail.Observations[0].Value = "72"; return detail; })
@@ -163,6 +281,29 @@ internal static class ReviewerSubmissionTests
         });
     }
 
+    private static async Task WithReviewRenderer(CaseReviewDetail detail, Func<ReviewRenderer, ReviewJs, Task> check)
+    {
+        var api = new ReviewJs(null, detail);
+        await using var services = new ServiceCollection().AddLogging().AddMudServices()
+            .AddSingleton<IJSRuntime>(api).AddSingleton<NavigationManager, ReviewNavigation>()
+            .AddScoped<ApiCaseService.ReviewerDashboard>().AddScoped<ApiNavBadgeService.ReviewerDashboardBadges>()
+            .AddScoped<BrowserDownloadService>().BuildServiceProvider();
+        await using var renderer = new ReviewRenderer(services, services.GetRequiredService<ILoggerFactory>());
+        try
+        {
+            await renderer.Dispatcher.InvokeAsync(async () =>
+            {
+                await renderer.Load();
+                await check(renderer, api);
+            });
+        }
+        catch (Exception error)
+        {
+            Console.WriteLine($"Rendered confirmation failure: {error.GetBaseException().Message}");
+            throw;
+        }
+    }
+
     private sealed class Fixture
     {
         public ReviewerSubmission Submission { get; } = new();
@@ -174,17 +315,18 @@ internal static class ReviewerSubmissionTests
         public string? SubmitFailure { get; init; }
         public int? SaveReceiptVersion { get; init; }
         public bool ReloadFails { get; set; }
-        public Func<CaseReviewDetail, CaseReviewDetail>? AlterReload { get; init; }
+        public Func<CaseReviewDetail, CaseReviewDetail>? AlterReload { get; set; }
         public TaskCompletionSource? PauseSave { get; init; }
         public TaskCompletionSource? PauseSubmit { get; init; }
         public TaskCompletionSource SendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Fixture(bool alreadySaved = false)
+        public Fixture(bool alreadySaved = false, bool conflict = false)
         {
             Visible = new()
             {
                 CaseId = "42", MaskedMrn = "synthetic", PublicationVersion = "publication", FieldSourceVersion = "fields",
                 OcrAttemptId = Guid.NewGuid(), Version = 4, ReviewDraftVerified = alreadySaved, ReviewedSummary = "",
+                DraftSourceConflict = conflict,
                 RequiredFields =
                 [
                     new() { Key = "study_number", Label = "檢查單號", Value = "S-42", Kind = FieldKind.Mono },
@@ -212,7 +354,7 @@ internal static class ReviewerSubmissionTests
             Calls.Add($"save:{detail.Version}");
             if (PauseSave is not null) await PauseSave.Task.WaitAsync(token);
             if (SaveFailure is not null) return OperationResult.Fail(SaveFailure);
-            Stored = Copy(detail, version: detail.Version + 1, verified: true);
+            Stored = Copy(detail, version: detail.Version + 1, verified: true, conflict: false);
             return OperationResult.Ok("草稿已儲存") with { DraftVersion = SaveReceiptVersion ?? Stored.Version };
         }
 
@@ -234,7 +376,7 @@ internal static class ReviewerSubmissionTests
     }
 
     private static CaseReviewDetail Copy(CaseReviewDetail detail, int? version = null, bool? verified = null,
-        string? source = null, string? block = null)
+        string? source = null, string? block = null, IReadOnlyList<ReviewApprovalBlock>? blocks = null, bool? conflict = null)
     {
         var clone = JsonSerializer.Deserialize<CaseReviewDetail>(JsonSerializer.Serialize(detail))!;
         return new()
@@ -242,7 +384,9 @@ internal static class ReviewerSubmissionTests
             CaseId = clone.CaseId, MaskedMrn = clone.MaskedMrn, Version = version ?? clone.Version, Status = clone.Status,
             PublicationVersion = source ?? clone.PublicationVersion, FieldSourceVersion = clone.FieldSourceVersion,
             OcrAttemptId = clone.OcrAttemptId, ReviewDraftVerified = verified ?? clone.ReviewDraftVerified,
+            DraftSourceConflict = conflict ?? clone.DraftSourceConflict,
             ReviewedSummary = clone.ReviewedSummary, Comment = clone.Comment, DecisionApprovalBlock = block,
+            ApprovalBlocks = blocks ?? clone.ApprovalBlocks,
             RequiredFields = clone.RequiredFields, ImportantResults = clone.ImportantResults, Observations = clone.Observations
         };
     }
@@ -277,6 +421,54 @@ internal static class ReviewerSubmissionTests
             FindAttributes("id", "f-study_number").Single(attribute => attribute.AttributeName == "oninput").AttributeEventHandlerId,
             null, new ChangeEventArgs { Value = value });
 
+        public Task ChangeFinding(string value) => DispatchEventAsync(
+            FindAttributes("id", "edit-finding").Single(attribute => attribute.AttributeName == "oninput").AttributeEventHandlerId,
+            null, new ChangeEventArgs { Value = value });
+
+        public bool ResultChecked(int index = 0) => (bool)ResultCheckboxes().ElementAt(index)
+            .Single(attribute => attribute.AttributeName == "Value").AttributeValue;
+
+        public Task SetResultChecked(bool value, int index = 0) =>
+            ((EventCallback<bool>)ResultCheckboxes().ElementAt(index)
+                .Single(attribute => attribute.AttributeName == "ValueChanged").AttributeValue).InvokeAsync(value);
+
+        public bool HasCheckboxLabel(string label) => Checkboxes().Any(attributes =>
+            attributes.Any(attribute => attribute.AttributeName == "Label" && Equals(attribute.AttributeValue, label)));
+
+        private IEnumerable<RenderTreeFrame[]> ResultCheckboxes() => Checkboxes().Where(attributes =>
+            attributes.Any(attribute => attribute.AttributeName == "Class" && Equals(attribute.AttributeValue, "result-check")));
+
+        private IEnumerable<RenderTreeFrame[]> Checkboxes()
+        {
+            var frames = GetFrames(_root, includeChildren: false).ToArray();
+            return frames.Select((frame, index) => (frame, index))
+                .Where(entry => entry.frame.FrameType == RenderTreeFrameType.Component &&
+                    entry.frame.ComponentType == typeof(MudBlazor.MudCheckBox<bool>))
+                .Select(entry => frames.Skip(entry.index + 1).TakeWhile(frame => frame.FrameType == RenderTreeFrameType.Attribute).ToArray());
+        }
+
+        public Task ClickButton(string label)
+        {
+            var frames = GetFrames(_root).ToArray();
+            for (var index = 0; index < frames.Length; index++)
+            {
+                var frame = frames[index];
+                if (frame.FrameType != RenderTreeFrameType.Element || frame.ElementName != "button") continue;
+                var body = frames.Skip(index + 1).Take(frame.ElementSubtreeLength - 1).ToArray();
+                if (!body.Any(child => child.FrameType switch
+                    {
+                        RenderTreeFrameType.Text => child.TextContent.Trim() == label,
+                        RenderTreeFrameType.Markup => child.MarkupContent.Trim() == label,
+                        _ => false
+                    }))
+                    continue;
+                var handler = body.TakeWhile(child => child.FrameType == RenderTreeFrameType.Attribute)
+                    .Single(child => child.AttributeName == "onclick").AttributeEventHandlerId;
+                return DispatchEventAsync(handler, null, new MouseEventArgs());
+            }
+            throw new InvalidOperationException($"Missing rendered button: {label}");
+        }
+
         public Task ClickSubmit() => DispatchEventAsync(
             FindAttributes("aria-describedby", "review-submit-status").Single(attribute => attribute.AttributeName == "onclick").AttributeEventHandlerId,
             null, new MouseEventArgs());
@@ -300,14 +492,14 @@ internal static class ReviewerSubmissionTests
             throw new InvalidOperationException($"Missing rendered element {name}={value}");
         }
 
-        private IEnumerable<RenderTreeFrame> GetFrames(int component)
+        private IEnumerable<RenderTreeFrame> GetFrames(int component, bool includeChildren = true)
         {
             var frames = GetCurrentRenderTreeFrames(component);
             for (var index = 0; index < frames.Count; index++)
             {
                 var frame = frames.Array[index];
                 yield return frame;
-                if (frame.FrameType != RenderTreeFrameType.Component) continue;
+                if (!includeChildren || frame.FrameType != RenderTreeFrameType.Component) continue;
                 foreach (var child in GetFrames(frame.ComponentId)) yield return child;
             }
         }
@@ -320,6 +512,7 @@ internal static class ReviewerSubmissionTests
         private CaseReviewDetail _detail = detail;
         public List<string> Calls { get; } = [];
         public CaseReviewDetail? Submitted { get; private set; }
+        public CaseReviewDetail? SavedDraft { get; private set; }
 
         public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) =>
             InvokeAsync<T>(identifier, CancellationToken.None, args);
@@ -344,7 +537,8 @@ internal static class ReviewerSubmissionTests
             var submitted = JsonSerializer.SerializeToElement(args[4], Json).GetProperty("detail").Deserialize<CaseReviewDetail>(Json)!;
             if (action == "draft")
             {
-                _detail = Copy(submitted, version: submitted.Version + 1, verified: true, block: block);
+                SavedDraft = submitted;
+                _detail = Copy(submitted, version: submitted.Version + 1, verified: true, block: block, conflict: false);
                 return Respond<T>(OperationResult.Ok("草稿已儲存") with { DraftVersion = _detail.Version });
             }
             if (action != "submit") throw new InvalidOperationException($"Unexpected review action {action}");
