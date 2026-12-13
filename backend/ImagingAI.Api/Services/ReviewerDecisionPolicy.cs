@@ -159,8 +159,12 @@ internal static class ReviewerDecisionPolicy
             .Where(claim => !rejectedRows.Any(row => MatchesMeasurement(claim, row)) &&
                             !rejectedFindings.Any(rejected => NormalizeClaim(rejected.Title) == claim))
             .ToHashSet(StringComparer.Ordinal);
-        if (!VerifiedText(Summary(submitted), allowed, supportedMeasurements))
-            blocks.Add(new("summary_claim_unverified", "摘要／結論有無法對應已採用結果與來源的敘述，請逐項核對。", "case_summary"));
+        if (ReviewerSummaryEvidence.FindBlock(current, Summary(submitted), allowed,
+                claim => supportedMeasurements.Any(row => MatchesMeasurement(NormalizeClaim(claim), row)),
+                claim => rejectedRows.Any(row => MatchesMeasurement(NormalizeClaim(claim), row) ||
+                    row.OriginalValue is { } original && MatchesMeasurement(NormalizeClaim(claim), row with { Value = original })),
+                rejectedRows, rejectedFindings) is { } summaryBlock)
+            blocks.Add(summaryBlock);
         if (!VerifiedText(submitted.Comment, allowed, supportedMeasurements))
             blocks.Add(new("comment_claim_unverified", "審核意見有無法對應已採用結果與來源的敘述，請逐項核對。", "comment"));
         if (blocks.Count == 0)

@@ -155,6 +155,7 @@ public sealed class CaseReviewDetailDto
     public string? DecisionApprovalBlock { get; set; }
     public IReadOnlyList<ReviewApprovalBlockDto> ApprovalBlocks { get; set; } = [];
     internal Services.ReviewerMeasurementProjection? PressureEvidence { get; set; }
+    internal Services.ReviewerOcrSourceIndex? SummaryEvidence { get; set; }
 }
 
 public sealed record SaveReviewRequest(CaseReviewDetailDto Detail, string ReviewerName);

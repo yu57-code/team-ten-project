@@ -706,6 +706,7 @@ public sealed class OcrReviewService(
             }).ToList()
         };
         var ocrSources = new ReviewerOcrSourceIndex(publication.Version, publication.OcrAttemptId, payload.OcrSources);
+        detail.SummaryEvidence = ocrSources;
         var measurements = ProjectOcrMeasurements(detail, ocrSources);
         if (aiCandidate is not null) ProjectAiCandidate(detail, aiCandidate.Candidate, ocrSources, measurements);
         foreach (var item in detail.ImportantResults) item.OriginalTitle = item.Title;
@@ -759,8 +760,8 @@ public sealed class OcrReviewService(
             detail.AiSuggestions.Add(new("報告類型", candidate.ReportType[..Math.Min(50, candidate.ReportType.Length)], [],
                 "請依本機報告類型目錄確認"));
 
-        var summary = string.Join("\n", new[] { ("【GPT 摘要】", candidate.CaseSummary.Summary),
-            ("【原報告結論】", candidate.CaseSummary.Conclusion) }
+        var summary = string.Join("\n", new[] { (ReviewerSummaryEvidence.SummaryLabel, candidate.CaseSummary.Summary),
+            (ReviewerSummaryEvidence.ConclusionLabel, candidate.CaseSummary.Conclusion) }
             .Where(part => !string.IsNullOrWhiteSpace(part.Item2)).Select(part => part.Item1 + part.Item2));
         if (summary.Length > 0 && !HasUnsafeControlCharacters(summary, allowNewlines: true))
         {
