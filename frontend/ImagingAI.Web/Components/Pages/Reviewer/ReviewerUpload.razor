@@ -268,7 +268,7 @@
                 <span class="ia-mono id">@_tracked.CaseId</span>
             </div>
 
-            <ProcessSteps Items="StepViewBuilder.ForUpload(_tracked)" />
+            <ProcessSteps Items="StepViewBuilder.ForUpload(_tracked, FormalUpload is not null)" />
 
             @if (_tracked.CaseProgress is { Status: CaseStatus.Processing or CaseStatus.Completed or CaseStatus.Closed } progress)
             {
@@ -386,7 +386,7 @@
             while (await timer.WaitForNextTickAsync(token))
             {
                 var jobs = _jobs.Where(job => job.CaseProgress is { } progress &&
-                    (progress.Status == CaseStatus.Processing || IsFailed(progress))).ToArray();
+                    (progress.Status == CaseStatus.Processing || (FormalUpload is null && IsFailed(progress)))).ToArray();
                 foreach (var job in jobs)
                 {
                     CaseRecord? progress;

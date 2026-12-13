@@ -70,7 +70,7 @@
     {
         StageState.Done => "done",
         StageState.Running => "run",
-        StageState.Waiting => "wait",
+        StageState.Waiting or StageState.Partial => "wait",
         StageState.Failed => "fail",
         _ => "todo",
     };
@@ -80,6 +80,7 @@
         StageState.Done => "已完成",
         StageState.Running => "進行中",
         StageState.Waiting => "等待人工處理",
+        StageState.Partial => "部分完成",
         StageState.Failed => "失敗",
         _ => "尚未開始",
     };

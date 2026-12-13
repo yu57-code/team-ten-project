@@ -106,6 +106,7 @@ builder.Services.AddScoped(services => new OcrReviewService(services.GetRequired
     services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IWebHostEnvironment>(),
     services.GetRequiredService<ReviewService>()) { AiCandidates = services.GetService<AutoAiStore>() });
 builder.Services.AddScoped<DashboardService>();
+builder.Services.AddScoped<ReviewerAiProgress>();
 builder.Services.AddScoped<AuditService>();
 builder.Services.Configure<OpenAiOptions>(builder.Configuration.GetSection(OpenAiOptions.SectionName));
 builder.Services.AddHttpClient<OpenAiResponsesClient>(http =>

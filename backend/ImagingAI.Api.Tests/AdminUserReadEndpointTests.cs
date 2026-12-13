@@ -119,6 +119,7 @@ internal static class AdminUserReadEndpointTests
         builder.Services.AddScoped<ReviewerStructuredOutputService>();
         builder.Services.AddScoped<ReviewerActivityService>();
         builder.Services.AddScoped<DashboardService>();
+        builder.Services.AddScoped<ReviewerAiProgress>();
         builder.Services.AddScoped<ExceptionService>();
         builder.Services.AddScoped<ReviewService>();
         builder.Services.AddScoped<OcrReviewService>();

@@ -7,6 +7,29 @@ internal static class ReviewerStructuredOutputTests
 {
     internal static void Register(Action<string, Func<Task>> register)
     {
+        register("FHIR progress distinguishes waiting, unverifiable output and local completion", () =>
+        {
+            Check(DashboardService.MapFhirProgress("PENDING_REVIEW", null).State == "Todo");
+            Check(DashboardService.MapFhirProgress("COMPLETED", null).State == "Failed");
+            var output = new ReviewerStructuredOutputService.ApprovedOutput
+            {
+                ReportId = 1, Version = 2, StructuredJson = """{"reportId":1}"""
+            };
+            foreach (var invalid in new string?[] { null, "not JSON", """{"resourceType":"Bundle","type":"transaction","entry":{}}""" })
+            {
+                var detail = ReviewerStructuredOutputService.Describe(output with { FhirJson = invalid });
+                Check(DashboardService.MapFhirProgress("COMPLETED", detail?.Fhir).State == "Failed");
+            }
+            var valid = output with { FhirJson = """{"resourceType":"Bundle","type":"transaction","entry":[]}""" };
+            var fhir = ReviewerStructuredOutputService.Describe(valid)?.Fhir;
+            var (state, note) = DashboardService.MapFhirProgress("COMPLETED", fhir);
+            Check(state == "Partial" && note.Contains("已保存至本機") && note.Contains("Bundle 基本格式驗證通過") &&
+                note.Contains("TW Core 驗證未確認") && note.Contains("Server 尚未寫入"));
+            Check(DashboardService.MapFhirProgress("PENDING_REVIEW", fhir).State == "Todo");
+            Check(DashboardService.MapFhirProgress("COMPLETED",
+                ReviewerStructuredOutputService.Describe(valid with { ReportId = 2 })?.Fhir).State == "Failed");
+            return Task.CompletedTask;
+        });
         register("Structured_output_scope_and_paired_approval_selection", () =>
         {
             var reports = new[]

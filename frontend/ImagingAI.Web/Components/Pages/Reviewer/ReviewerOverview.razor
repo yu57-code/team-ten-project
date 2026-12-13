@@ -105,7 +105,7 @@
                 <span class="ia-mono id">@_selected.CaseId</span>
             </div>
 
-            <ProcessSteps Items="StepViewBuilder.ForCase(_selected)" />
+            <ProcessSteps Items="StepViewBuilder.ForCase(_selected, IsFormal)" />
 
             @if (_selected.Status == CaseStatus.PendingReview)
             {
@@ -114,12 +114,25 @@
                     前往覆核
                 </MudButton>
             }
+            else if (_selected.Status == CaseStatus.Unresolvable)
+            {
+                <MudButton Disabled="true" Variant="Variant.Filled" DropShadow="false" FullWidth="true" Class="ia-btn">
+                    此病例無法處理
+                </MudButton>
+            }
             else if (_selected.Status == CaseStatus.Exception)
             {
-                <MudButton Href="@($"/reviewer/exceptions?case={_selected.CaseId}")" Variant="Variant.Filled" Color="Color.Primary"
+                var exceptionUrl = IsFormal && _selected.ExceptionId is { } id
+                    ? $"/reviewer/exceptions?exception={Uri.EscapeDataString(id)}"
+                    : $"/reviewer/exceptions?case={_selected.CaseId}";
+                <MudButton Href="@exceptionUrl" Variant="Variant.Filled" Color="Color.Primary"
                            DropShadow="false" FullWidth="true" Class="ia-btn">
                     前往異常處理
                 </MudButton>
+                @if (IsFormal && _selected.ExceptionViewOnly)
+                {
+                    <p class="progress-note">可檢視其餘待處理異常。目前無可人工修正或重新驗證的異常。</p>
+                }
             }
 
             <p class="progress-note">地端處理完成後進入「待覆核」，處理異常可在異常佇列查看。</p>
@@ -151,6 +164,7 @@
     private ApiCaseService.ReviewerDashboard? _formal;
     private ApiNavBadgeService.ReviewerDashboardBadges? _formalBadges;
     private CancellationTokenSource? _formalRequest;
+    private CancellationTokenSource? _detailRequest;
     private bool _formalFailureShown;
     private bool IsFormal => _formal is not null;
 
@@ -203,6 +217,7 @@
         if (_pendingFromUrl == pending) return;
         _pendingFromUrl = pending;
         _filter = pending ? CaseFilter.PendingReview : CaseFilter.All;
+        _detailRequest?.Cancel();
         _selected = null;
         await RefreshFormalAsync(reset: true);
     });
@@ -295,16 +310,19 @@
             } while (cursor is not null && cursors.Add(cursor));
 
             var stats = await formal.GetStatsAsync(token);
-            var selectedId = _selected?.CaseId;
-            var selected = selectedId is null ? null : await formal.GetCaseAsync(selectedId, token);
             token.ThrowIfCancellationRequested();
-            if (selectedId is not null && selected is null) rows.RemoveAll(row => row.CaseId == selectedId);
             _cases = rows;
             _stats = stats;
             _formalBadges?.Publish(stats);
-            if (_selected?.CaseId == selectedId)
-                _selected = selected ?? rows.FirstOrDefault(c => c.Status == CaseStatus.PendingReview) ?? rows.FirstOrDefault();
             _formalFailureShown = false;
+            if (_detailRequest is null)
+            {
+                var selected = _selected ?? rows.FirstOrDefault(c => c.Status == CaseStatus.PendingReview) ?? rows.FirstOrDefault();
+                if (selected is not null && (selected.StageStates.Count == 0 || selected.Status == CaseStatus.Processing ||
+                    rows.Any(row => row.CaseId == selected.CaseId && (row.Status != selected.Status ||
+                        row.ExceptionId != selected.ExceptionId || row.ExceptionViewOnly != selected.ExceptionViewOnly))))
+                    await SelectAsync(selected);
+            }
             StateHasChanged();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -326,14 +344,18 @@
     {
         _selected = row;
         if (_formal is null) return;
-        var token = _lifetime.Token;
+        _detailRequest?.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _detailRequest = request;
+        var token = request.Token;
         try
         {
             var selected = await _formal.GetCaseAsync(row.CaseId, token);
-            if (!token.IsCancellationRequested && ReferenceEquals(_selected, row))
+            if (!token.IsCancellationRequested && ReferenceEquals(_detailRequest, request) && ReferenceEquals(_selected, row))
             {
                 _selected = selected;
                 if (selected is null) _cases = _cases?.Where(item => item.CaseId != row.CaseId).ToList();
+                StateHasChanged();
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -344,6 +366,10 @@
         catch (Exception error) when (error is HttpRequestException or Microsoft.JSInterop.JSException or System.Text.Json.JsonException or InvalidDataException)
         {
             if (!token.IsCancellationRequested) ShowFormalFailure();
+        }
+        finally
+        {
+            if (ReferenceEquals(_detailRequest, request)) _detailRequest = null;
         }
     }
 

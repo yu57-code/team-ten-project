@@ -41,6 +41,8 @@ public sealed class MrnRevalidationService(IMrnCorrectionAccess access, IMrnWork
             throw new MrnWorkflowException(400, "INVALID_REQUEST");
         request = request with { OriginalSha256 = request.OriginalSha256.ToUpperInvariant(), CandidateSha256 = request.CandidateSha256.ToUpperInvariant() };
         await using var session = await open(id, token) ?? throw new MrnWorkflowException(404, "NOT_AVAILABLE");
+        if (session.ExceptionStatus == "UNRESOLVABLE")
+            throw new MrnWorkflowException(409, "STATE_CONFLICT");
         var latest = session.Corrections.OrderByDescending(c => c.Version).FirstOrDefault() ?? throw new MrnWorkflowException(409, "CORRECTION_REQUIRED");
         if (latest.Version != request.ExpectedCorrectionVersion || latest.RequestId != request.CorrectionRequestId || latest.OcrAttemptId != request.OcrAttemptId ||
             latest.OriginalSha256 != request.OriginalSha256 || latest.CandidateSha256 != request.CandidateSha256) throw new MrnWorkflowException(409, "VERSION_CONFLICT");

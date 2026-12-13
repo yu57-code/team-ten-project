@@ -19,6 +19,25 @@ public sealed class ApiCaseService(HttpClient http) : ICaseService
     {
         internal sealed record Page(IReadOnlyList<CaseRecord> Items, string? NextCursor);
         private sealed record BrowserResponse(int Status, string Body);
+        private sealed record CaseDetail(
+            string CaseId, string MaskedMrn, string ReportType, DateTime UploadedAt,
+            CaseStatus Status, string StatusLabel, int StageIndex, StageState StageState,
+            Dictionary<int, string>? StageNotes, Dictionary<int, StageState>? StageStates,
+            string? ExceptionId, string? ExceptionReason, bool ExceptionViewOnly)
+        {
+            public CaseRecord ToCase()
+            {
+                var record = new CaseRecord
+                {
+                    CaseId = CaseId, MaskedMrn = MaskedMrn, ReportType = ReportType, UploadedAt = UploadedAt,
+                    Status = Status, StatusLabel = StatusLabel, StageIndex = StageIndex, StageState = StageState,
+                    ExceptionId = ExceptionId, ExceptionReason = ExceptionReason, ExceptionViewOnly = ExceptionViewOnly
+                };
+                foreach (var (step, note) in StageNotes ?? []) record.StageNotes[step] = note;
+                foreach (var (step, state) in StageStates ?? []) record.StageStates[step] = state;
+                return record;
+            }
+        }
 
         internal Task<Page> GetPageAsync(string search, string filter, string? cursor, CancellationToken token)
         {
@@ -53,7 +72,13 @@ public sealed class ApiCaseService(HttpClient http) : ICaseService
 
         internal async Task<CaseRecord?> GetCaseAsync(string id, CancellationToken token)
         {
-            try { return await ReadAsync<CaseRecord>("/api/dashboard/cases/" + Uri.EscapeDataString(id), token); }
+            try
+            {
+                var detail = await ReadAsync<CaseDetail>("/api/dashboard/cases/" + Uri.EscapeDataString(id), token);
+                if (!string.Equals(detail.CaseId, id, StringComparison.Ordinal))
+                    throw new InvalidDataException("Dashboard returned another case.");
+                return detail.ToCase();
+            }
             catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound) { return null; }
         }
 

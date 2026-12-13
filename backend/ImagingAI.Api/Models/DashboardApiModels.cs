@@ -24,4 +24,6 @@ public sealed record CaseOverviewItemDto(
     string StageState,
     Dictionary<int, string> StageNotes,
     string? ExceptionId = null,
-    string? ExceptionReason = null);
+    string? ExceptionReason = null,
+    Dictionary<int, string>? StageStates = null,
+    bool ExceptionViewOnly = false);

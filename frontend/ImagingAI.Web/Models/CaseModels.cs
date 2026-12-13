@@ -10,7 +10,8 @@ public enum CaseStatus
     Duplicate,
 
     /// <summary>異常無法處理，已結案（不寫入 FHIR）。</summary>
-    Closed
+    Closed,
+    Unresolvable
 }
 
 /// <summary>處理流程中單一步驟的狀態。</summary>
@@ -20,7 +21,8 @@ public enum StageState
     Running,
     Waiting,
     Failed,
-    Todo
+    Todo,
+    Partial
 }
 
 /// <summary>處理流程的一個步驟（顯示用文字）。</summary>
@@ -91,6 +93,7 @@ public sealed class CaseRecord
     public string? ExceptionId { get; init; }
 
     public string? ExceptionReason { get; init; }
+    public bool ExceptionViewOnly { get; init; }
 
     /// <summary>SHA-256 重複時，原本的病例 ID。</summary>
     public string? DuplicateOf { get; set; }

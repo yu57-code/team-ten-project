@@ -1,3 +1,9 @@
+using ImagingAI.Web.Components.Shared;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Text.Json;
 using ImagingAI.Web.Models;
 using ImagingAI.Web.Services.Api;
@@ -13,6 +19,118 @@ using static ImagingAI.Web.Models.UserRole;
 
 var tests = new List<(string, Func<Task>)>();
 void Test(string name, Func<Task> run) => tests.Add((name, run));
+Test("formal AI progress maps both APIs to the shared animation, completion and failure markup", async () =>
+{
+    var js = new FakeRuntime();
+    var dashboardType = typeof(ApiCaseService).GetNestedType("ReviewerDashboard", BindingFlags.NonPublic)!;
+    var logger = typeof(NullLogger<>).MakeGenericType(dashboardType).GetField("Instance")!.GetValue(null);
+    var dashboard = Activator.CreateInstance(dashboardType, js, logger);
+    var getCase = dashboardType.GetMethod("GetCaseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var upload = new ApiUploadService(js);
+    using var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+    await using var renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
+    var job = new UploadJob { CaseId = "21", FileName = "synthetic.pdf" };
+
+    for (var step = 2; step <= 4; step++)
+    {
+        var note = $"Processing {step}";
+        var items = await GetSteps("Running", note, step);
+        var html = await Render(items);
+        Check(html.Contains("indeterminate-bar") && html.Contains(note) && !html.Contains("aria-valuenow"));
+        Check(items[step].Progress == 0);
+    }
+
+    var done = await Render(await GetSteps("Done", "Candidate saved", 4));
+    Check(done.Contains("title--done") && done.Contains("Candidate saved") && !done.Contains("indeterminate-bar"));
+    var failed = await Render(await GetSteps("Failed", "Source verification failed", 4));
+    Check(failed.Contains("desc--fail") && failed.Contains("Source verification failed") && !failed.Contains("indeterminate-bar"));
+
+    var noDetail = new CaseRecord
+    {
+        CaseId = "21", MaskedMrn = "", UploadedAt = DateTime.UnixEpoch, Status = CaseStatus.Completed, StageIndex = 7
+    };
+    Check(StepViewBuilder.ForCase(noDetail, true).Skip(2).Take(3).All(stage => stage.State == StageState.Todo && !stage.IsPlanned));
+    Check(StepViewBuilder.ForCase(noDetail).Skip(2).Take(3).All(stage => stage.IsPlanned));
+
+    async Task<IReadOnlyList<StepView>> GetSteps(string state, string note, int step)
+    {
+        var response = JsonSerializer.SerializeToElement(new
+        {
+            status = 200,
+            body = JsonSerializer.Serialize(new
+            {
+                caseId = "21", maskedMrn = "", reportType = "synthetic", uploadedAt = DateTime.UnixEpoch,
+                status = "Processing", statusLabel = "Processing", stageIndex = 2, stageState = "Todo",
+                stageStates = new Dictionary<int, string> { [step] = state },
+                stageNotes = new Dictionary<int, string> { [step] = note }
+            })
+        });
+        js.Enqueue(response);
+        var detail = (Task<CaseRecord?>)getCase.Invoke(dashboard, new object[] { "21", CancellationToken.None })!;
+        var overview = StepViewBuilder.ForCase((await detail)!, true);
+        js.Enqueue(response);
+        job.CaseProgress = await upload.GetProgressAsync(job, default);
+        var tracked = StepViewBuilder.ForUpload(job, true);
+        Check(overview[step] == tracked[step] && overview[step].Description == note);
+        return overview;
+    }
+
+    Task<string> Render(IReadOnlyList<StepView> items) => renderer.Dispatcher.InvokeAsync(async () =>
+    {
+        var parameters = ParameterView.FromDictionary(new Dictionary<string, object?> { ["Items"] = items });
+        return (await renderer.RenderComponentAsync<ProcessSteps>(parameters)).ToHtmlString();
+    });
+});
+
+Test("formal FHIR progress renders local completion as partial and preserves the upload and Mock stages", async () =>
+{
+    var record = new CaseRecord
+    {
+        CaseId = "21", MaskedMrn = "", UploadedAt = DateTime.UnixEpoch, Status = CaseStatus.Completed, StageIndex = 7
+    };
+    Check(StepViewBuilder.ForCase(record, true)[6] is { State: StageState.Todo, IsPlanned: false });
+    Check(StepViewBuilder.ForCase(record)[6].IsPlanned);
+    record.StageStates[6] = StageState.Partial;
+    record.StageNotes[6] = "Bundle validated locally; server pending";
+    var items = StepViewBuilder.ForCase(record, true);
+    Check(items[5].State == StageState.Done && items[6] is { State: StageState.Partial, IsPlanned: false });
+    Check(StepViewBuilder.ForUpload(new UploadJob { CaseId = "21", FileName = "synthetic.pdf", CaseProgress = record }, true).Count == 5);
+    using var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+    await using var renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
+    var html = await renderer.Dispatcher.InvokeAsync(async () =>
+    {
+        var parameters = ParameterView.FromDictionary(new Dictionary<string, object?> { ["Items"] = new[] { items[6] } });
+        return (await renderer.RenderComponentAsync<ProcessSteps>(parameters)).ToHtmlString();
+    });
+    Check(html.Contains("title--wait") && html.Contains(record.StageNotes[6]) &&
+        !html.Contains("title--done") && !html.Contains("indeterminate-bar"));
+});
+
+Test("formal dashboard preserves unresolvable and view-only exception responses", async () =>
+{
+    var js = new FakeRuntime();
+    var dashboardType = typeof(ApiCaseService).GetNestedType("ReviewerDashboard", BindingFlags.NonPublic)!;
+    var logger = typeof(NullLogger<>).MakeGenericType(dashboardType).GetField("Instance")!.GetValue(null);
+    var dashboard = Activator.CreateInstance(dashboardType, js, logger);
+    var getCase = dashboardType.GetMethod("GetCaseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    foreach (var (status, viewOnly) in new[] { ("Unresolvable", false), ("Exception", true) })
+    {
+        js.Enqueue(JsonSerializer.SerializeToElement(new
+        {
+            status = 200,
+            body = JsonSerializer.Serialize(new
+            {
+                caseId = "24", maskedMrn = "", reportType = "synthetic", uploadedAt = DateTime.UnixEpoch,
+                status, statusLabel = status, stageIndex = 1, stageState = "Failed", exceptionViewOnly = viewOnly
+            })
+        }));
+        var record = await (Task<CaseRecord?>)getCase.Invoke(dashboard, new object[] { "24", CancellationToken.None })!;
+        Check(record is not null && record.Status.ToString() == status && record.ExceptionViewOnly == viewOnly);
+        if (!viewOnly)
+            Check(StatusStyles.Tone(record!.Status) == BadgeTone.Mute);
+    }
+});
+
 Test("formal upload conflict codes distinguish mismatch from missing link without exposing identifiers", () =>
 {
     var parse = typeof(ApiUploadService)

@@ -29,6 +29,7 @@ internal static class MrnWorkflowIsolationTests
             ("stale_version_hash_and_attempt_are_rejected", StaleSourceRequests),
             ("missing_or_tampered_correction_never_queues", CorrectionIntegrity),
             ("request_id_is_idempotent_under_parallel_retry", IdempotentParallelRetry),
+            ("unresolvable_revalidation_rejects_historical_replay", UnresolvableReplay),
             ("validation_transaction_failure_rolls_back", ValidationRollback),
             ("source_mutation_blocks_resume_before_pipeline", SourceMutation),
             ("lease_loss_before_directory_creation", () => LeaseLossAtPhase(1)),
@@ -243,6 +244,17 @@ internal static class MrnWorkflowIsolationTests
         var results = await Task.WhenAll(first, second);
         Check(results.All(x => x.Passed && x.ResumeJobId == results[0].ResumeJobId));
         Check(f.Repository.CommitCount == 1 && f.Repository.Validations.Count == 1);
+    }
+
+    private static async Task UnresolvableReplay()
+    {
+        await using var fixture = new WorkflowFixture();
+        var request = fixture.Request;
+        Check((await fixture.Revalidate(request)).Passed);
+        fixture.Repository.Status = "UNRESOLVABLE";
+        fixture.Repository.ProcessingStatus = "MRN_REVIEW_REQUIRED";
+        await ExpectWorkflow(409, () => fixture.Revalidate(request), "STATE_CONFLICT");
+        Check(fixture.Repository.CommitCount == 1 && fixture.Repository.Validations.Count == 1);
     }
 
     private static async Task ValidationRollback()

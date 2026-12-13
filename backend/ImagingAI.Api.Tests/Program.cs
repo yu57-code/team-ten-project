@@ -270,6 +270,28 @@ Test("Phase52_admin_policy_csrf_endpoint_boundary", Phase52AdminSecurityTests.Ru
 AdminUserContractTests.Register(Test);
 AdminUserReadProjectionTests.Register(Test);
 AdminUserReadEndpointTests.Register(Test);
+Test("Dashboard retains unresolvable MRN cases and distinguishes pending view from MRN actions", () =>
+{
+    var cases = new[]
+    {
+        new ClinicalReport { ReportId = 1, ProcessingStatus = "MRN_REVIEW_REQUIRED",
+            ExceptionQueues = [new() { ExceptionCategory = "MRN_MISMATCH", Status = "UNRESOLVABLE" }] },
+        new ClinicalReport { ReportId = 2, ProcessingStatus = "MRN_REVIEW_REQUIRED",
+            ExceptionQueues = [new() { ExceptionCategory = "MRN_MISMATCH", Status = "UNRESOLVABLE" },
+                new() { ExceptionCategory = "OCR_FAILED", Status = "OPEN" }] },
+        new ClinicalReport { ReportId = 3, ProcessingStatus = "MRN_REVIEW_REQUIRED",
+            ExceptionQueues = [new() { ExceptionCategory = "MRN_MISMATCH", Status = "UNRESOLVABLE" },
+                new() { ExceptionId = 9, ExceptionCategory = "MRN_MISMATCH", Status = "FIXED_PENDING_REVALIDATION" }] }
+    }.AsQueryable();
+    var rows = DashboardService.BuildReviewerCases(cases, null, "Exception", null, null)
+        .OrderBy(row => row.ReportId).ToArray();
+    if (rows.Length != 3 || rows[0] is not { HasUnresolvableMrn: true, HasPendingException: false } ||
+        rows[1] is not { HasPendingException: true, ActionableMrnId: null } ||
+        rows[2] is not { HasPendingException: true, ActionableMrnId: 9 } ||
+        rows[0] != DashboardService.BuildReviewerCases(cases, null, null, null, 1).Single())
+        throw new InvalidOperationException("Unexpected dashboard exception projection.");
+    return Task.CompletedTask;
+});
 ReviewerStructuredOutputTests.Register(Test);
 ReviewerActivityTests.Register(Test);
 AdminUserWriteTests.Register(Test);

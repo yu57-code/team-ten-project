@@ -7,11 +7,12 @@ using Microsoft.EntityFrameworkCore;
 
 namespace ImagingAI.Api.Services;
 
-public sealed class DashboardService(ImagingAiDbContext db, ReviewService reviewService)
+public sealed class DashboardService(ImagingAiDbContext db, ReviewService reviewService, ReviewerAiProgress aiProgress,
+    IServiceProvider services)
 {
     internal const int ReviewerPageSize = 50;
     internal sealed record ReviewerCaseRow(long ReportId, DateTime UploadedAt, string ProcessingStatus,
-        string ReportType, string? Mask);
+        string ReportType, string? Mask, bool HasUnresolvableMrn, bool HasPendingException, long? ActionableMrnId);
 
     internal async Task<DashboardStatsDto> GetReviewerStatsAsync(ReviewerCaseScope scope,
         MedicalReviewerAuthorization.Actor actor, CancellationToken token)
@@ -54,14 +55,44 @@ public sealed class DashboardService(ImagingAiDbContext db, ReviewService review
         var items = rows.Take(ReviewerPageSize).Select(r =>
         {
             var (status, label, index, state) = MapPipelineProgress(r.ProcessingStatus);
+            if (r.HasUnresolvableMrn && !r.HasPendingException)
+                (status, label) = ("Unresolvable", "無法處理");
             return new CaseOverviewItemDto(r.ReportId.ToString(CultureInfo.InvariantCulture),
                 r.Mask ?? "未綁定病歷號", string.IsNullOrWhiteSpace(r.ReportType) ? "待分類檢查報告" : r.ReportType,
-                r.UploadedAt, status, label, index, state, []);
+                r.UploadedAt, status, label, index, state, [],
+                ExceptionId: r.ActionableMrnId?.ToString(CultureInfo.InvariantCulture),
+                ExceptionViewOnly: r.HasUnresolvableMrn && r.HasPendingException && r.ActionableMrnId is null);
         }).ToArray();
         string? next = rows.Count > ReviewerPageSize
             ? FormattableString.Invariant($"{rows[ReviewerPageSize - 1].UploadedAt.Ticks}:{rows[ReviewerPageSize - 1].ReportId}")
             : null;
+        if (caseId is long id && items.Length == 1)
+        {
+            var reportStatus = rows[0].ProcessingStatus;
+            var progress = await aiProgress.ReadAsync(id, actor.UserId, reportStatus, token);
+            var fhir = reportStatus == "COMPLETED"
+                ? (await services.GetRequiredService<ReviewerStructuredOutputService>().DetailAsync(actor, id, token))?.Fhir
+                : null;
+            var (fhirState, fhirNote) = MapFhirProgress(reportStatus, fhir);
+            progress.Notes[6] = fhirNote;
+            progress.States[6] = fhirState;
+            items[0] = items[0] with { StageNotes = progress.Notes, StageStates = progress.States };
+        }
         return new(items, next);
+    }
+
+    internal static (string State, string Note) MapFhirProgress(string status, ReviewerFhirState? fhir)
+    {
+        if (status != "COMPLETED")
+            return ("Todo", "等待人工覆核完成");
+        if (fhir is not { SavedLocally: true })
+            return ("Failed", "FHIR 成果無法確認");
+        if (!fhir.BasicBundleFormatValid)
+            return ("Failed", "FHIR 成果無法確認・Bundle 基本格式驗證未通過");
+
+        // The current structured-output contract only verifies local persistence and Bundle shape.
+        var server = fhir.ExternalSynchronization == "unconfirmed" ? "Server 尚未寫入" : "Server 寫入未確認";
+        return ("Partial", $"FHIR JSON 轉換完成・已保存至本機・Bundle 基本格式驗證通過・TW Core 驗證未確認・{server}");
     }
 
     internal static IQueryable<ReviewerCaseRow> BuildReviewerCases(IQueryable<ClinicalReport> reports,
@@ -87,8 +118,20 @@ public sealed class DashboardService(ImagingAiDbContext db, ReviewService review
             _ => query
         };
         var projection = query.Select(r => new { r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType,
-            Mrn = r.Patient == null || r.Patient.Mrn == null ? null : r.Patient.Mrn.Trim() })
+            Mrn = r.Patient == null || r.Patient.Mrn == null ? null : r.Patient.Mrn.Trim(),
+            HasUnresolvableMrn = r.ProcessingStatus == "MRN_REVIEW_REQUIRED" && r.ExceptionQueues.Any(e =>
+                e.ExceptionCategory == "MRN_MISMATCH" && e.Status == "UNRESOLVABLE"),
+            HasPendingException = r.ExceptionQueues.Any(e =>
+                e.Status != "RESOLVED" && e.Status != "UNRESOLVABLE" && e.Status != "CLOSED"),
+            ActionableMrnId = r.ProcessingStatus == "MRN_REVIEW_REQUIRED" && r.ExceptionQueues.Any(e =>
+                e.ExceptionCategory == "MRN_MISMATCH" && e.Status == "UNRESOLVABLE")
+                ? r.ExceptionQueues.Where(e => e.ExceptionCategory == "MRN_MISMATCH" &&
+                    (e.Status == "OPEN" || e.Status == "FIXED_PENDING_REVALIDATION"))
+                    .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.ExceptionId)
+                    .Select(e => (long?)e.ExceptionId).FirstOrDefault()
+                : null })
             .Select(r => new { r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType,
+                r.HasUnresolvableMrn, r.HasPendingException, r.ActionableMrnId,
                 Mask = r.Mrn == null || r.Mrn == "" ? null :
                     r.Mrn.Length <= 5 ? "•".PadLeft(r.Mrn.Length, '•') :
                     r.Mrn.Substring(0, 3) + "•".PadLeft(r.Mrn.Length - 5, '•') +
@@ -101,7 +144,8 @@ public sealed class DashboardService(ImagingAiDbContext db, ReviewService review
         }
         return projection.OrderByDescending(r => r.UploadedAt).ThenByDescending(r => r.ReportId)
             .Take(ReviewerPageSize + 1)
-            .Select(r => new ReviewerCaseRow(r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType, r.Mask));
+            .Select(r => new ReviewerCaseRow(r.ReportId, r.UploadedAt, r.ProcessingStatus, r.ReportType, r.Mask,
+                r.HasUnresolvableMrn, r.HasPendingException, r.ActionableMrnId));
     }
 
     private static readonly HashSet<string> ProcessingStatuses = new(StringComparer.OrdinalIgnoreCase)

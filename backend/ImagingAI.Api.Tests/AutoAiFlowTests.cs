@@ -234,15 +234,40 @@ internal static class AutoAiFlowTests
 
     private static Task Progress()
     {
-        var (done, states) = ReviewerSecurityEndpoints.UploadAiProgress("PENDING_REVIEW", ["AI_DONE_TEXT_FALLBACK"], true);
-        Check(done[3] == "純文字備援完成" && states[4] == "Done");
-        var (_, skipped) = ReviewerSecurityEndpoints.UploadAiProgress("PENDING_REVIEW", [], false);
-        Check(skipped[2] == "Done" && skipped[3] == "Todo");
-        var (_, failed) = ReviewerSecurityEndpoints.UploadAiProgress("EXCEPTION", ["AI_CANDIDATE_SAVE_FAILED"], true);
-        Check(failed[4] == "Failed");
-        var (running, _) = ReviewerSecurityEndpoints.UploadAiProgress("AI_PARSING",
-            ["AI_SCHEMA_VALIDATING", "AI_REQUEST_AUTHORIZED"], true);
-        Check(running[4] == "JSON Schema 驗證中");
+        const string authorized = "AI_REQUEST_AUTHORIZED";
+        var candidate = new StoredAiCandidate(21, 7, Guid.NewGuid(), "publication", "combined", "combined",
+            "digest", "model", "prompt", "schema", DateTimeOffset.UtcNow, "VALIDATED", null!, null!, null, null);
+        foreach (var (eventCode, mode) in new[] { ("AI_DONE_COMBINED", "combined"), ("AI_DONE_IMAGE", "image"), ("AI_DONE_TEXT", "text") })
+        {
+            var result = ReviewerAiProgress.Project("COMPLETED", [eventCode, authorized], true,
+                candidate with { RequestedMode = mode, ActualMode = mode }, null, true);
+            Check(result.States.Values.All(state => state == "Done"));
+        }
+        var fallback = ReviewerAiProgress.Project("PENDING_REVIEW",
+            ["AI_DONE_TEXT_FALLBACK", "AI_TEXT_FALLBACK_AUTHORIZED", authorized], true,
+            candidate with { ActualMode = "text", FallbackReason = "AI_IMAGE_INPUT_UNSUPPORTED" }, null, true);
+        Check(fallback.States[3] == "Done");
+
+        var noCandidate = ReviewerAiProgress.Project("COMPLETED", ["AI_DONE_COMBINED", authorized], true, null, null, true);
+        Check(noCandidate.States[3] == "Failed" && noCandidate.States[4] == "Failed");
+        var wrongMode = ReviewerAiProgress.Project("COMPLETED", ["AI_DONE_IMAGE", authorized], true, candidate, null, true);
+        Check(wrongMode.States[3] == "Failed");
+        var skipped = ReviewerAiProgress.Project("PENDING_REVIEW", [], true, null, null, false);
+        Check(skipped.States.Values.All(state => state == "Todo"));
+        var consentOnly = ReviewerAiProgress.Project("AI_PARSING", ["AI_CONSENTED"], false, null, null, true);
+        Check(consentOnly.States[2] == "Running" && consentOnly.States[3] == "Waiting");
+
+        foreach (var code in new[] { "AI_INVALID_JSON", "AI_SOURCE_CONFLICT", "AI_CANDIDATE_SAVE_FAILED", "AI_API_ERROR" })
+        {
+            var failed = ReviewerAiProgress.Project("EXCEPTION", [code, "AI_DONE_COMBINED", authorized], true, candidate, null, true);
+            Check(failed.States[3] == "Failed" && failed.States[4] == (code == "AI_API_ERROR" ? "Todo" : "Failed"));
+        }
+        var parsing = ReviewerAiProgress.Project("AI_PARSING", [authorized], true, null, "image", true);
+        Check(parsing.States[2] == "Done" && parsing.States[3] == "Running");
+        var running = ReviewerAiProgress.Project("AI_PARSING", ["AI_SCHEMA_VALIDATING", authorized], true, null, null, true);
+        Check(running.States[3] == "Running" && running.States[4] == "Running");
+        var queued = ReviewerAiProgress.Project("AI_QUEUED", ["AI_QUEUED"], false, null, null, true);
+        Check(queued.States[2] == "Running" && queued.States[3] == "Waiting");
         return Task.CompletedTask;
     }
 
