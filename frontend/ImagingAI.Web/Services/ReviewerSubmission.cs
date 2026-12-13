@@ -44,7 +44,8 @@ internal sealed class ReviewerSubmission
     public void ClearError() => Error = null;
 
     public static bool UsesWorkflow(CaseReviewDetail detail) => detail.AggregateSummaryPending ||
-        detail.Observations.Count > 0 || detail.ImportantResults.Any(item => item.ProjectionOnly || item.Rejected) ||
+        detail.Observations.Count > 0 || detail.ImportantResults.Count > 0 ||
+        !string.IsNullOrWhiteSpace(Summary(detail)) || !string.IsNullOrWhiteSpace(detail.Comment) ||
         detail.RequiredFields.Any(field => field.Key == "case_summary" &&
             field.Hint is "GPT 待人工確認" or "僅供草稿覆核，來源證據不足");
 
@@ -63,7 +64,7 @@ internal sealed class ReviewerSubmission
     {
         var reasons = new List<string>();
         if (_reloadRequired) reasons.Add(DraftVersionInvalid);
-        if (detail.DraftSourceConflict) reasons.Add("既有草稿來源無法核對，原草稿已保留，請先人工處理。");
+        if (detail.DraftSourceConflict) reasons.Add("既有草稿來源無法核對，原草稿已保留。請依目前資料重新覆核並儲存草稿，再送出審核。");
         if (!detail.RequiredFields.Any(field => field.Key == "study_number" && !string.IsNullOrWhiteSpace(field.Value)))
             reasons.Add(StudyNumberRequired);
 
@@ -77,7 +78,7 @@ internal sealed class ReviewerSubmission
             (item.MeasurementKey is null || !conflictKeys.Contains(item.MeasurementKey))).ToArray();
         var missingEvidence = results.Count(item => NeedsEvidenceReview(item) && !item.EvidenceReviewed);
         if (missingEvidence > 0)
-            reasons.Add($"有 {missingEvidence} 筆重要結果須在修正模式核對完整來源。");
+            reasons.Add($"有 {missingEvidence} 筆重要結果須核對原文後勾選確認。");
 
         var workflow = formal && RequiresWorkflow(detail);
         var unconfirmedResults = results.Count(item => !item.Confirmed);
@@ -92,12 +93,31 @@ internal sealed class ReviewerSubmission
         if (workflow && detail.ReviewedSummary != Summary(detail))
             reasons.Add("請明確核對摘要／結論，留空時也須確認。");
         if (workflow && detail.ReviewDraftVerified && !NeedsVerification &&
-            detail.DecisionApprovalBlock is { } approvalBlock && !HasUnsavedChanges(detail))
-            reasons.AddRange(approvalBlock.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(reason => !reasons.Contains(reason)));
+            !HasUnsavedChanges(detail))
+        {
+            if (detail.ApprovalBlocks.Count > 0)
+                reasons.AddRange(detail.ApprovalBlocks.Select(block => BlockMessage(detail, block)));
+            else if (detail.DecisionApprovalBlock is { } approvalBlock)
+                reasons.AddRange(approvalBlock.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(reason => !reasons.Contains(reason)));
+        }
 
         return reasons;
     }
+
+    private static string BlockMessage(CaseReviewDetail detail, ReviewApprovalBlock block)
+    {
+        if (block.FieldKey == "importantResults" && block.RowKey is { } key)
+        {
+            var position = detail.ImportantResults.FindIndex(item => item.Key == key);
+            if (position >= 0) return $"重要結果第 {position + 1} 筆｜{block.Message}";
+        }
+        return block.Message;
+    }
+
+    private static string FailureMessage(CaseReviewDetail detail, OperationResult result) =>
+        result.ApprovalBlocks.Count == 0 ? result.Message :
+            string.Join('\n', result.ApprovalBlocks.Select(block => BlockMessage(detail, block)));
 
     public async Task<OperationResult?> RunAsync(CaseReviewDetail detail, bool submit,
         Func<CaseReviewDetail, CancellationToken, Task<OperationResult>> save,
@@ -107,7 +127,7 @@ internal sealed class ReviewerSubmission
     {
         if (IsBusy || detail.Status != CaseStatus.PendingReview) return null;
         Error = null;
-        if (_reloadRequired || detail.DraftSourceConflict || submit && GetBlockers(detail, formal: true).Count > 0)
+        if (_reloadRequired || submit && GetBlockers(detail, formal: true).Count > 0)
             return OperationResult.Fail("請先處理畫面列出的覆核條件。");
 
         void SetProgress(string value)
@@ -118,14 +138,14 @@ internal sealed class ReviewerSubmission
 
         try
         {
-            var requiresWorkflow = RequiresWorkflow(detail);
+            var requiresWorkflow = detail.DraftSourceConflict || RequiresWorkflow(detail);
             var saveMessage = "已驗證覆核草稿。";
             if (_pendingDraft is null && (!submit || HasUnsavedChanges(detail) || requiresWorkflow && !detail.ReviewDraftVerified))
             {
                 var edits = CaptureEdits(detail, requiresWorkflow);
                 SetProgress(Saving);
                 var result = await save(detail, token);
-                if (!result.Succeeded) return Fail(result.Message);
+                if (!result.Succeeded) return Fail(FailureMessage(detail, result));
                 if (result.DraftVersion is not { } version || (long)version != (long)detail.Version + 1)
                 {
                     _reloadRequired = true;
@@ -169,7 +189,7 @@ internal sealed class ReviewerSubmission
             token.ThrowIfCancellationRequested();
             SetProgress(Submitting);
             var approved = await send(detail, token);
-            if (!approved.Succeeded) return Fail(approved.Message);
+            if (!approved.Succeeded) return Fail(FailureMessage(detail, approved));
             detail.Status = CaseStatus.Completed;
             return approved;
         }

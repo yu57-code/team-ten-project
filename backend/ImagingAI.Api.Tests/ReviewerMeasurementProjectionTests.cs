@@ -8,6 +8,9 @@ internal static class ReviewerMeasurementProjectionTests
     internal static void Register(Action<string, Func<Task>> test)
     {
         test("Cardiac preview binds cells to real rows, deduplicates reliable AI evidence and isolates conflicts", Projection);
+        test("Case 59 resumes Vital Signs after a verified unit continuation and approves the sourced readings", SplitRespiratoryUnit);
+        test("Case 61 table geometry preserves OCR anchors across scales and rejects ambiguous evidence", TableGeometry);
+        test("Case 60 six measurements, eight pressure rows and legacy draft evidence stay compatible", LegacyTableDraft);
         test("Phase 5.3-A preview cannot write clinical results or produce approval output", WriteIsolation);
         test("Phase 5.3-A.1 restores draft-only summaries and findings without changing approval safety", DraftOnlySummary);
         test("Case 60 accepts independently verified Pressure Summary corrections in clinical and FHIR output", async () =>
@@ -19,6 +22,284 @@ internal static class ReviewerMeasurementProjectionTests
                 throw;
             }
         });
+    }
+
+    private static Task SplitRespiratoryUnit()
+    {
+        var blocks = new List<ReviewOcrSourceDto>();
+        Add("vital", "title", "Vital Signs", [187, 960, 387, 1007]);
+        Add("time-header", "header", "Time", [207, 1008, 279, 1041]);
+        Add("spo2-header", "header", "SpO2", [323, 1007, 404, 1044]);
+        Add("hr-header", "header", "HR", [433, 1008, 480, 1039]);
+        Add("bp-header", "header", "BP", [558, 1008, 604, 1040]);
+        Add("co2-header", "header", "Exp CO2", [820, 1008, 943, 1043]);
+        Add("rr-header", "header", "RR", [965, 1008, 1015, 1040]);
+        Add("temp-header", "header", "Temp (°C)", [1062, 1007, 1191, 1044]);
+        Add("spo2-unit", "unit", "(%)", [343, 1037, 389, 1071]);
+        Add("hr-unit", "unit", "(BPM)", [421, 1036, 494, 1072]);
+        Add("bp-unit", "unit", "(mmHg)", [536, 1038, 625, 1071]);
+        Add("rr-unit", "unit", "(per", [964, 1037, 1018, 1072]);
+        Add("rr-suffix", "unit-tail", "min)", [965, 1058, 1018, 1090]);
+        Add("time", "reading", "17:58", [209, 1091, 283, 1120]);
+        Add("spo2", "reading", "96", [372, 1089, 413, 1122]);
+        Add("hr", "reading", "71", [460, 1090, 499, 1120]);
+        Add("bp", "reading", "144/70/95", [529, 1093, 652, 1118]);
+        Add("pressure", "pressure", "Pressure Summary (mmHg)", [188, 1151, 689, 1198]);
+
+        var expected = new[] { ("SpO2", "96", "%", "spo2"), ("HR", "71", "BPM", "hr"), ("BP", "144/70/95", "mmHg", "bp") };
+        var attempt = Guid.NewGuid();
+        var current = Project(blocks);
+        Check(current.Observations.Count == 3 && current.ImportantResults.Count == 3);
+        foreach (var (item, value, unit, id) in expected)
+        {
+            var row = current.Observations.Single(row => row.Item == item);
+            Check(row.Value == value && row.Unit == unit && !row.Confirmed && row.SourceLineKey == "reading");
+            Check(current.OcrSources[row.Key!].Blocks.Select(block => block.BlockId)
+                .SequenceEqual([id, id + "-header", id + "-unit", "time"]));
+            var finding = current.ImportantResults.Single(result => result.MeasurementKey == row.MeasurementKey);
+            Check(current.OcrSources[finding.Key].Blocks.Single().BlockId == id);
+        }
+
+        var unknown = Project(Replace("rr-suffix", block => block with { Text = "See note" }));
+        Check(unknown.Observations.Count == 0 && unknown.ImportantResults.All(item => item.MeasurementKey is null));
+        Check(Project(Replace("rr-unit", block => block with { Text = "(BPM)" })).Observations.Count == 0);
+        // Same header column, but the boxes barely touch horizontally.
+        Check(Project(Replace("rr-suffix", block => block with { Bbox = [1017, 1058, 1070, 1090] })).Observations.Count == 0);
+        Check(Project([.. blocks, new(1, "unexpected-cell", [206, 1058, 286, 1090], "unit-tail")
+            { Text = "See note" }]).Observations.Count == 0);
+
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        foreach (var finding in unknown.ImportantResults)
+        {
+            finding.Confirmed = true;
+            finding.EvidenceReviewed = true;
+            finding.ReviewedTitle = finding.Title;
+        }
+        var legacy = OcrReviewService.CreateReviewerDraft(unknown, unknown, 42, 7, current.Version, fullDraft: true);
+        var legacyJson = JsonSerializer.Serialize(legacy, json);
+        Check(!OcrReviewService.TryApplyReviewerDraft(current, 42, 7, current.Version, legacyJson));
+        Check(!current.ReviewDraftVerified && current.Observations.All(row => !row.Confirmed) &&
+            current.ImportantResults.All(row => !row.Confirmed && !row.EvidenceReviewed && row.ReviewedTitle is null));
+        current.DraftSourceConflict = true;
+        Check(OcrReviewService.ReviewerProjectionWriteBlock(current, submitting: true) is not null);
+
+        var submitted = JsonSerializer.Deserialize<CaseReviewDetailDto>(JsonSerializer.Serialize(current, json), json)!;
+        foreach (var row in submitted.Observations)
+        {
+            row.Confirmed = true;
+            row.ReviewedValue = row.Value;
+            var finding = submitted.ImportantResults.Single(item => item.MeasurementKey == row.MeasurementKey);
+            finding.Title = finding.ReviewedTitle = ReviewerDecisionPolicy.MeasurementText(row);
+            finding.Confirmed = true;
+        }
+        submitted.ReviewedSummary = "";
+        Check(OcrReviewService.CanApplyReviewerEdits(current, submitted));
+        var draft = OcrReviewService.CreateReviewerDraft(current, submitted, 42, 7, current.Version + 1, fullDraft: true);
+        var draftJson = JsonSerializer.Serialize(draft, json);
+        current = Project(blocks);
+        current.Version = draft.Version;
+        Check(legacy.Version + 1 == draft.Version && JsonSerializer.Serialize(legacy, json) == legacyJson);
+        Check(!OcrReviewService.TryApplyReviewerDraft(current, 42, 7, current.Version, legacyJson));
+        Check(OcrReviewService.TryApplyReviewerDraft(current, 42, 7, current.Version, draftJson) &&
+            current.ReviewDraftVerified && !current.DraftSourceConflict);
+        submitted.Version = draft.Version;
+        submitted.DraftSourceConflict = false;
+        Check(ReviewerDecisionPolicy.ValidateApproval(current, submitted, out var approval) is null &&
+            approval is { Observations.Count: 3, Results.Count: 3 });
+        var report = new ClinicalReport { ReportId = 42 };
+        Check(OcrReviewService.TryApplyApprovedObservations(report, current.Observations, approval!, out var reviewed));
+        OcrReviewService.ApplyEditsToEntities(report, submitted, 7, true, current, approval);
+        var (structured, fhir) = OcrReviewService.BuildReviewerApprovalOutput(report, current, submitted, reviewed, approval)!.Value;
+        using var snapshot = JsonDocument.Parse(structured);
+        Check(snapshot.RootElement.GetProperty("importantResults").GetArrayLength() == 3);
+        using var bundle = JsonDocument.Parse(fhir);
+        Check(bundle.RootElement.GetProperty("entry").EnumerateArray().Count(entry =>
+            entry.GetProperty("resource").GetProperty("resourceType").GetString() == "Observation") == 3);
+        return Task.CompletedTask;
+
+        IEnumerable<ReviewOcrSourceDto> Replace(string id, Func<ReviewOcrSourceDto, ReviewOcrSourceDto> edit) =>
+            blocks.Select(block => block.BlockId == id ? edit(block) : block);
+
+        CaseReviewDetailDto Project(IEnumerable<ReviewOcrSourceDto> input)
+        {
+            var detail = Detail(attempt);
+            detail.RequiredFields.Single(field => field.Key == "case_summary").Value = "";
+            var index = Index(detail, input);
+            var projection = OcrReviewService.ProjectOcrMeasurements(detail, index)!;
+            var findings = expected.Select((row, n) => new AiFindingCandidate($"{row.Item1}: {row.Item2} {row.Item3}",
+                new([new($"T{49 + n}", 1, row.Item4, false)], []))).ToArray();
+            OcrReviewService.ProjectAiCandidate(detail, new(null, new(null, null), [], findings, true), index, projection);
+            foreach (var item in detail.ImportantResults) item.OriginalTitle = item.Title;
+            foreach (var row in detail.Observations) row.OriginalValue = row.Value;
+            return detail;
+        }
+
+        void Add(string id, string line, string text, int[] bbox) => blocks.Add(new(1, id, bbox, line) { Text = text });
+    }
+
+    private static Task TableGeometry()
+    {
+        foreach (var scale in new[] { 0.75, 1.0, 2.5 })
+        {
+            var blocks = TableFixture(compact: true, scale);
+            var detail = Detail();
+            var index = Index(detail, blocks);
+            var projection = OcrReviewService.ProjectOcrMeasurements(detail, index)!;
+            Check(projection.HasCardiacLayout && projection.Local.Count == 3);
+            Check(projection.PressureRowsComplete && projection.PressureRows.Count == 8);
+            Check(projection.PressureRows[1].Time.Text == projection.PressureRows[2].Time.Text &&
+                projection.PressureRows[1].Site!.Text != projection.PressureRows[2].Site!.Text &&
+                projection.PressureRows[2].Mean!.Text == "96");
+            foreach (var (item, value, unit, cell) in new[]
+            {
+                ("SpO2", "96", "%", 1), ("HR", "71", "BPM", 2), ("BP", "144/70/95", "mmHg", 3)
+            })
+            {
+                var row = detail.Observations.Single(row => row.Item == item);
+                Check(row.Value == value && row.Unit == unit && !row.Confirmed && row.SourcePage == 1);
+                var evidence = detail.OcrSources[row.Key!].Blocks;
+                Check(evidence.Select(block => block.BlockId).SequenceEqual(
+                    [$"value-{cell}", $"header-{cell}", $"unit-{cell}", "value-0"]));
+                Check(evidence[0] == blocks.Single(block => block.BlockId == $"value-{cell}"));
+            }
+
+            var candidate = new AiReviewCandidate(null, new(null, null),
+            [
+                new("BP", "143/70/95", "mmHg", Ref("value-3")),
+                new("HR", "71", "BPM", Ref("header-2")),
+                new("HR", "71", "BPM", Ref("value-2", "pressure-0-0")),
+                new("HR", "71", "BPM", Ref("unknown")),
+                new("HR", "71", "BPM", new([new("P1", 1, null, true)], []))
+            ], [], true);
+            OcrReviewService.ProjectAiCandidate(detail, candidate, index, projection);
+            Check(detail.Observations.Count == 4 && detail.Observations.All(row => !row.Confirmed));
+            Check(detail.Observations.Single(row => row.Value == "143/70/95").MeasurementKey ==
+                detail.Observations.Single(row => row.Value == "144/70/95").MeasurementKey);
+            Check(detail.AiSuggestions.Count == 4);
+        }
+
+        var original = TableFixture(compact: true, scale: 1);
+        var missingHeader = ProjectWithout("header-3");
+        Check(!missingHeader.HasCardiacLayout && missingHeader.Local.Count == 0 &&
+            missingHeader.PressureRowsComplete && missingHeader.PressureRows.Count == 8);
+        var missingCells = ProjectWithout("unit-1", "value-2", "pressure-4-3");
+        Check(missingCells.Local.Single().Item == "BP" && !missingCells.PressureRowsComplete &&
+            missingCells.PressureRows.Count == 7);
+        var missingPressureHeader = ProjectWithout("pressure-header-2");
+        Check(missingPressureHeader.Local.Count == 3 && missingPressureHeader.PressureRows.Count == 0);
+        return Task.CompletedTask;
+
+        ReviewerMeasurementProjection ProjectWithout(params string[] excluded)
+        {
+            var detail = Detail();
+            return OcrReviewService.ProjectOcrMeasurements(detail, Index(detail,
+                original.Where(block => !excluded.Contains(block.BlockId))))!;
+        }
+
+        static AiCandidateEvidence Ref(params string[] ids) =>
+            new(ids.Select(id => new AiEvidenceLocation("T-" + id, 1, id, false)).ToArray(), []);
+    }
+
+    private static Task LegacyTableDraft()
+    {
+        var blocks = TableFixture(compact: false, scale: 1);
+        var detail = Detail();
+        var legacy = Detail(detail.OcrAttemptId);
+        // Construct the pre-change evidence ordering and keys independently of the new projection.
+        foreach (var (item, value, unit, ids) in new (string, string, string, string[])[]
+        {
+            ("Height", "170", "cm", ["body-0-1", "body-0-0"]),
+            ("Weight", "72", "kg", ["body-1-1", "body-1-0"]),
+            ("BSA", "1.85", "m²", ["body-2-1", "body-2-0"]),
+            ("SpO2", "96", "%", ["value-1", "header-1", "unit-1", "value-0"]),
+            ("HR", "71", "BPM", ["value-2", "header-2", "unit-2", "value-0"]),
+            ("BP", "144/70/95", "mmHg", ["value-3", "header-3", "unit-3", "value-0"])
+        })
+        {
+            var evidence = ids.Select(id => blocks.Single(block => block.BlockId == id)).ToArray();
+            var key = $"measurement:{legacy.OcrAttemptId:N}:1:{ids[0]}:{item.ToUpperInvariant()}";
+            legacy.Observations.Add(new()
+            {
+                Key = key, MeasurementKey = key, Item = item, Unit = unit, Value = value, OriginalValue = value,
+                SourcePage = 1, SourceLineKey = evidence[0].LineKey, ProjectionOnly = true,
+                Confirmed = true, ReviewedValue = value
+            });
+            legacy.OcrSources[key] = new([1], evidence);
+        }
+        var projection = OcrReviewService.ProjectOcrMeasurements(detail, Index(detail, blocks))!;
+        Check(projection.Local.Count == 6 && projection.PressureRowsComplete && projection.PressureRows.Count == 8);
+        Check(projection.CompareAggregate("HR range 61–75 BPM", []).Blocks.Length == 32);
+        foreach (var row in detail.Observations) row.OriginalValue = row.Value;
+        legacy.ReviewedSummary = ReviewerDecisionPolicy.Summary(legacy);
+        var draft = OcrReviewService.CreateReviewerDraft(legacy, legacy, 60, 7, detail.Version, fullDraft: true);
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        Check(!OcrReviewService.TryApplyReviewerDraft(detail, 60, 7, detail.Version,
+            JsonSerializer.Serialize(draft with { PublicationVersion = "different" }, json)));
+        Check(!OcrReviewService.TryApplyReviewerDraft(detail, 60, 7, detail.Version,
+            JsonSerializer.Serialize(draft with { OcrAttemptId = Guid.NewGuid() }, json)));
+        Check(!OcrReviewService.TryApplyReviewerDraft(detail, 60, 7, detail.Version,
+            JsonSerializer.Serialize(draft with { FieldSourceVersion = "different" }, json)));
+        Check(detail.Observations.All(row => !row.Confirmed));
+        Check(OcrReviewService.TryApplyReviewerDraft(detail, 60, 7, detail.Version, JsonSerializer.Serialize(draft, json)));
+        Check(detail.Observations.All(row => row.Confirmed && row.ReviewedValue == row.OriginalValue));
+        return Task.CompletedTask;
+    }
+
+    private static ReviewerOcrSourceIndex Index(CaseReviewDetailDto detail, IEnumerable<ReviewOcrSourceDto> blocks) =>
+        new(detail.PublicationVersion!, detail.OcrAttemptId, blocks.ToDictionary(block => (block.Page, block.BlockId)));
+
+    private static List<ReviewOcrSourceDto> TableFixture(bool compact, double scale)
+    {
+        var blocks = new List<ReviewOcrSourceDto>();
+        if (!compact)
+        {
+            AddRow("body-0", "body0", 16, [10, 100], ["Height", "170 cm"]);
+            AddRow("body-1", "body1", 36, [10, 100], ["Weight", "72 kg"]);
+            AddRow("body-2", "body2", 56, [10, 100], ["BSA", "1.85 m²"]);
+        }
+        Add("vital", "title", 64, 392, 71, 19, "Vital Signs");
+        var headerY = compact ? 411 : 423;
+        Add("header-0", "header", 70, headerY, 28, 15, "Time");
+        Add("header-1", "header", 110, headerY, 32, 15, "SpO2");
+        Add("header-2", "header", 148, headerY + 1, 22, 14, "HR");
+        Add("header-3", compact ? "title" : "header", 191, headerY - 1, 20, 16, "BP");
+        Add("header-4", "header", 231, headerY, 47, 14, "Insp CO2");
+        Add("unit-1", compact ? "header" : "units", 116, headerY + (compact ? 11 : 20), 21, 17, "(%)");
+        Add("unit-2", compact ? "header" : "units", 145, headerY + (compact ? 12 : 20), 28, 15, "(BPM)");
+        Add("unit-3", compact ? "header" : "units", 184, headerY + (compact ? 12 : 20), 35, 15, "(mmHg)");
+        var valueY = compact ? 444 : 466;
+        Add("value-0", "value", 70, valueY, 30, 15, "17:58");
+        Add("value-1", "value", 128, valueY + 1, 16, 13, "96");
+        Add("value-2", "value", 157, valueY + 1, 17, 13, "71");
+        Add("value-3", "value", 182, valueY + 2, 45, 11, "144/70/95");
+        var pressureY = compact ? 472 : 500;
+        Add("pressure", "pressure", 65, pressureY, 173, 17, "Pressure Summary (mmHg)");
+        int[] x = [79, 159, 234, 281, 357, 525];
+        AddRow("pressure-header", "pressure-header", pressureY + 29, x, ["Time", "Site", "Sys", "Dias", "Mean", "HR"]);
+        Add("pressure-bpm", "pressure-header-units", 525, pressureY + 41, 25, 12, "(BPM)");
+        string[][] rows =
+        [
+            ["18:04", "RRA", "159", "69", "95", "69"],
+            ["18:06", "AO", "131", "66", "84", "66"],
+            ["18:06", compact ? "LV" : "AO", "134", "65", "96", "61"],
+            ["18:20", "AO", "142", "65", "65", "71"],
+            ["18:31", "AO", "124", "67", "91", "66"],
+            ["18:33", "AO", "145", "66", "99", "72"],
+            ["18:37", "AO", "135", "64", "94", "73"],
+            ["18:40", "AO", "126", "65", "92", "75"]
+        ];
+        for (var i = 0; i < rows.Length; i++) AddRow($"pressure-{i}", $"pressure-{i}", pressureY + 56 + i * 15, x, rows[i]);
+        Add("supplies", "supplies", 65, pressureY + 180, 150, 17, "Supplies Summary");
+        AddRow("supplies-row", "supplies-row", pressureY + 204, x, ["18:45", "Sheath", "999", "999", "999", "999"]);
+        return blocks;
+
+        void AddRow(string id, string line, int y, int[] columns, string[] values)
+        {
+            for (var i = 0; i < values.Length; i++) Add($"{id}-{i}", line, columns[i], y, 28, 13, values[i]);
+        }
+        void Add(string id, string line, int x, int y, int width, int height, string text) =>
+            blocks.Add(new(1, id, [Scaled(x), Scaled(y), Scaled(x + width), Scaled(y + height)], line) { Text = text });
+        int Scaled(int value) => (int)Math.Round(value * scale);
     }
 
     private static Task CorrectPressureSummary()
@@ -286,9 +567,9 @@ internal static class ReviewerMeasurementProjectionTests
             detail.RequiredFields.Single(field => field.Key == "case_summary");
     }
 
-    private static CaseReviewDetailDto Detail() => new()
+    private static CaseReviewDetailDto Detail(Guid? attempt = null) => new()
     {
-        CaseId = "42", MaskedMrn = "synthetic", PublicationVersion = "verified", FieldSourceVersion = "fields", OcrAttemptId = Guid.NewGuid(),
+        CaseId = "42", MaskedMrn = "synthetic", PublicationVersion = "verified", FieldSourceVersion = "fields", OcrAttemptId = attempt ?? Guid.NewGuid(),
         Pages = [new(1, [])], RequiredFields = [new() { Key = "reportType", Label = "報告類型" },
             new() { Key = "case_summary", Label = "摘要", Value = "Original OCR conclusion" }]
     };

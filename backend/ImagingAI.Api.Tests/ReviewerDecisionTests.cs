@@ -16,6 +16,11 @@ internal static class ReviewerDecisionTests
     internal static void Register(Action<string, Func<Task>> test, string[] args)
     {
         test("Reviewer v2 draft preserves decisions, validates identity and isolates rejected values", DecisionRoundTrip);
+        test("Non-cardiac corrected findings use OCR evidence and expose precise source blockers", NonCardiacEvidence);
+        test("Integrated cardiac summary combines sourced claims and verifies the explicit conclusion separately", IntegratedCardiacSummary);
+        test("Integrated non-cardiac summary verifies an OCR measurement without a projected Observation", IntegratedOtherSummary);
+        test("Integrated summary blocks altered clinical meaning, rejected aliases and stale source evidence", IntegratedSummarySafety);
+        test("Integrated summary reloads a versioned draft and rejects ambiguous raw measurements", IntegratedSummaryDraft);
         if (args.Contains("--phase53bc-isolated", StringComparer.Ordinal))
             test("Isolated PostgreSQL reviewer draft, rollback, concurrent submit, and accepted-only FHIR", async () =>
             {
@@ -26,6 +31,155 @@ internal static class ReviewerDecisionTests
                     throw;
                 }
             });
+    }
+
+    private const string CardiacSummary = "Coronary angiography identified 80% left anterior descending artery stenosis, and after PCI, residual LAD stenosis was 10%. SYNTAX score was 22.";
+    private const string CardiacConclusion = "Residual LAD stenosis was 10% after PCI.";
+
+    private static Task IntegratedCardiacSummary()
+    {
+        var detail = SummaryFixture("心導管檢查報告", CardiacSummary, CardiacConclusion,
+            "Findings: Coronary angiography found 80% LAD stenosis.",
+            "Results: SYNTAX score: 22.",
+            "Procedural outcome: Residual LAD stenosis was 10% after PCI.",
+            "Conclusion: Residual LAD stenosis was 10% after PCI.");
+        Check(ReviewerDecisionPolicy.Summary(detail) == $"【GPT 摘要】{CardiacSummary}\n【原報告結論】{CardiacConclusion}",
+            "mock candidate labels must remain in the display");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approved).Count == 0 &&
+            approved is { Observations.Count: 0, Results.Count: 0 }, "integrated paragraph failed or created an unapproved row");
+
+        var report = new ClinicalReport { ReportId = 42 };
+        Check(OcrReviewService.TryApplyApprovedObservations(report, detail.Observations, approved!, out var rows),
+            "summary-only approval could not stage observations");
+        OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approved);
+        var output = OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, rows, approved);
+        Check(output is not null, "approved integrated summary did not produce local FHIR");
+        using var fhir = JsonDocument.Parse(output!.Value.Fhir);
+        Check(fhir.RootElement.GetProperty("entry").EnumerateArray().All(entry =>
+            entry.GetProperty("resource").GetProperty("resourceType").GetString() != "Observation"),
+            "raw summary source became a standalone FHIR Observation");
+        Check(output.Value.Structured.Contains("SYNTAX score was 22", StringComparison.Ordinal) &&
+            output.Value.Fhir.Contains("SYNTAX score was 22", StringComparison.Ordinal),
+            "approved summary was omitted from structured and FHIR output");
+
+        EditSummary(detail, $"【GPT 摘要】{CardiacSummary}\n【原報告結論】SYNTAX score was 22.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "conclusion_claim_unverified", FieldKey: "case_summary" }, "findings were accepted as the explicit conclusion");
+        return Task.CompletedTask;
+    }
+
+    private static Task IntegratedOtherSummary()
+    {
+        var detail = SummaryFixture("心臟超音波報告", "左心室射出分率為 58%。", null,
+            "Findings: LVEF: 58%.", "Summary: LVEF was 58%.");
+        Check(detail.Observations.Count == 0 && ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Count == 0,
+            "sourced non-cardiac summary with null conclusion should pass");
+        EditSummary(detail, "【GPT 摘要】左心室射出分率為 58%。\n【原報告結論】LVEF was 58%.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "conclusion_claim_unverified",
+            "a Summary heading was accepted as a Conclusion");
+        Field(detail, "case_summary").Value = "【GPT 摘要】LVEF: 58%.";
+        Check(!ReviewerDecisionPolicy.ValidDraft(detail), "stale confirmation survived summary edit");
+        detail.ReviewedSummary = null;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_unconfirmed",
+            "edited summary did not require new confirmation");
+        return Task.CompletedTask;
+    }
+
+    private static Task IntegratedSummarySafety()
+    {
+        var detail = SummaryFixture("心導管檢查報告", CardiacSummary, null,
+            "Findings: Coronary angiography found 80% LAD stenosis.",
+            "Procedural outcome: Residual LAD stenosis was 10% after PCI.",
+            "Results: SYNTAX score: 22.");
+        foreach (var claim in new[]
+        {
+            "Coronary angiography identified 90% LAD stenosis.",
+            "Coronary angiography identified 80% RCA stenosis.",
+            "Coronary angiography identified 80 mm LAD stenosis.",
+            "Coronary angiography found no LAD stenosis.",
+            "Residual LAD stenosis was 10% before PCI.",
+            "Residual LAD stenosis was 80% after PCI.",
+            "Coronary angiography identified 80% LAD stenosis, and heart failure was diagnosed.",
+            "【自行標籤】SYNTAX score was 22."
+        })
+        {
+            EditSummary(detail, $"【GPT 摘要】{claim}");
+            Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+                { Code: "summary_claim_unverified", FieldKey: "case_summary" }, $"unsupported claim passed: {claim}");
+        }
+        detail.ImportantResults.Add(new()
+        {
+            Key = "rejected", Source = "synthetic", SourcePage = 1, SourceLineKey = "line-0",
+            Title = "Coronary angiography found 80% LAD stenosis.", Rejected = true
+        });
+        EditSummary(detail, "【GPT 摘要】Coronary angiography identified 80% left anterior descending artery stenosis.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Message.Contains("不採用"),
+            "rejected finding alias passed");
+        detail.ImportantResults.Clear();
+        EditSummary(detail, "【GPT 摘要】SYNTAX score was 22.");
+        detail.SummaryEvidence = new ReviewerOcrSourceIndex("different-publication", detail.OcrAttemptId, new Dictionary<(int, string), ReviewOcrSourceDto>
+        {
+            [(1, "b2")] = new(1, "b2", [0, 40, 300, 52], "line-2") { Text = "Results: SYNTAX score: 22." }
+        });
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "stale publication evidence passed");
+        return Task.CompletedTask;
+    }
+
+    private static Task IntegratedSummaryDraft()
+    {
+        var original = SummaryFixture("心臟超音波報告", "LVEF was 58%.", null, "Findings: LVEF: 58%.");
+        var submitted = Copy(original);
+        EditSummary(submitted, "【GPT 摘要】Left ventricular ejection fraction was 58%.");
+        var snapshot = OcrReviewService.CreateReviewerDraft(original, submitted, 42, 7, 1, fullDraft: true);
+        var reloaded = Copy(original);
+        reloaded.SummaryEvidence = original.SummaryEvidence;
+        Check(OcrReviewService.TryApplyReviewerDraft(reloaded, 42, 7, 1, JsonSerializer.Serialize(snapshot, Json)) &&
+            ReviewerDecisionPolicy.ApprovalBlocks(reloaded, reloaded, out _).Count == 0,
+            "saved summary edit failed against rebuilt server evidence");
+        var withoutServerEvidence = Copy(reloaded);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(withoutServerEvidence, withoutServerEvidence, out _).Single().Code ==
+            "summary_claim_unverified", "the serialized draft replaced server evidence");
+
+        var ambiguous = SummaryFixture("心臟超音波報告", "LVEF was 58%.", null,
+            "Findings: LVEF: 58%.", "Results: Left ventricular ejection fraction: 45%.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(ambiguous, ambiguous, out _).Single() is
+            { Code: "summary_claim_unverified", Message: var message } && message.Contains("多個可能的讀值"),
+            "a matching value was selected from ambiguous OCR evidence");
+        return Task.CompletedTask;
+    }
+
+    private static CaseReviewDetailDto SummaryFixture(string reportType, string summary, string? conclusion, params string[] lines)
+    {
+        var detail = new CaseReviewDetailDto
+        {
+            CaseId = "42", MaskedMrn = "synthetic", ReportType = reportType, ReviewDraftVerified = true,
+            OcrAttemptId = Guid.NewGuid(), PublicationVersion = "synthetic-publication",
+            RequiredFields = [new() { Key = "case_summary", Label = "摘要", Value = "" },
+                new() { Key = "reportType", Label = "報告類型", Value = reportType, Options = [reportType] }],
+            Pages = [new(1, lines.Select((line, i) => new ReviewDocLineDto(line, $"line-{i}")).ToArray())]
+        };
+        var blocks = lines.Select((text, i) => new ReviewOcrSourceDto(1, $"b{i}", [0, 20 * i, 500, 20 * i + 12], $"line-{i}")
+        {
+            Text = text
+        }).ToDictionary(block => (block.Page, block.BlockId));
+        var index = new ReviewerOcrSourceIndex(detail.PublicationVersion, detail.OcrAttemptId, blocks);
+        detail.SummaryEvidence = index;
+        var output = JsonSerializer.Deserialize<AiReportOutput>(JsonSerializer.Serialize(new
+        {
+            report_type = reportType, summary, conclusion, observations = Array.Empty<object>(),
+            key_findings = Array.Empty<object>(), requires_human_review = true
+        }))!;
+        var candidate = new AiReviewCandidateMapper().Map(output, new Dictionary<string, AiEvidenceLocation>());
+        OcrReviewService.ProjectAiCandidate(detail, candidate, index);
+        detail.ReviewedSummary = ReviewerDecisionPolicy.Summary(detail);
+        return detail;
+    }
+
+    private static void EditSummary(CaseReviewDetailDto detail, string value)
+    {
+        Field(detail, "case_summary").Value = value;
+        detail.ReviewedSummary = value;
     }
 
     private static Task DecisionRoundTrip()
@@ -59,6 +213,15 @@ internal static class ReviewerDecisionTests
         Check(!ReviewerDecisionPolicy.ValidDraft(forged), "confirmation survived a value edit");
         Check(ReviewerDecisionPolicy.ValidateApproval(reloaded, reloaded, out var approved) is null &&
             approved is not null && approved.Observations.Count == 1, "valid saved approval");
+        var rewritten = Copy(reloaded);
+        Field(rewritten, "case_summary").Value = "Pulse was 70 BPM.";
+        rewritten.ReviewedSummary = Field(rewritten, "case_summary").Value;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(rewritten, rewritten, out _).Count == 0,
+            "a faithful rewrite of the accepted value must not be blocked by a rejected value with the same name");
+        Field(rewritten, "case_summary").Value = "Pulse was 89 BPM.";
+        rewritten.ReviewedSummary = Field(rewritten, "case_summary").Value;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(rewritten, rewritten, out _).Single() is
+            { Code: "summary_claim_unverified", FieldKey: "case_summary" }, "alias reintroduced rejected value");
         var untraceable = Copy(reloaded);
         Field(untraceable, "case_summary").Value = "Pulse eighty-nine per minute";
         untraceable.ReviewedSummary = Field(untraceable, "case_summary").Value;
@@ -95,6 +258,35 @@ internal static class ReviewerDecisionTests
             !structured.Contains("Unused finding", StringComparison.Ordinal) && !fhirJson.Contains("Unused finding", StringComparison.Ordinal) &&
             observationCode.GetProperty("text").GetString() == "HR" && !observationCode.TryGetProperty("coding", out _),
             "clinical, snapshot or FHIR output mismatch");
+        return Task.CompletedTask;
+    }
+
+    private static Task NonCardiacEvidence()
+    {
+        var detail = new CaseReviewDetailDto
+        {
+            CaseId = "43", MaskedMrn = "synthetic",
+            ReportType = "胸部 X 光檢查報告", ReviewDraftVerified = true, ReviewedSummary = "右肺結節。",
+            RequiredFields = [new() { Key = "case_summary", Label = "摘要", Value = "右肺結節。" }],
+            Pages = [new(1, [new("右肺結節", "l1")])],
+            ImportantResults = [new()
+            {
+                Key = "finding", Title = "右肺結節。", OriginalTitle = "左肺結節", Source = "GPT",
+                ProjectionOnly = true, EvidenceReviewed = true, Confirmed = true, ReviewedTitle = "右肺結節。",
+                EvidenceNote = "來源需要核對", SourcePage = 1, SourceLineKey = "l1"
+            }]
+        };
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "source_missing", RowKey: "finding" }, "approval without source");
+        detail.OcrSources["finding"] = new([2], [new(2, "b1", [0, 0, 1, 1], "l1")]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "source_location_mismatch", RowKey: "finding" }, "approval against a different page");
+        detail.OcrSources["finding"] = new([1], [new(1, "b1", [0, 0, 1, 1], "l1")]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approved).Count == 0 &&
+            approved?.Results.Single().Title == "右肺結節。", "non-cardiac source-backed correction should pass");
+        detail.ImportantResults[0].Title = detail.ImportantResults[0].ReviewedTitle = "左肺結節。";
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single() is
+            { Code: "finding_claim_unverified", RowKey: "finding" }, "location change accepted without evidence");
         return Task.CompletedTask;
     }
 

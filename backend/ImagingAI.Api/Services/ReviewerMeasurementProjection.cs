@@ -13,7 +13,8 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
     }
 
     internal sealed record PressureRow(ReviewOcrSourceDto Time, ReviewOcrSourceDto Sys,
-        ReviewOcrSourceDto Dias, ReviewOcrSourceDto Hr);
+        ReviewOcrSourceDto Dias, ReviewOcrSourceDto Hr, ReviewOcrSourceDto? Site, ReviewOcrSourceDto? Mean,
+        ReviewOcrSourceDto Title);
 
     private sealed record Line(ReviewOcrSourceDto[] Blocks);
 
@@ -47,73 +48,126 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
     {
         foreach (var page in index.Blocks.GroupBy(block => block.Page).OrderBy(page => page.Key))
         {
-            var lines = Lines(page);
-            var vital = Array.FindIndex(lines, line => line.Blocks.Any(block => Label(block.Text) == "VITAL SIGNS"));
-            var pressure = Array.FindIndex(lines, line => line.Blocks.Any(block => Label(block.Text) is "PRESSURE SUMMARY (MMHG)" or "PRESSURE SUMMARY"));
-            if (vital < 0 || pressure <= vital) continue;
+            // Use geometry only inside named tables. Keep the original OCR line keys for
+            // evidence, existing draft bindings, and non-table measurements.
+            var titles = page.Where(block => Label(block.Text) is "VITAL SIGNS" or "PRESSURE SUMMARY (MMHG)" or "PRESSURE SUMMARY")
+                .OrderBy(CenterY).ToArray();
+            for (var i = 0; i < titles.Length; i++)
+            {
+                var title = titles[i];
+                var end = i + 1 < titles.Length ? CenterY(titles[i + 1]) : double.PositiveInfinity;
+                var lines = TableLines(page.Where(block => CenterY(block) > CenterY(title) && CenterY(block) < end));
+                if (Label(title.Text) == "VITAL SIGNS")
+                    ReadVitalRows(lines, title, page);
+                else
+                    ReadPressureRows(lines, title);
+            }
+        }
+    }
 
-            var header = Array.FindIndex(lines, vital + 1, pressure - vital - 1, line =>
-                Columns(line, "TIME", "SPO2", "HR", "BP") is not null);
-            if (header < 0 || Columns(lines[header], "TIME", "SPO2", "HR", "BP") is not { } columns) continue;
-            HasCardiacLayout = true;
-
-            foreach (var line in lines.Take(vital))
+    private void ReadVitalRows(Line[] lines, ReviewOcrSourceDto title, IEnumerable<ReviewOcrSourceDto> page)
+    {
+        if (lines.Length == 0 || Columns(lines[0], "TIME", "SPO2", "HR", "BP") is not { } columns) return;
+        if (!Local.Any(measurement => measurement.ValueBlock.Page == title.Page))
+        {
+            foreach (var line in Lines(page.Where(block => CenterY(block) < CenterY(title))))
             {
                 foreach (var (name, unit) in new[] { ("Height", "cm"), ("Weight", "kg"), ("BSA", "m²") })
                     if (ReadPair(line, name) is { } measurement && SameUnit(unit, measurement.Unit)) Local.Add(measurement);
             }
+        }
+        HasCardiacLayout = true;
 
-            var vitalColumns = new[] { ("SpO2", "%"), ("HR", "BPM"), ("BP", "mmHg") };
-            var unitsRow = Array.FindIndex(lines, header + 1, pressure - header - 1, line =>
-                vitalColumns.All(column => Cell(line, columns[Label(column.Item1)]) is { } cell && SameUnit(cell.Text, column.Item2)));
-            if (unitsRow >= 0)
+        if (lines.Length < 3 || Cell(lines[1], columns["TIME"]) is { } firstTime && Time.IsMatch(firstTime.Text)) return;
+        var units = lines[1];
+        var firstReading = IsRespiratoryUnitContinuation(lines[0], units, lines[2]) ? 3 : 2;
+        foreach (var line in lines.Skip(firstReading))
+        {
+            if (Cell(line, columns["TIME"]) is not { } time || !Time.IsMatch(time.Text)) break;
+            foreach (var (name, unit) in new[] { ("SpO2", "%"), ("HR", "BPM"), ("BP", "mmHg") })
             {
-                foreach (var line in lines[(unitsRow + 1)..pressure])
-                {
-                    if (Cell(line, columns["TIME"]) is not { } time || !Time.IsMatch(time.Text)) continue;
-                    foreach (var (name, unit) in vitalColumns)
-                    {
-                        var column = columns[Label(name)];
-                        var value = Cell(line, column);
-                        if (value is null || !(name == "BP" ? Number : Scalar).IsMatch(value.Text)) continue;
-                        var unitBlock = Cell(lines[unitsRow], column)!;
-                        Local.Add(new(name, value.Text, CleanUnit(unitBlock.Text), value, [column.Header, unitBlock, time, value]));
-                    }
-                }
+                var column = columns[Label(name)];
+                var unitBlock = Cell(units, column);
+                var value = Cell(line, column);
+                if (unitBlock is null || !SameUnit(unitBlock.Text, unit) || value is null ||
+                    !(name == "BP" ? Number : Scalar).IsMatch(value.Text)) continue;
+                Local.Add(new(name, value.Text, CleanUnit(unitBlock.Text), value, [column.Header, unitBlock, time, value]));
             }
-
-            ReadPressureRows(lines[(pressure + 1)..]);
         }
     }
 
-    private void ReadPressureRows(Line[] lines)
+    private static bool IsRespiratoryUnitContinuation(Line header, Line units, Line next)
     {
-        var header = Array.FindIndex(lines, line => Columns(line, "TIME", "SITE", "SYS", "DIAS", "HR") is not null);
-        if (header < 0 || Columns(lines[header], "TIME", "SITE", "SYS", "DIAS", "HR") is not { } columns)
+        if (next.Blocks is not [var suffix] ||
+            Columns(header, "RR") is not { } columns ||
+            Cell(units, columns["RR"]) is not { } prefix ||
+            Cell(next, columns["RR"]) != suffix ||
+            !string.Equals(prefix.Text.Trim(), "(per", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(suffix.Text.Trim(), "min)", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var overlap = Math.Min(prefix.Bbox[2], suffix.Bbox[2]) - Math.Max(prefix.Bbox[0], suffix.Bbox[0]);
+        var width = Math.Min(prefix.Bbox[2] - prefix.Bbox[0], suffix.Bbox[2] - suffix.Bbox[0]);
+        var height = Math.Min(prefix.Bbox[3] - prefix.Bbox[1], suffix.Bbox[3] - suffix.Bbox[1]);
+        return overlap >= width * 0.5 && CenterY(suffix) > CenterY(prefix) &&
+            suffix.Bbox[1] - prefix.Bbox[3] <= height * 0.5;
+    }
+
+    private void ReadPressureRows(Line[] lines, ReviewOcrSourceDto title)
+    {
+        if (lines.Length == 0 || Columns(lines[0], "TIME", "SITE", "SYS", "DIAS", "HR") is not { } columns)
         {
             PressureRowsComplete = false;
             return;
         }
 
+        var mean = Columns(lines[0], "MEAN")?.GetValueOrDefault("MEAN");
         var first = PressureRows.Count;
-        foreach (var line in lines.Skip(header + 1))
+        foreach (var line in lines.Skip(1))
         {
-            if (Cell(line, columns["TIME"]) is not { } time || !Time.IsMatch(time.Text))
-            {
-                if (PressureRows.Count > first) break;
-                continue;
-            }
+            var time = Cell(line, columns["TIME"]);
             var sys = NumericCell(line, columns["SYS"]);
             var dias = NumericCell(line, columns["DIAS"]);
             var hr = NumericCell(line, columns["HR"]);
-            if (sys is null || dias is null || hr is null)
+            if (time is null || !Time.IsMatch(time.Text))
             {
-                PressureRowsComplete = false;
+                // A second line of header units is allowed before the first reading.
+                if (sys is not null || dias is not null || hr is not null) PressureRowsComplete = false;
+                if (PressureRows.Count > first || !line.Blocks.All(block =>
+                    Label(block.Text) is "WAVE" or "DP/DT" || SameUnit(block.Text, "BPM") || SameUnit(block.Text, "mmHg"))) break;
                 continue;
             }
-            PressureRows.Add(new(time, sys, dias, hr));
+
+            var site = Cell(line, columns["SITE"]);
+            if (site is null || sys is null || dias is null || hr is null) PressureRowsComplete = false;
+            if (sys is null || dias is null || hr is null) continue;
+            PressureRows.Add(new(time, sys, dias, hr, site, mean is null ? null : NumericCell(line, mean), title));
         }
         if (PressureRows.Count == first) PressureRowsComplete = false;
+    }
+
+    private static double CenterY(ReviewOcrSourceDto block) => (block.Bbox[1] + block.Bbox[3]) / 2d;
+
+    private static Line[] TableLines(IEnumerable<ReviewOcrSourceDto> blocks)
+    {
+        var rows = new List<List<ReviewOcrSourceDto>>();
+        foreach (var block in blocks.OrderBy(CenterY).ThenBy(block => block.Bbox[0]))
+        {
+            var row = rows.LastOrDefault();
+            if (row is null || !SameTableLine(row[0], block))
+            {
+                row = [];
+                rows.Add(row);
+            }
+            row.Add(block);
+        }
+        return rows.Select(row => new Line(row.OrderBy(block => block.Bbox[0]).ToArray())).ToArray();
+    }
+
+    private static bool SameTableLine(ReviewOcrSourceDto anchor, ReviewOcrSourceDto block)
+    {
+        var height = Math.Min(anchor.Bbox[3] - anchor.Bbox[1], block.Bbox[3] - block.Bbox[1]);
+        var overlap = Math.Min(anchor.Bbox[3], block.Bbox[3]) - Math.Max(anchor.Bbox[1], block.Bbox[1]);
+        return overlap >= height * 0.5 && Math.Abs(CenterY(anchor) - CenterY(block)) <= height * 0.5;
     }
 
     public (string Note, ReviewOcrSourceDto[] Blocks) CompareAggregate(string claim, IReadOnlyList<ReviewOcrSourceDto> citations)
@@ -125,8 +179,8 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
 
         var values = PressureRows.SelectMany(row => new[] { row.Sys, row.Dias, row.Hr }).ToArray();
         var comparisonBlocks = values.Concat(PressureRows.Select(row => row.Time)).ToArray();
-        if (PressureRows.Select(row => row.Time.Page).Distinct().Skip(1).Any())
-            return ($"{insufficient}。報告有多頁壓力資料列，須先核對各表適用範圍。", comparisonBlocks);
+        if (PressureRows.Select(row => (row.Title.Page, row.Title.BlockId)).Distinct().Skip(1).Any())
+            return ($"{insufficient}。報告有多個壓力表格，須先核對各表適用範圍。", comparisonBlocks);
 
         var cited = citations.Select(block => (block.Page, block.BlockId)).ToHashSet();
         var covered = PressureRows.Count(row => (!bloodPressure ||
@@ -139,15 +193,19 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
             comparisonBlocks);
     }
 
-    internal bool SupportsPressureRanges(string claim, IReadOnlyList<ReviewOcrSourceDto> comparison)
+    internal bool HasCompletePressureEvidence(IReadOnlyList<ReviewOcrSourceDto> comparison)
     {
         if (!PressureRowsComplete || PressureRows.Count == 0 ||
-            PressureRows.Select(row => row.Time.Page).Distinct().Skip(1).Any()) return false;
+            PressureRows.Select(row => (row.Title.Page, row.Title.BlockId)).Distinct().Skip(1).Any()) return false;
 
         var blocks = comparison.Select(block => (block.Page, block.BlockId)).ToHashSet();
-        if (PressureRows.SelectMany(row => new[] { row.Time, row.Sys, row.Dias, row.Hr })
-            .Any(block => !blocks.Contains((block.Page, block.BlockId)))) return false;
+        return PressureRows.SelectMany(row => new[] { row.Time, row.Sys, row.Dias, row.Hr })
+            .All(block => blocks.Contains((block.Page, block.BlockId)));
+    }
 
+    internal bool SupportsPressureRanges(string claim, IReadOnlyList<ReviewOcrSourceDto> comparison)
+    {
+        if (!HasCompletePressureEvidence(comparison)) return false;
         var normalized = claim.Normalize(System.Text.NormalizationForm.FormKC).Trim().TrimEnd('。', '.');
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var clause in normalized.Split([',', ';', '、', '\n']))
@@ -180,7 +238,8 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
 
     public Measurement? ReadCitedMeasurement(string item, string value, string unit, IReadOnlyList<ReviewOcrSourceDto> sources)
     {
-        var citedLines = sources.Select(source => (source.Page, source.LineKey)).ToHashSet();
+        var citedLines = sources.Select(source => (source.Page, source.LineKey)).Distinct().Take(2).ToArray();
+        if (citedLines.Length != 1) return null;
         var citedIds = sources.Select(source => (source.Page, source.BlockId)).ToHashSet();
         var matching = Lines(index.Blocks.Where(block => citedLines.Contains((block.Page, block.LineKey))))
             .Select(line => ReadPair(line, item)).OfType<Measurement>()

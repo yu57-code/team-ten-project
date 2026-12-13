@@ -254,7 +254,7 @@ else
         _summaries.TryGetValue(item.CaseId, out var summary) ? summary.Fhir : null;
 
     private string ListStatus(ArchivedCaseViewModel item) => _formal is null
-        ? item.IsFhirSynced ? "FHIR 已寫入" : "已存檔"
+        ? item.IsFhirSynced ? "FHIR JSON 已存本機" : "已存檔"
         : GetSummaryFhir(item)?.SavedLocally switch
         {
             true => "FHIR JSON 已存本機",
@@ -265,7 +265,7 @@ else
     private string DetailStatus(ArchivedCaseViewModel item)
     {
         if (_formal is null)
-            return item.IsFhirSynced ? "TW Core 驗證通過並寫入" : "已完成本地結構化存檔";
+            return item.IsFhirSynced ? "FHIR JSON 已存本機・TW Core 驗證未確認" : "已完成本地結構化存檔";
         if (_detail?.Fhir is not { } state) return "FHIR 狀態未確認";
         var saved = state.SavedLocally ? "FHIR JSON 已存本機" : "本機無 FHIR JSON";
         var format = state.SavedLocally
