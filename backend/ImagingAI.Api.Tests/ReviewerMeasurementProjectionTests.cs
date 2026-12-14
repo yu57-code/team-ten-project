@@ -10,6 +10,10 @@ internal static class ReviewerMeasurementProjectionTests
         test("Cardiac preview binds cells to real rows, deduplicates reliable AI evidence and isolates conflicts", Projection);
         test("Case 59 resumes Vital Signs after a verified unit continuation and approves the sourced readings", SplitRespiratoryUnit);
         test("Case 61 table geometry preserves OCR anchors across scales and rejects ambiguous evidence", TableGeometry);
+        test("Development review accepts a complete pressure cell or page citation and audits its real evidence", ManualPressureReading);
+        test("Development draft replay treats incomplete pressure alignment as a sourced manual warning", () => ManualPressureRanges());
+        test("A manually adopted narrative survives draft reload, submission preflight and local FHIR", () => ManualPressureRanges(reviewNarrative: true));
+        test("Development range evidence supports bilingual intervals, MAP, BP and oxygen saturation", ManualRangeFormats);
         test("Case 60 six measurements, eight pressure rows and legacy draft evidence stay compatible", LegacyTableDraft);
         test("Phase 5.3-A preview cannot write clinical results or produce approval output", WriteIsolation);
         test("Phase 5.3-A.1 restores draft-only summaries and findings without changing approval safety", DraftOnlySummary);
@@ -198,6 +202,229 @@ internal static class ReviewerMeasurementProjectionTests
 
         static AiCandidateEvidence Ref(params string[] ids) =>
             new(ids.Select(id => new AiEvidenceLocation("T-" + id, 1, id, false)).ToArray(), []);
+    }
+
+    private static Task ManualPressureRanges(bool reviewNarrative = false)
+    {
+        string[] ranges = ["Systolic pressure ranges from 124 to 159 mmHg", "Diastolic pressure ranged from 64 to 69 mmHg",
+            "Mean arterial pressure ranges from 65 to 99mmHg"];
+        // A site label crosses the inferred column boundary. Keep the verified numeric cells.
+        var blocks = TableFixture(compact: true, scale: 1).Select(block => block.Text == "AO"
+            ? block with { Bbox = [198, block.Bbox[1], 223, block.Bbox[3]] } : block).ToArray();
+        var detail = Detail();
+        detail.RequiredFields.Add(new() { Key = "study_number", Label = "檢查單號", Value = "SYNTH-456" });
+        detail.DevelopmentManualReview = true;
+        detail.RequiredFields.Single(field => field.Key == "case_summary").Value = "";
+        var sources = Index(detail, blocks);
+        detail.SummaryEvidence = sources;
+        var projection = OcrReviewService.ProjectOcrMeasurements(detail, sources, omitAnthropometrics: true)!;
+        Check(!projection.PressureRowsComplete && projection.PressureRows.Count == 8);
+        var evidence = new AiCandidateEvidence([new("T1", 1, "pressure-0-2", false)], []);
+        string[] proposed = [ranges[0], ranges[1], "Mean arterial pressure ranges from 84 to 96 mmHg"];
+        OcrReviewService.ProjectAiCandidate(detail, new(null, new(string.Join("; ", ranges), null), [],
+            proposed.Select(range => new AiFindingCandidate(range, evidence)).ToArray(), true), sources, projection);
+        foreach (var row in detail.Observations)
+        {
+            row.OriginalValue = row.Value;
+            row.Confirmed = true;
+            row.ReviewedValue = row.Value;
+        }
+        foreach (var (finding, index) in detail.ImportantResults.Select((finding, index) => (finding, index)))
+        {
+            finding.OriginalTitle = finding.Title;
+            finding.Title = ranges[index];
+            finding.Confirmed = finding.EvidenceReviewed = true;
+            finding.ReviewedTitle = finding.Title;
+        }
+        detail.ReviewedSummary = ReviewerDecisionPolicy.Summary(detail);
+        detail.ReviewDraftVerified = true;
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        if (reviewNarrative)
+        {
+            var field = detail.RequiredFields.Single(item => item.Key == "case_summary");
+            field.Value = detail.ReviewedSummary =
+                "The accompanying narrative describes the context of a catheterization encounter. " +
+                "Vital signs recorded show an oxygen saturation of 96% and a heart rate of 71 BPM, with blood pressure at 144/70 mmHg. " +
+                "The pressure summary indicates systolic pressures ranging from 124 to 159 mmHg across different anatomical sites. " +
+                "附表以圖表補足檢查過程與背景脈絡。";
+            var snapshot = OcrReviewService.CreateReviewerDraft(detail, detail, 42, 7, detail.Version, fullDraft: true);
+            detail.ReviewedSummary = null;
+            Check(OcrReviewService.TryApplyReviewerDraft(detail, 42, 7, detail.Version, JsonSerializer.Serialize(snapshot, json)));
+            var request = JsonSerializer.Deserialize<CaseReviewDetailDto>(JsonSerializer.Serialize(detail, json), json)!;
+            Check(OcrReviewService.HasReviewerStudyNumber(request.RequiredFields) && OcrReviewService.CanApplyReviewerEdits(detail, request));
+            var reloadBlocks = OcrReviewService.EvaluateReviewerApproval(detail, detail, out var reload);
+            var submitBlocks = OcrReviewService.EvaluateReviewerApproval(detail, request, out var submittedApproval);
+            Check(reloadBlocks.Count == 0 && submitBlocks.Count == 0 &&
+                reload!.Warnings.Any(warning => warning.Code == "summary_source_alignment_incomplete"));
+            var webJson = new JsonSerializerOptions(json)
+            {
+                Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+            };
+            var web = JsonSerializer.Deserialize<ImagingAI.Web.Models.CaseReviewDetail>(JsonSerializer.Serialize(detail, json), webJson)!;
+            var browser = new ImagingAI.Web.Services.ReviewerSubmission();
+            browser.Reset(web);
+            Check(browser.GetBlockers(web, formal: true).Count == 0);
+            var staged = new ClinicalReport { ReportId = 42 };
+            Check(OcrReviewService.TryApplyApprovedObservations(staged, detail.Observations, submittedApproval!, out var rows));
+            OcrReviewService.ApplyEditsToEntities(staged, request, 7, true, detail, submittedApproval);
+            var result = OcrReviewService.BuildReviewerApprovalOutput(staged, detail, request, rows, submittedApproval)!.Value;
+            var audit = OcrReviewService.AttachManualReview(result.Structured, detail, submittedApproval!, 42, 7, DateTimeOffset.UnixEpoch);
+            Check(audit.Contains("summary_source_alignment_incomplete", StringComparison.Ordinal) &&
+                audit.Contains("originalAiText", StringComparison.Ordinal) && result.Fhir.Contains("\"Bundle\"", StringComparison.Ordinal));
+            request.ReviewedSummary = null;
+            Check(OcrReviewService.EvaluateReviewerApproval(detail, request, out _).Single().Code == "summary_unconfirmed");
+            Check(!OcrReviewService.TryApplyReviewerDraft(detail, 42, 7, detail.Version,
+                JsonSerializer.Serialize(snapshot with { PublicationVersion = "changed" }, json)));
+            return Task.CompletedTask;
+        }
+        var preflight = OcrReviewService.EvaluateReviewerApproval(detail, detail, out var approval);
+        var submitted = JsonSerializer.Deserialize<CaseReviewDetailDto>(JsonSerializer.Serialize(detail, json), json)!;
+        Check(preflight.Count == 0 && OcrReviewService.EvaluateReviewerApproval(detail, submitted, out _).Count == 0);
+        Check(approval!.Warnings.Count(warning => warning.Code == "pressure_evidence_incomplete") == 3 &&
+            approval.Warnings.Count(warning => warning.Code == "summary_manual_review") == 3);
+        Check(OcrReviewService.ManualReviewItems(detail, approval).All(item => item.Sources.Count > 0));
+        var report = new ClinicalReport { ReportId = 68 };
+        Check(OcrReviewService.TryApplyApprovedObservations(report, detail.Observations, approval, out var observations));
+        OcrReviewService.ApplyEditsToEntities(report, submitted, 7, true, detail, approval);
+        var output = OcrReviewService.BuildReviewerApprovalOutput(report, detail, submitted, observations, approval)!.Value;
+        using var bundle = JsonDocument.Parse(output.Fhir);
+        var resources = bundle.RootElement.GetProperty("entry").EnumerateArray().Select(entry => entry.GetProperty("resource")).ToArray();
+        var conclusion = resources.Single(resource => resource.GetProperty("resourceType").GetString() == "DiagnosticReport")
+            .GetProperty("conclusion").GetString()!;
+        Check(ranges.All(range => conclusion.Contains(range, StringComparison.Ordinal)) &&
+            resources.Count(resource => resource.GetProperty("resourceType").GetString() == "Observation") == 3);
+        var audited = OcrReviewService.AttachManualReview(output.Structured, detail, approval, 68, 7, DateTimeOffset.UnixEpoch);
+        Check(audited.Contains("manually_adopted", StringComparison.Ordinal) &&
+            audited.Contains("pressure_evidence_incomplete", StringComparison.Ordinal));
+        var summary = detail.RequiredFields.Single(field => field.Key == "case_summary");
+        var originalSummary = summary.Value;
+        summary.Value = detail.ReviewedSummary =
+            "Vital signs recorded show an oxygen saturation of 96% and a heart rate of 71 BPM, with blood pressure at 144/70 mmHg.";
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var concise).Count == 0 &&
+            concise!.SummaryWarningSources.Count == 3);
+        summary.Value = detail.ReviewedSummary = "Blood pressure: 145/70 mmHg";
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "summary_claim_unverified");
+        summary.Value = detail.ReviewedSummary = originalSummary;
+
+        var first = detail.ImportantResults[0];
+        first.Title = "Systolic pressure range: 124–160 mmHg";
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Count > 0);
+        first.ReviewedTitle = first.Title;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _)
+            .Single().Code == "measurement_range_conflict");
+        foreach (var invalid in new[] { "Systolic pressure range: 124–159 BPM", "AO systolic pressure range: 124–159 mmHg",
+                     "No systolic pressure range: 124–159 mmHg", "Systolic pressure range: 124–159 mmHg, recommend treatment" })
+        {
+            first.Title = first.ReviewedTitle = invalid;
+            Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Count > 0);
+        }
+        first.Title = first.ReviewedTitle = ranges[0];
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Count == 0);
+        var mean = detail.ImportantResults[2];
+        mean.Title = mean.ReviewedTitle = "Mean arterial pressure ranges from 84 to 99mmHg";
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "measurement_range_conflict");
+        mean.Title = mean.ReviewedTitle = ranges[2];
+        first.Confirmed = first.EvidenceReviewed = false;
+        first.ReviewedTitle = null;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "finding_unconfirmed");
+        first.Confirmed = first.EvidenceReviewed = true;
+        first.ReviewedTitle = first.Title;
+        detail.DevelopmentManualReview = false;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _)
+            .Count(block => block.Code == "pressure_evidence_incomplete") == 3);
+        return Task.CompletedTask;
+    }
+
+    private static Task ManualRangeFormats()
+    {
+        var detail = Detail();
+        var index = Index(detail, TableFixture(compact: true, scale: 2));
+        var projection = OcrReviewService.ProjectOcrMeasurements(detail, index)!;
+        var anchor = index.Blocks.Single(block => block.BlockId == "pressure");
+        foreach (var title in new[]
+        {
+            "Systolic pressure range from 124 to 159 mmHg", "Sys ranges between 124 and 159mmHg",
+            "收縮壓範圍：124～159 mmHg", "舒張壓 64 至 69 mmHg", "MAP 65−99 mmHg", "Mean 65-99 mmHg",
+            "平均動脈壓：65—99 mmHg", "Heart rate range: 61–75 BPM"
+        })
+            Check(projection.FindManualPressureRangeEvidence(title, [1], [anchor], out var covered, out var conflict).Count > 0 &&
+                !covered && !conflict);
+        foreach (var title in new[] { "SpO2 range: 96–96%", "BP range: 144/70/95–144/70/95 mmHg" })
+            Check(projection.FindManualPressureRangeEvidence(title, [1], [], out _, out _).Count > 0);
+        foreach (var title in new[] { "AO Sys range: 124–159 mmHg", "No Sys range: 124–159 mmHg", "Sys 124–159 mmHg at 18:33" })
+            Check(projection.FindManualPressureRangeEvidence(title, [1], [anchor], out _, out _).Count == 0);
+        var incompleteIndex = Index(detail, index.Blocks.Where(block => block.BlockId != "pressure-4-2"));
+        var incomplete = OcrReviewService.ProjectOcrMeasurements(detail, incompleteIndex)!;
+        var recovered = incomplete.FindManualPressureRangeEvidence("Sys 124–159 mmHg", [1], [anchor], out var complete, out var contradicted);
+        Check(!complete && !contradicted && recovered.Any(block => block.BlockId == "pressure-4-0") &&
+            recovered.All(block => block.BlockId != "pressure-4-2"));
+        Check(incomplete.FindManualPressureRangeEvidence("Sys 124–158 mmHg", [1], [anchor], out _, out contradicted).Count == 0 &&
+            contradicted);
+        return Task.CompletedTask;
+    }
+
+    private static Task ManualPressureReading()
+    {
+        const string reading = "AO systolic pressure: 145 mmHg";
+        var local = TableFixture(compact: true, scale: 1);
+        var exact = new AiCandidateEvidence([new("T1", 1, "pressure-5-2", false)], []);
+        var page = new AiCandidateEvidence([new("P1", 1, null, true)], []);
+
+        var detail = Reviewed(reading, exact, development: true);
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var approval).Count == 0 &&
+            approval?.Warnings is [{ Code: "finding_manual_review" }]);
+        Check(approval!.FindingWarningSources.Values.Single().Any(block => block.BlockId == "pressure-header-2"));
+        var report = new ClinicalReport { ReportId = 60 };
+        Check(OcrReviewService.TryApplyApprovedObservations(report, detail.Observations, approval, out var rows));
+        OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approval);
+        var output = OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, rows, approval)!.Value;
+        Check(output.Structured.Contains(reading, StringComparison.Ordinal));
+        using var fhir = JsonDocument.Parse(output.Fhir);
+        Check(fhir.RootElement.GetProperty("entry").EnumerateArray().Count(entry =>
+            entry.GetProperty("resource").GetProperty("resourceType").GetString() == "Observation") == 3);
+
+        var pageDetail = Reviewed(reading, page, development: true);
+        Check(OcrReviewService.EvaluateReviewerApproval(pageDetail, pageDetail, out var pageApproval).Count == 0);
+        var audited = OcrReviewService.ManualReviewItems(pageDetail, pageApproval!).Single().Sources;
+        Check(audited is [{ Page: 1, BlockId: null, LineKey: null }]);
+
+        var strict = Reviewed(reading, exact, development: false);
+        Check(OcrReviewService.EvaluateReviewerApproval(strict, strict, out _).Single().Code == "finding_claim_unverified");
+        foreach (var wrong in new[] { "AO systolic pressure: 146 mmHg", "RRA systolic pressure: 145 mmHg",
+                     "AO systolic pressure: 145 kPa", "AO systolic pressure at 18:31: 145 mmHg",
+                     "No AO systolic pressure: 145 mmHg" })
+        {
+            var invalid = Reviewed(wrong, exact, development: true);
+            Check(OcrReviewService.EvaluateReviewerApproval(invalid, invalid, out _).Single().Code == "finding_claim_unverified");
+        }
+        var crossRow = Reviewed(reading, new([new("T1", 1, "pressure-5-2", false),
+            new("T2", 1, "pressure-4-1", false)], []), development: true);
+        Check(OcrReviewService.EvaluateReviewerApproval(crossRow, crossRow, out _).Single().Code == "finding_claim_unverified");
+        pageDetail.ImportantResults.Single().Confirmed = false;
+        Check(OcrReviewService.EvaluateReviewerApproval(pageDetail, pageDetail, out _).Single().Code == "invalid_review_decisions");
+        return Task.CompletedTask;
+
+        CaseReviewDetailDto Reviewed(string claim, AiCandidateEvidence evidence, bool development)
+        {
+            var review = Detail();
+            review.RequiredFields.Single(field => field.Key == "case_summary").Value = "";
+            review.DevelopmentManualReview = development;
+            var index = Index(review, local);
+            review.SummaryEvidence = index;
+            var projection = OcrReviewService.ProjectOcrMeasurements(review, index, omitAnthropometrics: true);
+            OcrReviewService.ProjectAiCandidate(review, new(null, new(null, null), [], [new(claim, evidence)], true), index, projection);
+            foreach (var observation in review.Observations)
+            {
+                observation.Confirmed = true;
+                observation.ReviewedValue = observation.Value;
+            }
+            var finding = review.ImportantResults.Single();
+            finding.Confirmed = finding.EvidenceReviewed = true;
+            finding.ReviewedTitle = finding.Title;
+            review.ReviewedSummary = ReviewerDecisionPolicy.Summary(review);
+            review.ReviewDraftVerified = true;
+            return review;
+        }
     }
 
     private static Task LegacyTableDraft()

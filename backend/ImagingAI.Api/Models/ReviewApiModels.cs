@@ -157,6 +157,7 @@ public sealed class CaseReviewDetailDto
     public Dictionary<string, ReviewOcrSourcesDto> ManualReviewFindingSources { get; } = new(StringComparer.Ordinal);
     internal Services.ReviewerMeasurementProjection? PressureEvidence { get; set; }
     internal Services.ReviewerOcrSourceIndex? SummaryEvidence { get; set; }
+    internal string? OriginalAiSummary { get; set; }
     internal bool DevelopmentManualReview { get; set; }
 }
 

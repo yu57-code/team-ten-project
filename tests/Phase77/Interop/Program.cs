@@ -259,7 +259,7 @@ Test("structured output reads bind FHIR to the selected detail and reject versio
         new(true, true, "unconfirmed", "unconfirmed"));
     var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
     void ReplyBody(object value, int status = 200) =>
-        js.Enqueue(JsonSerializer.SerializeToElement(new { status, body = JsonSerializer.Serialize(value, options) }));
+        js.EnqueueStream(status, JsonSerializer.Serialize(value, options));
     ReplyBody(new[] { row });
     Check((await client.ListAsync(default)).Single() == row);
     ReplyBody(detail);
@@ -294,15 +294,39 @@ Test("structured summary keeps FHIR evidence separate and leaves absent identity
 {
     var js = new FakeRuntime();
     var client = new ReviewerStructuredOutputClient(js);
-    js.Enqueue(JsonSerializer.SerializeToElement(new
-    {
-        status = 200,
-        body = """[{"reportId":8,"version":2,"reviewerId":7,"fhir":{"savedLocally":true,"basicBundleFormatValid":true,"twCoreValidation":"unconfirmed","externalSynchronization":"unconfirmed"}}]"""
-    }));
+    js.EnqueueStream(200,
+        """[{"reportId":8,"version":2,"reviewerId":7,"fhir":{"savedLocally":true,"basicBundleFormatValid":true,"twCoreValidation":"unconfirmed","externalSynchronization":"unconfirmed"}}]""");
     var row = (await client.ListAsync(default)).Single();
     Check(row.MaskedMrn is null && row.ReviewerDisplayName is null &&
         row.Fhir is { SavedLocally: true, BasicBundleFormatValid: true,
             TwCoreValidation: "unconfirmed", ExternalSynchronization: "unconfirmed" });
+});
+
+Test("structured detail streams a large snapshot with the complete manual review audit", async () =>
+{
+    var js = new FakeRuntime();
+    var client = new ReviewerStructuredOutputClient(js);
+    var fhir = new ReviewerStructuredOutputClient.FhirState(true, true, "unconfirmed", "unconfirmed");
+    var row = new ReviewerStructuredOutputClient.Summary(68, 1, DateTime.UnixEpoch, 7, null, "Synthetic", fhir);
+    var manualReview = JsonSerializer.SerializeToElement(new
+    {
+        actorId = 7,
+        draftVersion = 3,
+        summary = new { originalAiText = "原始摘要", adoptedText = "人工確認摘要", confirmed = true },
+        items = Enumerable.Range(1, 160).Select(index => new
+        {
+            code = "synthetic_warning",
+            status = "manually_adopted",
+            sources = new[] { new { page = 1, blockId = $"fixture-{index}", text = new string('x', 300) + "原文" } }
+        })
+    });
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    var body = JsonSerializer.Serialize(new { summary = row, structured = new { reportId = 68, manualReview }, fhir }, options);
+    var reference = js.EnqueueStream(200, body);
+    Check(reference.Length > 32_768);
+    var detail = await client.DetailAsync(row, default);
+    Check(js.Module.Calls.Single().Name == "readStructuredStream" && reference.Disposed);
+    Check(detail.Structured.GetProperty("manualReview").GetRawText() == manualReview.GetRawText());
 });
 
 Test("formal overview only selects pending from the explicit reviewer query", () =>
@@ -598,6 +622,12 @@ sealed class FakeRuntime : IJSRuntime
     public int Imports { get; private set; }
     public string? ImportPath { get; private set; }
     public void Enqueue(JsonElement r) => Module.Enqueue(() => r);
+    public FakeStreamReference EnqueueStream(int status, string body)
+    {
+        var stream = new FakeStreamReference(System.Text.Encoding.UTF8.GetBytes($"{status:D3}{body}"));
+        Module.EnqueueStream(stream);
+        return stream;
+    }
 
     public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) =>
         InvokeAsync<T>(identifier, default, args);
@@ -611,11 +641,12 @@ sealed class FakeRuntime : IJSRuntime
 }
 sealed class FakeModule : IJSObjectReference
 {
-    private readonly Queue<Func<JsonElement>> replies = new();
+    private readonly Queue<Func<object>> replies = new();
     public List<(string Name, object?[] Args)> Calls { get; } = [];
     public bool DisconnectOnDispose { get; set; }
     public int Disposals { get; private set; }
-    public void Enqueue(Func<JsonElement> reply) => replies.Enqueue(reply);
+    public void Enqueue(Func<JsonElement> reply) => replies.Enqueue(() => reply());
+    public void EnqueueStream(FakeStreamReference reply) => replies.Enqueue(() => reply);
     public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) =>
         InvokeAsync<T>(identifier, default, args);
     public ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object?[]? args)
@@ -623,13 +654,32 @@ sealed class FakeModule : IJSObjectReference
         cancellationToken.ThrowIfCancellationRequested();
         Calls.Add((identifier, args ?? []));
         var reply = replies.Dequeue()();
-        return ValueTask.FromResult(typeof(T) == typeof(JsonElement)
-            ? (T)(object)reply : reply.Deserialize<T>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!);
+        return ValueTask.FromResult(reply is T typed ? typed :
+            ((JsonElement)reply).Deserialize<T>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!);
     }
     public ValueTask DisposeAsync()
     {
         Disposals++;
         if (DisconnectOnDispose) throw new JSDisconnectedException("test");
+        return ValueTask.CompletedTask;
+    }
+}
+
+sealed class FakeStreamReference(byte[] bytes) : IJSStreamReference
+{
+    public long Length => bytes.LongLength;
+    public bool Disposed { get; private set; }
+
+    public ValueTask<Stream> OpenReadStreamAsync(long maxAllowedSize = 512_000, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Length > maxAllowedSize) throw new ArgumentOutOfRangeException(nameof(maxAllowedSize));
+        return ValueTask.FromResult<Stream>(new MemoryStream(bytes, writable: false));
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Disposed = true;
         return ValueTask.CompletedTask;
     }
 }

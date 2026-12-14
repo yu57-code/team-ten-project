@@ -719,8 +719,24 @@
     color: #5A6577;
 }
 
+.observation-table {
+    table-layout: fixed;
+}
+
+.observation-table th,
+.observation-table td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-inline: 0.4rem;
+}
+
+.obs-confirm-col { width: 3.5rem; }
+.obs-code-col { width: 21%; }
+.obs-action-col { width: 4.25rem; }
+
 .obs-value {
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 .obs-secondary {
@@ -733,6 +749,7 @@
 
 .obs-input {
     width: 76px;
+    max-width: 100%;
     min-height: 32px;
     padding: 4px 8px;
     font-size: 13px;

@@ -736,9 +736,11 @@ public sealed class OcrReviewService(
                 foreach (var (key, sources) in approval.FindingWarningSources)
                     detail.ManualReviewFindingSources.Add(key, SourceGroup(sources));
             foreach (var warning in approval?.Warnings ?? [])
-                detail.AiSuggestions.Add(new("開發人工覆核警告", warning.Message,
+                detail.AiSuggestions.Add(new(warning.FieldKey == "case_summary" ? "開發摘要覆核警告" : "開發人工覆核警告", warning.Message,
                     warning.RowKey is { } key && detail.OcrSources.TryGetValue(key, out var source) ? source.Pages :
-                    approval?.SummaryWarningSources.Select(block => block.Page).Distinct().Order().ToArray() ?? [],
+                    approval?.ProseWarningPages.GetValueOrDefault(warning.Code) ??
+                    (warning.Code == "conclusion_claim_unverified" ? approval?.ConclusionWarningSources : approval?.SummaryWarningSources)
+                        ?.Select(block => block.Page).Distinct().Order().ToArray() ?? [],
                     "僅供合成病例展示"));
             if (detail.ApprovalBlocks.Count > 0)
                 detail.DecisionApprovalBlock = string.Join('\n', detail.ApprovalBlocks.Select(block => block.Message));
@@ -764,7 +766,7 @@ public sealed class OcrReviewService(
     {
         // Opt in only after confirming that a Prompt version uses these projection rules.
         // Keep the row inventory for older and unrecognized versions stable.
-        var enabled = promptVersion is "synthetic-report-v4" or "synthetic-report-v5";
+        var enabled = promptVersion is "synthetic-report-v4" or "synthetic-report-v5" or "synthetic-report-v6";
         return (enabled, enabled && reportType == "心導管檢查報告" && storedObservationCount == 0);
     }
 
@@ -821,6 +823,7 @@ public sealed class OcrReviewService(
                     var originalSummary = detail.RequiredFields[index].Value;
                     if (originalSummary.Length > 0)
                         detail.AiSuggestions.Add(new("地端檢查摘要／結論", originalSummary, [], "地端 OCR"));
+                    detail.OriginalAiSummary = summary;
                     detail.RequiredFields[index] = new ReviewExtractedFieldDto
                     {
                         Key = "case_summary", Label = detail.RequiredFields[index].Label,
@@ -1315,7 +1318,8 @@ public sealed class OcrReviewService(
             if (BuildReviewerApprovalOutput(report, current, submitted, reviewedObservations, approval) is not { } output)
                 return new(false, "此病例含僅供來源核對的待確認資料，暫無法送出審核。");
             var (structured, localBundle) = output;
-            if (approval is { Warnings.Count: > 0 })
+            if (approval is not null && (approval.Warnings.Count > 0 ||
+                current.DevelopmentManualReview && current.OriginalAiSummary is not null))
                 structured = AttachManualReview(structured, current, approval, reportId, actor.UserId, DateTimeOffset.UtcNow);
             var now = DateTime.Now;
             db.StructuredOutputs.Add(new StructuredOutput
@@ -1362,14 +1366,23 @@ public sealed class OcrReviewService(
         {
             caseId, actorId, DraftVersion = current.Version, current.OcrAttemptId,
             current.PublicationVersion, current.FieldSourceVersion, reviewedAt,
+            Summary = current.OriginalAiSummary is { } original ? new
+            {
+                OriginalAiText = original, AdoptedText = ReviewerDecisionPolicy.Summary(current),
+                Corrected = original != ReviewerDecisionPolicy.Summary(current),
+                Confirmed = current.ReviewedSummary == ReviewerDecisionPolicy.Summary(current)
+            } : null,
             Items = ManualReviewItems(current, approval)
         }, JsonOptions);
         return snapshot.ToJsonString(JsonOptions);
     }
 
-    internal sealed record ManualReviewSource(int Page, string BlockId, string LineKey, string Text);
+    internal sealed record ManualReviewSource(int Page, string? BlockId, string? LineKey, string? Text);
     internal sealed record ManualReviewItem(string Code, string Field, string Text, string Reason,
-        IReadOnlyList<ManualReviewSource> Sources);
+        IReadOnlyList<ManualReviewSource> Sources)
+    {
+        public string Status => "manually_adopted";
+    }
 
     internal static IReadOnlyList<ManualReviewItem> ManualReviewItems(CaseReviewDetailDto detail,
         ReviewerDecisionPolicy.Approval approval) => approval.Warnings.Select(warning =>
@@ -1378,9 +1391,15 @@ public sealed class OcrReviewService(
         var isSummary = warning.FieldKey == "case_summary";
         var blocks = warning.RowKey is { } key
             ? approval.FindingWarningSources.GetValueOrDefault(key) ?? detail.OcrSources.GetValueOrDefault(key)?.Blocks ?? [] : [];
-        var sources = (isSummary ? blocks.Concat(approval.SummaryWarningSources) : blocks)
+        var proseSources = warning.Code == "conclusion_claim_unverified" ? approval.ConclusionWarningSources : approval.SummaryWarningSources;
+        var pageOnly = isSummary ? approval.ProseWarningPages.GetValueOrDefault(warning.Code) : null;
+        var sources = (pageOnly is not null ? [] : isSummary ? blocks.Concat(proseSources) : blocks)
             .DistinctBy(block => (block.Page, block.BlockId))
-            .Select(block => new ManualReviewSource(block.Page, block.BlockId, block.LineKey, block.Text)).ToArray();
+            .Select(block => new ManualReviewSource(block.Page, block.BlockId, block.LineKey, block.Text)).ToList();
+        if (pageOnly is not null)
+            sources.AddRange(pageOnly.Select(page => new ManualReviewSource(page, null, null, null)));
+        if (warning.RowKey is { } findingKey && approval.FindingWarningPages.TryGetValue(findingKey, out var page))
+            sources.Add(new(page, null, null, null));
         return new ManualReviewItem(warning.Code, warning.FieldKey ?? "", isSummary
             ? ReviewerDecisionPolicy.Summary(detail) : finding?.Title ?? "", warning.Message, sources);
     }).ToArray();
@@ -2529,6 +2548,18 @@ public sealed class OcrReviewService(
 
                     pages.Add(new ReviewDocPageDto(pageGroup.Key, lines));
                 }
+            }
+
+            if (indexSources && root.TryGetProperty("page_count", out var pageCount) &&
+                pageCount.TryGetInt32(out var count) && root.TryGetProperty("pages", out var manifestPages) &&
+                manifestPages.ValueKind == JsonValueKind.Array && manifestPages.GetArrayLength() == count)
+            {
+                // A verified image page can have no OCR text. Keep it in the existing page list.
+                var textPages = pages.Select(page => page.Number).ToHashSet();
+                for (var page = 1; page <= count; page++)
+                    if (!textPages.Contains(page))
+                        pages.Add(new(page, []));
+                pages.Sort((left, right) => left.Number.CompareTo(right.Number));
             }
 
             // 組裝給醫生閱讀的病例重點結論（優先列出 Diagnosis 診斷條目；若有主訴則一併附上）

@@ -26,6 +26,8 @@ internal static class ReviewerDecisionTests
         test("Development manual review recognizes a cited anatomical paraphrase without losing laterality", DevelopmentManualParaphrase);
         test("Development manual review accepts same-row verified measurement groups despite unrelated rejection", DevelopmentMeasurementGroup);
         test("Development integrated summary uses complete published OCR rows and validates conclusion independently", PublishedSummaryEvidence);
+        test("Development manual review records a split explicit conclusion and blocks a changed diagnosis", SplitConclusionReview);
+        test("Development review adopts objective multilingual summaries with page-only warnings and preserves AI provenance", SummaryPageReview);
         test("Single manual review submits the saved decisions and retains warning provenance", SingleManualReview);
         test("Manual supply evidence uses one time row and its actual item, size and manufacturer", ManualSupplyEvidence);
         test("V4 projection suppresses time and equipment and scopes anthropometrics to catheterization", V4CandidateFiltering);
@@ -64,6 +66,23 @@ internal static class ReviewerDecisionTests
         Check(projection.FindSupplyEvidence("Sheath 6 Fr 16 cm, Other.", [blocks[6], blocks[11]]).Count == 0 &&
             projection.FindSupplyEvidence("Guidewire 6 Fr 16 cm, Terumo.", [blocks[6], blocks[7]]).Count == 0,
             "cross-row manufacturer or wrong item passed");
+        const string overview = "The supplies summary lists sheaths and guidewires.";
+        var detail = SummaryFixture("心導管檢查報告", overview, null);
+        detail.DevelopmentManualReview = true;
+        var reportIndex = new ReviewerOcrSourceIndex(detail.PublicationVersion!, detail.OcrAttemptId,
+            blocks.ToDictionary(block => (block.Page, block.BlockId)));
+        detail.SummaryEvidence = reportIndex;
+        detail.PressureEvidence = OcrReviewService.ProjectOcrMeasurements(detail, reportIndex);
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var approval).Count == 0 &&
+            approval!.SummaryWarningSources.Any(block => block.BlockId == "i2"),
+            "the objective device overview did not retain its original table evidence");
+        foreach (var unsupported in new[] { "The supplies summary lists implanted stents.",
+                     "The supplies summary lists sheath and successful PCI.", "The supplies summary lists guidewire and recommends aspirin." })
+        {
+            EditSummary(detail, unsupported);
+            Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "summary_claim_unverified",
+                "an ungrounded clinical inference was treated as an evidence warning");
+        }
         return Task.CompletedTask;
     }
 
@@ -374,6 +393,17 @@ internal static class ReviewerDecisionTests
         detail.DevelopmentManualReview = false;
         Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
             "strict mode retained the manual allowance");
+
+        var split = new ReviewOcrSourceDto(1, "side", [0, 0, 75, 12], source.LineKey) { Text = "Left lung" };
+        var remainder = new ReviewOcrSourceDto(1, "finding", [77, 0, 133, 12], source.LineKey) { Text = "nodule" };
+        detail.SummaryEvidence = new(detail.PublicationVersion!, detail.OcrAttemptId,
+            new Dictionary<(int, string), ReviewOcrSourceDto> { [(1, split.BlockId)] = split, [(1, remainder.BlockId)] = remainder });
+        detail.DevelopmentManualReview = true;
+        detail.OcrSources[finding.Key] = new([1], [split]);
+        EditSummary(detail, "Nodule in the left lung.");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var partialApproval).Count == 0 &&
+            partialApproval!.FindingWarningSources[finding.Key].SequenceEqual([split, remainder]),
+            "partial citation could not be reconciled against the complete original statement");
         return Task.CompletedTask;
     }
 
@@ -518,6 +548,98 @@ internal static class ReviewerDecisionTests
         OcrReviewService.ProjectAiCandidate(detail, candidate, index);
         detail.ReviewedSummary = ReviewerDecisionPolicy.Summary(detail);
         return detail;
+    }
+
+    private static Task SummaryPageReview()
+    {
+        const string original = "Vital signs and measurements are recorded in the report.";
+        var detail = SummaryFixture("胸部 X 光檢查報告", original, null, "Findings: Temperature 36.7 °C.");
+        detail.DevelopmentManualReview = true;
+        foreach (var prose in new[]
+        {
+            "The available report presents the examination results alongside the measurements.",
+            "本次檢查報告記錄量測結果與生命徵象。",
+            "本次報告呈現 SpO2 與 BP 量測結果。",
+            "The bedside chart and the accompanying narrative give an overview of the encounter.",
+            "綜觀原始圖表，現場記錄保留了觀察過程與背景脈絡。",
+            "就本次訪視而言，the bedside chart provides supplementary context。"
+        })
+        {
+            EditSummary(detail, $"【GPT 摘要】{prose}");
+            var precheck = OcrReviewService.EvaluateReviewerApproval(detail, detail, out var approval);
+            Check(precheck.Count == 0 && approval?.Warnings is [{ Code: "summary_source_alignment_incomplete" }],
+                "confirmed objective overview was blocked");
+            Check(OcrReviewService.EvaluateReviewerApproval(detail, Copy(detail), out _).Count == 0,
+                "serialized Submit and reload policy disagreed");
+            var report = new ClinicalReport { ReportId = 42 };
+            OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approval);
+            var output = OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, [], approval)!.Value;
+            using var audit = JsonDocument.Parse(OcrReviewService.AttachManualReview(output.Structured, detail, approval!,
+                42, 7, DateTimeOffset.UnixEpoch));
+            var review = audit.RootElement.GetProperty("manualReview");
+            var summary = review.GetProperty("summary");
+            var source = review.GetProperty("items")[0].GetProperty("sources")[0];
+            Check(summary.GetProperty("originalAiText").GetString() == $"【GPT 摘要】{original}" &&
+                summary.GetProperty("adoptedText").GetString()!.Contains(prose, StringComparison.Ordinal) &&
+                summary.GetProperty("corrected").GetBoolean() && summary.GetProperty("confirmed").GetBoolean() &&
+                source.GetProperty("page").GetInt32() == 1 && source.GetProperty("blockId").ValueKind == JsonValueKind.Null &&
+                output.Fhir.Contains("\"Bundle\"", StringComparison.Ordinal), "audit or FHIR lost manual provenance");
+        }
+        detail.ReviewedSummary = null;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "summary_unconfirmed",
+            "unchecked summary was accepted");
+        detail.ReviewedSummary = detail.RequiredFields[0].Value;
+        detail.RequiredFields[0].Value += "檢查記錄。";
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "invalid_review_decisions",
+            "edited summary kept its old confirmation");
+        foreach (var unsafeClaim in new[] { "The report shows lung cancer.", "The report recommends aspirin.", "Administer insulin.",
+                     "報告記載肺癌。", "檢查結果顯示 BP 180 mmHg。", "【原報告結論】No pneumothorax." })
+        {
+            EditSummary(detail, unsafeClaim);
+            Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Count > 0, "unsupported clinical claim passed");
+        }
+        EditSummary(detail, "The accompanying chart gives context. The patient was diagnosed with pneumonia. The report recommends medication.\n【原報告結論】No effusion.");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Select(block => block.Code)
+            .SequenceEqual(["summary_claim_unverified", "summary_claim_unverified", "conclusion_claim_unverified"]),
+            "a single summary failure hid other high-risk claims");
+        detail.Pages[0] = new(1, [new("Findings: Temperature 36.7 °C.")]);
+        EditSummary(detail, "temperature 36.7 °c");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var pageOnly).Count == 0 &&
+            pageOnly?.Warnings is [{ Code: "summary_source_alignment_incomplete" }],
+            "a published measurement statement was blocked solely because its OCR line could not be located");
+        EditSummary(detail, "temperature 37.6 °c");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Count > 0,
+            "page-level fallback accepted a changed reading");
+        EditSummary(detail, original);
+        detail.DevelopmentManualReview = false;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "strict policy accepted page-only overview");
+        return Task.CompletedTask;
+    }
+
+    private static Task SplitConclusionReview()
+    {
+        var detail = SummaryFixture("胸部 X 光檢查報告", "", "No pneumothorax.", "Impression: No pneumothorax.");
+        var first = new ReviewOcrSourceDto(1, "heading", [1, 4, 92, 19], "line-0") { Text = "Impression:" };
+        var second = new ReviewOcrSourceDto(1, "text", [100, 4, 225, 19], "line-0") { Text = "No pneumothorax." };
+        detail.SummaryEvidence = new(detail.PublicationVersion!, detail.OcrAttemptId,
+            new Dictionary<(int, string), ReviewOcrSourceDto> { [(1, first.BlockId)] = first, [(1, second.BlockId)] = second });
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "conclusion_claim_unverified",
+            "strict mode accepted split conclusion evidence");
+        detail.DevelopmentManualReview = true;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var approval).Count == 0 &&
+            approval?.Warnings is [{ Code: "conclusion_claim_unverified" }] &&
+            OcrReviewService.ManualReviewItems(detail, approval).Single().Sources.Count == 2,
+            "explicit split conclusion did not use the shared manual warning path");
+        EditSummary(detail, "【原報告結論】Pneumothorax.");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "conclusion_claim_unverified",
+            "negation conflict was accepted as a manual warning");
+        EditSummary(detail, "【原報告結論】NO PNEUMOTHORAX");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out var pageReview).Count == 0 &&
+            pageReview?.Warnings is [{ Code: "conclusion_source_alignment_incomplete" }] &&
+            OcrReviewService.ManualReviewItems(detail, pageReview).Single().Sources is [{ Page: 1, BlockId: null }],
+            "format-only difference could not use the original conclusion page");
+        return Task.CompletedTask;
     }
 
     private static void EditSummary(CaseReviewDetailDto detail, string value)

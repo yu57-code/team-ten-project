@@ -37,13 +37,15 @@ internal static class OpenAiResponsesTests
         test("OpenAI rejects malformed or schema-invalid output and accepts nulls", ValidateJson);
         test("OpenAI distinguishes timeout from caller cancellation", TimeoutAndCancellation);
         test("OpenAI retains candidates with missing, unknown or conflicting evidence", EvidenceIssues);
-        test("OpenAI V5 wire instructions cover atomic findings and preserve synthetic and schema constraints", PromptV5);
+        test("OpenAI V6 wire instructions cover language, range evidence, and existing schema constraints", PromptV6);
+        test("OpenAI V6 mock preserves mixed-report language, range evidence and individual readings", MixedReportRangeMock);
         test("OpenAI V3 mock maps a multi-page catheterization report with a source Summary", CatheterizationMock);
         test("OpenAI V3 mock maps a non-catheterization report without a source Summary or Conclusion", OtherReportMock);
     }
 
-    private static async Task PromptV5()
+    private static async Task PromptV6()
     {
+        Check(OpenAiResponsesClient.PromptVersion == "synthetic-report-v6");
         const string syntheticPrefix = "This is a confirmed synthetic and de-identified medical report for a development test.\n";
         foreach (var synthetic in new[] { false, true })
         {
@@ -78,13 +80,19 @@ internal static class OpenAiResponsesTests
                     "Only summarize pages actually supplied",
                     "Return an empty array when there is no explicit important clinical finding",
                     "exactly one independently reviewable clinical finding or measurement highlight per entry",
-                    "different anatomical or vascular sites (such as RRA and AO), times, or measurement rows",
+                    "Use English for English reports, Traditional Chinese for Traditional Chinese reports",
+                    "clinical language for other or mixed-language reports",
+                    "BP, RRA, AO, LAD, RCA, LCX, mmHg and BPM",
+                    "range of a single measurement type from a complete, legible relevant table",
+                    "Check the minimum and maximum against all readings in that scope",
+                    "retain individually supported readings instead of estimating a range",
+                    "Keep eligible individual Observation",
                     "at most 20 English words per finding, or comparable brevity in other languages",
                     "Retain necessary clinical qualifiers",
                     "Do not infer diagnoses, severity, or medical recommendations",
                     "Use highest, lowest, peak, significant, abnormal",
                     "its value, unit, site, and time must agree",
-                    "Never pair evidence across measurement rows or cite unrelated blocks",
+                    "Never pair an individual reading with evidence from another row",
                     "Do not emit time as a standalone measurement",
                     "Never add a recommendation for further management"
                 })
@@ -94,6 +102,37 @@ internal static class OpenAiResponsesTests
             var result = await fixture.Service.ParseAsync(new([Text], []) { ConfirmedSyntheticCase = synthetic }, default);
             Check(result.Error is null && result.Candidate!.RequiresHumanReview && fixture.Calls == 1);
         }
+    }
+
+    private static async Task MixedReportRangeMock()
+    {
+        AiTextEvidence[] evidence =
+        [
+            new("T1", 1, "table", "檢查結果：Sys (mmHg)"),
+            new("T2", 1, "first", "AO 120"),
+            new("T3", 1, "second", "RRA 130")
+        ];
+        using var fixture = new Fixture((_, _) => Task.FromResult(Completed("""
+            {
+              "report_type":"心導管檢查報告",
+              "summary":"記錄 AO 與 RRA 的收縮壓。",
+              "conclusion":null,
+              "key_findings":[{"text":"各部位：收縮壓範圍 120–130 mmHg","source_refs":["T1","T2","T3"]}],
+              "observations":[
+                {"item":"AO 收縮壓","value":"120","unit":"mmHg","source_refs":["T2"]},
+                {"item":"RRA 收縮壓","value":"130","unit":"mmHg","source_refs":["T3"]}
+              ],
+              "requires_human_review":true
+            }
+            """)));
+        var result = await fixture.Service.ParseAsync(new(evidence, []), default);
+        Check(result.Error is null && result.Candidate is
+            { CaseSummary: { Summary: "記錄 AO 與 RRA 的收縮壓。", Conclusion: null }, Observations.Count: 2 });
+        var candidate = result.Candidate!;
+        var finding = candidate.ImportantResults.Single();
+        Check(finding.Text == "各部位：收縮壓範圍 120–130 mmHg" &&
+            finding.Evidence.Locations.Select(location => location.LineKey).SequenceEqual(["table", "first", "second"]) &&
+            candidate.Observations.Select(row => row.Item).SequenceEqual(["AO 收縮壓", "RRA 收縮壓"]));
     }
 
     private static async Task CatheterizationMock()
@@ -110,7 +149,7 @@ internal static class OpenAiResponsesTests
         ];
         using var fixture = new Fixture((_, _) => Task.FromResult(Completed("""
             {
-              "report_type":"心導管檢查報告",
+              "report_type":"Cardiac catheterization report",
               "summary":"Coronary angiography identified 80% LAD stenosis. After PCI, residual LAD stenosis was 10%.",
               "conclusion":"Residual LAD stenosis was 10% after PCI.",
               "key_findings":[
@@ -126,7 +165,7 @@ internal static class OpenAiResponsesTests
             }
             """)));
         var result = await fixture.Service.ParseAsync(new(evidence, []), default);
-        Check(result.Error is null && result.Candidate is { ReportType: "心導管檢查報告", RequiresHumanReview: true });
+        Check(result.Error is null && result.Candidate is { ReportType: "Cardiac catheterization report", RequiresHumanReview: true });
         var candidate = result.Candidate!;
         Check(candidate.CaseSummary == new AiCaseSummaryCandidate(
             "Coronary angiography identified 80% LAD stenosis. After PCI, residual LAD stenosis was 10%.",

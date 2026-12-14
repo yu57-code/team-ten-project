@@ -13,6 +13,43 @@ const dashboardApi = await import("data:text/javascript;base64," + Buffer.from(d
 const previewSource = await readFile(new URL("../wwwroot/js/original-preview.js", import.meta.url), "utf8");
 const previewApi = await import("data:text/javascript;base64," + Buffer.from(previewSource).toString("base64"));
 
+test("large structured output returns a Blob with its status and intact manual review audit", async () => {
+    const originalFetch = globalThis.fetch;
+    const path = "/api/reviewer/structured-outputs/68";
+    const json = JSON.stringify({
+        reportId: 68,
+        manualReview: {
+            actorId: 7,
+            summary: { originalAiText: "AI 摘要", adoptedText: "人工採用摘要", confirmed: true },
+            items: Array.from({ length: 160 }, (_, index) => ({
+                code: "fixture-warning", status: "manually_adopted",
+                sources: [{ page: 1, blockId: `fixture-${index}`, text: "x".repeat(300) + "原文" }]
+            }))
+        }
+    });
+    try {
+        globalThis.fetch = async (actualPath, options) => {
+            assert.equal(actualPath, path);
+            assert.equal(options.credentials, "same-origin");
+            assert.equal(options.cache, "no-store");
+            const response = new Response(json);
+            response.text = () => assert.fail("structured output must not return a JSON string through interop");
+            return response;
+        };
+        const payload = await dashboardApi.readStructuredStream("structured-fixture", path);
+        assert.ok(payload instanceof Blob);
+        assert.ok(payload.size > 32_768);
+        assert.equal(await payload.slice(0, 3).text(), "200");
+        assert.equal(await payload.slice(3).text(), json);
+
+        globalThis.fetch = async () => new Response("private error body", { status: 403 });
+        const denied = await dashboardApi.readStructuredStream("structured-denied", path);
+        assert.equal(await denied.text(), "403");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
 test("reviewer correction requires fresh reviewer CSRF and preserves the request identity", async () => {
     const originalFetch = globalThis.fetch;
     const calls = [];

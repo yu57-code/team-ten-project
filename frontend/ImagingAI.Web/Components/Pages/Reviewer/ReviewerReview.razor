@@ -155,7 +155,10 @@ else
             <div class="doc-badges">
                 <StatusBadge Tone="BadgeTone.Ok" Text="@($"OCR 品質 {Fmt(_detail.OcrQuality)}")" />
                 <StatusBadge Tone="BadgeTone.Info" Text="@($"Presidio 已遮蔽 {_detail.MaskedCount?.ToString() ?? "—"} 處")" />
-                <StatusBadge Tone="BadgeTone.Mute" Text="@($"報告類型信心值 {Fmt(_detail.ReportTypeConfidence)}")" />
+                @if (_detail.ReportTypeConfidence.HasValue)
+                {
+                    <StatusBadge Tone="BadgeTone.Mute" Text="@($"報告類型信心值 {Fmt(_detail.ReportTypeConfidence)}")" />
+                }
             </div>
             <div class="sheet-wrap">
                 <div class="sheet">
@@ -262,13 +265,22 @@ else
                 </div>
                 @foreach (var field in _detail.RequiredFields.Where(f => f.Wide))
                 {
+                    var isAiSummary = field.Key == "case_summary" &&
+                        field.Hint is "僅供草稿覆核，來源證據不足" or "GPT 待人工確認";
                     <div class="field">
                         <label class="ia-label" for="@($"f-{field.Key}")">@field.Label</label>
+                        @if (isAiSummary)
+                        {
+                            <StatusBadge Tone="BadgeTone.Mute" Text="AI 生成" />
+                        }
                         <textarea id="@($"f-{field.Key}")" class="@FieldClass(field)" rows="@field.Rows"
                                   @bind:get="field.Value" @bind:set="value => EditWideField(field, value ?? string.Empty)" @bind:event="oninput"
                                   disabled="@EditsDisabled"></textarea>
-                        @if (IsLow(field) || (string.IsNullOrWhiteSpace(field.Value) && !string.IsNullOrWhiteSpace(field.Hint)) ||
-                             (field.Key == "case_summary" && field.Hint == "僅供草稿覆核，來源證據不足"))
+                        @if (isAiSummary)
+                        {
+                            <span class="muted small">以上內容由 AI 生成，請核對原始報告後確認。</span>
+                        }
+                        else if (IsLow(field) || (string.IsNullOrWhiteSpace(field.Value) && !string.IsNullOrWhiteSpace(field.Hint)))
                         {
                             <span class="@HintClass(field)">@HintText(field)</span>
                         }
@@ -281,10 +293,6 @@ else
                             <MudCheckBox T="bool" Label="@(field.Value.Length == 0 ? "已核對並保留空白結論" : "已核對摘要／結論")" Disabled="EditsDisabled"
                                          Value="@(_detail.ReviewedSummary == field.Value)"
                                          ValueChanged="@((bool reviewed) => SetSummaryReviewed(field, reviewed))" />
-                            @if (RequiresDecisionWorkflow)
-                            {
-                                <span class="muted small">摘要引用數值時，請逐行使用表格內已採用的項目、數值及單位。</span>
-                            }
                         }
                     </div>
                 }
@@ -296,6 +304,11 @@ else
                     <span class="confirm-count">已確認 @ConfirmedCount / @_detail.ImportantResults.Count</span>
                 </div>
                 <p class="muted small">逐項確認是否符合醫療人員認定的結果；有誤請點「修正」。點文字可在原文標示來源。</p>
+                @if (_detail.ImportantResults.Any(item => !item.Rejected && item.EvidenceNote is not null) ||
+                     _detail.AiSuggestions.Any(item => item.Label == "開發人工覆核警告"))
+                {
+                    <p class="muted small" role="status">部分 AI 擷取內容尚未完成自動來源驗證，請人工核對原始報告。</p>
+                }
                 @if (_detail.ImportantResults.Any(item => item.ProjectionOnly))
                 {
                     <p class="muted small">待確認結果的勾選與修正在送出前記錄於草稿。</p>
@@ -350,7 +363,7 @@ else
                             <div class="result-text">
                                 <button type="button" class="result-link as-link" @onclick="() => Highlight(item)">
                                     <span class="result-title">@item.Title</span>
-                                    <span class="result-src">@item.Source</span>
+                                    <span class="result-src">@FindingSourceLabel(item)</span>
                                     @if (needsEvidence && !item.Rejected)
                                     {
                                         <span class="result-src">@(item.Confirmed && !confirmed
@@ -365,10 +378,6 @@ else
                                             aria-label="@($"{item.Title}，第 {sourcePage} 頁來源")"
                                             @onclick="() => HighlightSource(item.Key, sourcePage)">第 @sourcePage 頁來源</button>
                                 }
-                                @if (item.EvidenceNote is { } note)
-                                {
-                                    <span class="result-src">@note</span>
-                                }
                                 @if (item.OriginalTitle is { } originalTitle && originalTitle != item.Title)
                                 {
                                     <span class="result-src">原始結果：@originalTitle</span>
@@ -379,10 +388,16 @@ else
                                             @onclick="() => HighlightComparison(item)">核對地端表格</button>
                                 }
                             </div>
-                            var sig = StatusStyles.Display(item.Significance);
-                            <StatusBadge Tone="sig.Tone" Text="@sig.Label" />
-                            <StatusBadge Tone="@(item.Confidence < _detail.ConfidenceThreshold ? BadgeTone.Warn : BadgeTone.Mute)"
-                                         Text="@($"信心 {Fmt(item.Confidence)}")" />
+                            @if (item.Significance != Significance.Undetermined)
+                            {
+                                var sig = StatusStyles.Display(item.Significance);
+                                <StatusBadge Tone="sig.Tone" Text="@sig.Label" />
+                            }
+                            @if (item.Confidence.HasValue)
+                            {
+                                <StatusBadge Tone="@(item.Confidence < _detail.ConfidenceThreshold ? BadgeTone.Warn : BadgeTone.Mute)"
+                                             Text="@($"信心 {Fmt(item.Confidence)}")" />
+                            }
                             <MudButton Variant="Variant.Outlined" Class="ia-btn ia-btn--sm" Disabled="EditsDisabled"
                                        OnClick="() => StartEdit(item)">修正</MudButton>
                         }
@@ -395,29 +410,23 @@ else
                     <h2 class="card-title">檢查數值（Observation）</h2>
                     <span class="confirm-count">已確認 @ObservationConfirmedCount / @ObservationReviewCount</span>
                 </div>
-                @if (_detail.AiSuggestions.Count > 0)
-                {
-                    <details class="pad">
-                        <summary>待確認資料與來源（@_detail.AiSuggestions.Count）</summary>
-                        <ul>
-                            @foreach (var suggestion in _detail.AiSuggestions)
-                            {
-                                <li>@suggestion.Label：@suggestion.Text（@suggestion.SourceNote@if (suggestion.Pages.Count > 0)
-                                    {<text>・第 @string.Join("、", suggestion.Pages) 頁</text>}）</li>
-                            }
-                        </ul>
-                    </details>
-                }
                 <div class="ia-table-wrap">
-                    <table class="ia-table">
+                    <table class="ia-table observation-table">
+                        <colgroup>
+                            <col class="obs-confirm-col" />
+                            <col />
+                            <col />
+                            <col class="obs-code-col" />
+                            @if (!ReadOnly)
+                            {
+                                <col class="obs-action-col" />
+                            }
+                        </colgroup>
                         <thead>
                             <tr>
                                 <th scope="col" aria-label="覆核確認"></th>
                                 <th>項目</th>
-                                <th>數值</th>
-                                <th>單位</th>
-                                <th>參考範圍</th>
-                                <th>旗標</th>
+                                <th>數值／單位</th>
                                 <th>標準編碼</th>
                                 @if (!ReadOnly)
                                 {
@@ -428,7 +437,6 @@ else
                         <tbody>
                             @foreach (var row in _detail.Observations)
                             {
-                                var flag = StatusStyles.Display(row.Flag);
                                 var observationKey = row.Key ?? row.Item;
                                 var isEditing = _editingObsItem == observationKey;
                                 <tr>
@@ -444,7 +452,7 @@ else
                                             <button type="button" class="as-link" @onclick="() => HighlightObservation(row)">@row.Item</button>
                                         }
                                         else { @row.Item }
-                                        @if (row.Key is not null && row.SourcePage is { } sourcePage)
+                                        @if (!IsSinglePublishedPage && row.Key is not null && row.SourcePage is { } sourcePage)
                                         {
                                             <button type="button" class="as-link small ms-1 text-decoration-underline"
                                                     @onclick="() => HighlightObservation(row)" aria-label="@($"{row.Item}，第 {sourcePage} 頁")">
@@ -465,20 +473,24 @@ else
                                                        aria-label="@($"{row.Item} 數值")"
                                                        @bind:get="row.Value" @bind:set="value => EditObservation(row, value ?? string.Empty)"
                                                        @bind:event="oninput" disabled="@(EditsDisabled || row.Rejected)" />
+                                                @if (!string.IsNullOrWhiteSpace(row.Unit))
+                                                {
+                                                    <input class="ia-field obs-input" aria-label="@($"{row.Item} 單位")" value="@row.Unit" readonly />
+                                                }
                                             }
                                             else if (row.Key is not null && row.SourcePage is not null)
                                             {
                                                 <button type="button" class="as-link" @onclick="() => HighlightObservation(row)"
-                                                        aria-label="@($"查看 {row.Item} {row.Value} 的原始來源")">@row.Value</button>
+                                                        aria-label="@($"查看 {row.Item} {row.Value} 的原始來源")">@ObservationValueLabel(row)</button>
                                             }
                                             else
                                             {
-                                                @row.Value
+                                                @ObservationValueLabel(row)
                                             }
                                         </div>
-                                        @if (row.AiSourceNote is { } aiSource)
+                                        @if (ObservationSourceLabel(row) is { } sourceLabel)
                                         {
-                                            <div class="muted obs-secondary">@aiSource</div>
+                                            <div class="muted obs-secondary">@sourceLabel</div>
                                         }
                                         @if (row.OriginalValue is { } originalValue && originalValue != row.Value)
                                         {
@@ -487,9 +499,6 @@ else
                                         @if (row.Rejected) { <div class="muted obs-secondary">不採用</div> }
                                         else if (HasObservationConflict(row)) { <div class="muted obs-secondary">請先選擇採用來源</div> }
                                     </td>
-                                    <td>@row.Unit</td>
-                                    <td>@row.ReferenceRange</td>
-                                    <td><StatusBadge Tone="flag.Tone" Text="@flag.Label" /></td>
                                     <td>
                                         @if (HasObservationCode(row))
                                         {
@@ -531,7 +540,7 @@ else
                             }
                             @if (_detail.Observations.Count == 0)
                             {
-                                <tr><td colspan="@(ReadOnly ? 7 : 8)" class="empty-row">尚無檢查數值</td></tr>
+                                <tr><td colspan="@(ReadOnly ? 4 : 5)" class="empty-row">尚無檢查數值</td></tr>
                             }
                         </tbody>
                     </table>
@@ -604,7 +613,10 @@ else
                         }
                         @if (blockers.Count == 0 && _submission.Error is null)
                         {
-                            <span>覆核條件已完成</span>
+                            <span>@(RequiresDecisionWorkflow &&
+                                (!_detail.ReviewDraftVerified || _submission.HasUnsavedChanges(_detail) || _submission.NeedsVerification)
+                                ? "人工勾選已完成，送出前會儲存並驗證草稿。"
+                                : "覆核條件已完成")</span>
                         }
                     }
                 </span>
@@ -790,6 +802,35 @@ else
     private bool RequiresDecisionWorkflow => IsFormal && _detail is { } detail && _submission.RequiresWorkflow(detail);
 
     private static string Fmt(double? value) => value?.ToString("0.00") ?? "—";
+
+    private bool IsSinglePublishedPage =>
+        IsFormal && _detail is { PublicationVersion.Length: > 0, Pages: [{ Number: 1 }] };
+
+    private string FindingSourceLabel(ImportantResult item)
+    {
+        var source = item.Source.Replace("GPT 待確認", "AI 擷取", StringComparison.Ordinal);
+        if (IsSinglePublishedPage)
+            source = source.Replace("第 1 頁・", "", StringComparison.Ordinal)
+                .Replace("・第 1 頁", "", StringComparison.Ordinal);
+        return item.OriginalTitle is { } original && item.Title != original
+            ? $"人工修正・原始來源 {source}" : source;
+    }
+
+    private static string ObservationValueLabel(ObservationRow row) =>
+        string.IsNullOrWhiteSpace(row.Unit) ? row.Value : $"{row.Value} {row.Unit}";
+
+    private static string? ObservationSourceLabel(ObservationRow row)
+    {
+        if (row.OriginalValue is { } original && row.Value != original) return "人工修正";
+        return row.AiSourceNote switch
+        {
+            "GPT 候選與地端值一致・待確認" or "GPT 候選與地端值一致" => "AI 擷取・OCR 數值一致",
+            "此 GPT 候選與地端一致，另有衝突候選・待確認" => "AI 擷取・OCR 數值一致，另有衝突候選",
+            "GPT 來源可核對・待確認" => "AI 擷取",
+            { } note => note.Replace("GPT 與 OCR 衝突，待確認", "AI 擷取・與 OCR 數值衝突", StringComparison.Ordinal),
+            _ => null
+        };
+    }
 
     private ImportantResult? HighlightedResult => _detail?.ImportantResults.FirstOrDefault(r => r.Key == _highlightKey);
     private ObservationRow? HighlightedObservation => _detail?.Observations

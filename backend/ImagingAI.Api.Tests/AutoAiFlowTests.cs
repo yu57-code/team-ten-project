@@ -18,8 +18,8 @@ internal static class AutoAiFlowTests
         test("Automatic AI consent is protected and bound to owner, auth version, upload, mode and expiry", Consent);
         test("Automatic AI seals every published PNG and fails closed on replacement or missing files", Seal);
         test("Automatic AI saves once, reloads a candidate and rejects mismatched or tampered artifacts", Candidate);
-        foreach (var version in new[] { "synthetic-report-v2", "synthetic-report-v3", "synthetic-report-v4" })
-            test($"Automatic AI reads protected {version} candidates after the V5 switch", () => LegacyCandidate(version));
+        foreach (var version in new[] { "synthetic-report-v2", "synthetic-report-v3", "synthetic-report-v4", "synthetic-report-v5" })
+            test($"Automatic AI reads protected {version} candidates after the V6 switch", () => LegacyCandidate(version));
         test("Automatic AI requests preserve text, image and combined wire content and model metadata", WireModes);
         test("Automatic AI fallback only handles an explicit image input error with consent", Fallback);
         test("Automatic AI candidate projection preserves local values and represents conflicts and unknown confidence", Projection);
@@ -82,7 +82,7 @@ internal static class AutoAiFlowTests
         Check(saves.Count(result => result) == 1);
         Check(await f.Store.ReadCandidateAsync(42, 7, publication, default) is
         {
-            PromptVersion: "synthetic-report-v5", SchemaVersion: "medical_report_v1",
+            PromptVersion: "synthetic-report-v6", SchemaVersion: "medical_report_v1",
             Candidate.CaseSummary.Summary: "summary"
         });
         await ExpectFailure(() => f.Store.ReadCandidateAsync(42, 99, publication, default));

@@ -10,7 +10,7 @@ namespace ImagingAI.Api.Services;
 internal sealed class OpenAiResponsesClient
 {
     private const string Endpoint = "https://api.openai.com/v1/responses";
-    internal const string PromptVersion = "synthetic-report-v5";
+    internal const string PromptVersion = "synthetic-report-v6";
     internal const string SchemaVersion = "medical_report_v1";
     private const string Instructions = """
         General Instructions
@@ -33,15 +33,25 @@ internal sealed class OpenAiResponsesClient
         Report Type
 
         - Identify the report type using the supplied report title and clinical content.
-        - Prefer the exact report type names supported by the existing local report type catalog.
-        - Built-in local names include 心導管檢查報告, 心臟超音波報告, 電腦斷層（CT）檢查報告,
-          胸部 X 光檢查報告, 攜帶式心電圖記錄檢查, and 上消化道內視鏡檢查報告.
-        - For clearly identified cardiac catheterization reports, use `心導管檢查報告`.
+        - Express the report type in the original clinical language, such as "Cardiac catheterization report"
+          for an English report or "心導管檢查報告" for a Traditional Chinese report when clearly supported.
         - Do not classify every cardiology-related report as a cardiac catheterization report.
         - If the report type cannot be reliably determined, return JSON null.
         - Do not invent unsupported report type names.
 
-        Your report_type is supplementary to the locally identified report type.
+        Your report_type is supplementary to the locally identified report type. It cannot override a locally verified
+        report type, existing report type codes, or catalog selection.
+
+        Clinical Language
+
+        - Determine the predominant language from the clinical body of the report. Hospital names, report titles,
+          administrative fields, and interface language alone do not determine the clinical language.
+        - Use English for English reports, Traditional Chinese for Traditional Chinese reports, and the predominant
+          clinical language for other or mixed-language reports. Apply this to report_type, summary, conclusion,
+          key_findings text, observation item names, and any other generated clinical text.
+        - Preserve original medical terminology, anatomy and vessel names, abbreviations and units such as SpO2, HR,
+          BP, RRA, AO, LAD, RCA, LCX, mmHg and BPM. Preserve formal conclusion wording where needed to avoid
+          a change in meaning. Keep schema keys, types, and fixed codes unchanged.
 
         Clinical Summary and Conclusion
 
@@ -103,11 +113,19 @@ internal sealed class OpenAiResponsesClient
         Requirements:
 
         - Describe exactly one independently reviewable clinical finding or measurement highlight per entry.
-          Never combine findings from different anatomical or vascular sites (such as RRA and AO), times, or measurement rows.
-        - Use a short, objective phrase, such as "RRA pressure: 159/69 mmHg" or "AO systolic pressure: 145 mmHg".
+        - Use a short, objective phrase. An individual reading must retain its own site, time and unit as needed.
           Aim for at most 20 English words per finding, or comparable brevity in other languages.
           Retain necessary clinical qualifiers even when they require more words.
-        - Exclude patient demographics, including age and sex, and omit brands, consumables, and routine vital signs.
+        - One finding may summarize the range of a single measurement type from a complete, legible relevant table.
+          Check the minimum and maximum against all readings in that scope. Keep the measurement type and units
+          consistent. State the covered sites or times when the range spans multiple sites or times. Do not mix
+          measurement types, units or unrelated tables, or present a cross-site range as a single-site range.
+        - If the table is incomplete, the evidence insufficient, or the extrema cannot be calculated reliably,
+          retain individually supported readings instead of estimating a range. Keep eligible individual Observation
+          candidates even when the Key Findings include a range.
+        - Exclude patient demographics such as age, sex, name and date of birth, and exclude administrative details.
+          Include a device brand, specification or consumable only when explicitly relevant to a clinical result.
+          Omit routine vital signs without independent clinical importance.
         - Do not infer diagnoses, severity, or medical recommendations.
           Use highest, lowest, peak, significant, abnormal, or similar terms only when explicitly documented or directly
           supported by complete relevant measurements on the supplied pages. Do not infer clinical severity from a number alone.
@@ -122,7 +140,9 @@ internal sealed class OpenAiResponsesClient
         - Each finding must include `source_refs` using the supplied evidence identifiers when available.
           For OCR evidence, cite only blocks directly supporting that finding from the same row, starting with the exact value block
           when present. Include a column name, site, time, or unit header only when necessary and unambiguously linked to that
-          same measurement. Never pair evidence across measurement rows or cite unrelated blocks.
+          same measurement. Never pair an individual reading with evidence from another row. For a range, cite
+          the relevant value blocks across rows of that same table and the necessary headers establishing scope,
+          measurement type and unit. Never cite unrelated rows, invent IDs, page numbers or coordinates.
 
         Observations
 

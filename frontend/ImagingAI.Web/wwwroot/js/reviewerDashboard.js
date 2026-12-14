@@ -1,6 +1,20 @@
 const requests = new Map();
 
-export async function read(id, path) {
+export function read(id, path) {
+    return readResponse(id, path, async response => ({
+        status: response.status, body: await response.text()
+    }));
+}
+
+export function readStructuredStream(id, path) {
+    // Three ASCII status bytes precede the UTF-8 body. The Blob travels as a JS stream reference.
+    return readResponse(id, path, async response => new Blob([
+        String(response.status),
+        response.ok ? await response.blob() : ""
+    ]));
+}
+
+async function readResponse(id, path, consume) {
     const controller = new AbortController();
     requests.set(id, controller);
     try {
@@ -8,7 +22,7 @@ export async function read(id, path) {
             credentials: "same-origin", mode: "same-origin", cache: "no-store", redirect: "error",
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
         });
-        return { status: response.status, body: await response.text() };
+        return await consume(response);
     } finally {
         requests.delete(id);
     }

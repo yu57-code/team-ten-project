@@ -16,6 +16,85 @@ internal static class ReviewerSubmissionTests
 {
     internal static void Register(Action<string, Func<Task>> test)
     {
+        test("Rendered review preserves source labels and uses a five-column Observation table", async () =>
+        {
+            foreach (var multipage in new[] { false, true })
+            {
+                var detail = new Fixture(alreadySaved: true).Visible;
+                detail.Pages.Add(new(1, []));
+                if (multipage) detail.Pages.Add(new(2, []));
+                detail.ImportantResults[0] = new()
+                {
+                    Key = "finding", Source = "GPT 待確認・第 1 頁", Title = "finding",
+                    Significance = Significance.Undetermined
+                };
+                detail.Observations[0] = new()
+                {
+                    Key = "hr-a", Item = "HR", Unit = "BPM", Value = "69", SourcePage = 1,
+                    AiSourceNote = "GPT 候選與地端值一致・待確認"
+                };
+                detail.Observations[1] = new()
+                {
+                    Key = "spo2", Item = "SpO2", Unit = "%", Value = "96", SourcePage = 1,
+                    AiSourceNote = "地端 OCR 座標配對・待確認"
+                };
+                detail.Observations.Add(new()
+                {
+                    Key = "edited", Item = "score", Unit = "", Value = "22", OriginalValue = "21",
+                    AiSourceNote = "GPT 來源可核對・待確認"
+                });
+                detail.AiSuggestions.Add(new("未採用候選", "hidden candidate content", [1], "fixture"));
+                await WithReviewRenderer(detail, (renderer, _) =>
+                {
+                    Check(renderer.ContainsText("69 BPM") && renderer.ContainsText("96 %") &&
+                        renderer.ContainsText("數值／單位") && renderer.ContainsText("標準編碼"), "visible Observation fields changed");
+                    Check(renderer.ContainsText("AI 擷取・OCR 數值一致") && renderer.ContainsText("地端 OCR 座標配對") &&
+                        renderer.ContainsText("人工修正"), "AI, OCR or edited source was mislabeled");
+                    Check(renderer.ContainsText("AI 擷取・第 1 頁") == multipage &&
+                        renderer.HasAttribute("aria-label", "HR，第 1 頁") == multipage, "page labels did not follow document page count");
+                    foreach (var label in new[] { "GPT 待確認", "待判定", "信心 —", "參考範圍", "旗標", "待確認資料與來源", "hidden candidate content" })
+                        Check(!renderer.ContainsText(label), $"unexpected review label: {label}");
+                    Check(renderer.HasAttribute("aria-label", "編輯 HR"), "Observation edit action is missing");
+                    return Task.CompletedTask;
+                });
+            }
+        });
+        test("Rendered review uses one plain-language source warning and distinguishes unverified drafts", async () =>
+        {
+            var detail = new Fixture().Visible;
+            detail.AiSuggestions.Add(new("開發人工覆核警告", "地端可辨識 8 列", [1], "fixture"));
+            detail.AiSuggestions.Add(new("開發人工覆核警告", "引用完整涵蓋 2 列", [1], "fixture"));
+            await WithReviewRenderer(detail, (renderer, _) =>
+            {
+                const string message = "部分 AI 擷取內容尚未完成自動來源驗證，請人工核對原始報告。";
+                Check(renderer.CountText(message) == 1 && !renderer.ContainsText("地端可辨識") &&
+                    !renderer.ContainsText("引用完整涵蓋"), "source details were repeated in the rendered review");
+                Check(renderer.SubmitEnabled() && renderer.ContainsText("送出前會儲存並驗證草稿") &&
+                    !renderer.ContainsText("覆核條件已完成"), "unverified draft status or button was incorrect");
+                return Task.CompletedTask;
+            });
+        });
+        test("Rendered AI summary keeps one review instruction and no technical warning duplicate", async () =>
+        {
+            var detail = new Fixture(alreadySaved: true).Visible;
+            const string text = "The report records its examination and measurements.";
+            var index = detail.RequiredFields.FindIndex(field => field.Key == "case_summary");
+            detail.RequiredFields[index] = new()
+            {
+                Key = "case_summary", Label = "摘要／結論", Kind = FieldKind.TextArea,
+                Hint = "僅供草稿覆核，來源證據不足", Value = text
+            };
+            detail.ReviewedSummary = text;
+            detail.AiSuggestions.Add(new("開發摘要覆核警告", "自動語意或 OCR 定位未完成", [1], "fixture"));
+            await WithReviewRenderer(detail, (renderer, _) =>
+            {
+                Check(renderer.ContainsText("AI 生成") && renderer.CountText("以上內容由 AI 生成，請核對原始報告後確認。") == 1 &&
+                    renderer.ContainsText("已核對摘要／結論") && !renderer.ContainsText("來源證據不足") &&
+                    !renderer.ContainsText("自動語意或 OCR 定位未完成") && renderer.SubmitEnabled(),
+                    "AI summary instruction, quiet warning or existing submit control was lost");
+                return Task.CompletedTask;
+            });
+        });
         test("Reviewer submit ignores manual warning suggestions and blocks an empty approval", () =>
         {
             var fixture = new Fixture(alreadySaved: true);
@@ -396,6 +475,7 @@ internal static class ReviewerSubmissionTests
         return new()
         {
             CaseId = clone.CaseId, MaskedMrn = clone.MaskedMrn, Version = version ?? clone.Version, Status = clone.Status,
+            Pages = clone.Pages,
             PublicationVersion = source ?? clone.PublicationVersion, FieldSourceVersion = clone.FieldSourceVersion,
             OcrAttemptId = clone.OcrAttemptId, ReviewDraftVerified = verified ?? clone.ReviewDraftVerified,
             DraftSourceConflict = conflict ?? clone.DraftSourceConflict,
@@ -490,8 +570,17 @@ internal static class ReviewerSubmissionTests
         public bool SubmitEnabled() => FindAttributes("aria-describedby", "review-submit-status")
             .All(attribute => attribute.AttributeName != "disabled");
 
-        public bool ContainsText(string text) => GetFrames(_root).Any(frame =>
-            frame.FrameType == RenderTreeFrameType.Text && frame.TextContent.Contains(text, StringComparison.Ordinal));
+        public bool ContainsText(string text) => CountText(text) > 0;
+
+        public int CountText(string text) => GetFrames(_root).Count(frame => frame.FrameType switch
+        {
+            RenderTreeFrameType.Text => frame.TextContent.Contains(text, StringComparison.Ordinal),
+            RenderTreeFrameType.Markup => frame.MarkupContent.Contains(text, StringComparison.Ordinal),
+            _ => false
+        });
+
+        public bool HasAttribute(string name, string value) => GetFrames(_root).Any(frame =>
+            frame.FrameType == RenderTreeFrameType.Attribute && frame.AttributeName == name && Equals(frame.AttributeValue, value));
 
         private IReadOnlyList<RenderTreeFrame> FindAttributes(string name, string value)
         {

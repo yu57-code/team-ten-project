@@ -14,9 +14,14 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
 
     internal sealed record PressureRow(ReviewOcrSourceDto Time, ReviewOcrSourceDto Sys,
         ReviewOcrSourceDto Dias, ReviewOcrSourceDto Hr, ReviewOcrSourceDto? Site, ReviewOcrSourceDto? Mean,
-        ReviewOcrSourceDto Title);
+        ReviewOcrSourceDto Title, ReviewOcrSourceDto SysHeader, ReviewOcrSourceDto DiasHeader);
 
     private sealed record Line(ReviewOcrSourceDto[] Blocks);
+    private sealed record PressureCell(string Kind, ReviewOcrSourceDto Title, ReviewOcrSourceDto Header,
+        ReviewOcrSourceDto Time, ReviewOcrSourceDto Value, ReviewOcrSourceDto? Unit = null);
+    private sealed record PressureInterval(string Kind, decimal Low, decimal High);
+    private readonly List<PressureCell> pressureCells = [];
+    private readonly List<(ReviewOcrSourceDto Table, ReviewOcrSourceDto Time)> measurementRows = [];
 
     private const string ScalarPattern = @"[+-]?\d+(?:\.\d+)?";
     private const string NumberPattern = ScalarPattern + @"(?:/\d+(?:\.\d+)?){0,2}";
@@ -34,9 +39,15 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
     private static readonly Regex MeasurementContext = new(@"(?:\b(?:BP|HR|SpO2|blood pressure|heart rate|mmHg|BPM)\b|血壓|心率|心跳|血氧)", MatchOptions);
     private static readonly Regex PressureContext = new(@"\b(?:BP|blood pressure|mmHg|systolic|diastolic)\b|血壓|收縮壓|舒張壓", MatchOptions);
     private static readonly Regex HeartRateContext = new(@"\b(?:HR|heart rate|BPM)\b|心率|心跳", MatchOptions);
-    private static readonly Regex PressureRange = new(
-        @"^(?:Pressure Summary(?:\s*\(mmHg\))?(?:\s*:\s*|\s+))?(?<column>systolic(?:\s+(?:BP|blood pressure))?|sys|收縮壓|diastolic(?:\s+(?:BP|blood pressure))?|dias|舒張壓|heart rate|HR|心率|心跳)(?:\s*(?:range|範圍))?\s*:?\s*(?<low>\d+(?:\.\d+)?)\s*(?:[~–—-]|至|\bto\b)\s*(?<high>\d+(?:\.\d+)?)\s*(?<unit>mmHg|BPM)$",
+    private static readonly Regex WholeTableScope = new(
+        @"^(?:across all (?:recorded )?(?:sites|time points)(?: and (?:sites|time points))?|全表|各部位|各時間點)\s*:\s*",
         MatchOptions);
+    private static readonly Regex PressureRange = new(
+        @"^(?:Pressure Summary(?:\s*\(mmHg\))?(?:\s*:\s*|\s+))?(?<column>systolic(?:\s+(?:BP|(?:blood )?pressure))?|sys|收縮壓|diastolic(?:\s+(?:BP|(?:blood )?pressure))?|dias|舒張壓|heart rate|HR|心率|心跳)(?:\s*(?:range|範圍))?\s*:?\s*(?<low>\d+(?:\.\d+)?)\s*(?:[~–—-]|至|\bto\b)\s*(?<high>\d+(?:\.\d+)?)\s*(?<unit>mmHg|BPM)$",
+        MatchOptions);
+    private static readonly Regex ManualRange = new(
+        $@"^(?<name>[\p{{L}}\p{{N}} ]+?)(?:\s+(?:(?:ranges?|ranged|ranging|was|were|is|are)\s+)?(?:from|between)\s+|\s+(?:ranges?|ranged)\s*:?\s*|\s*(?:範圍|介於|為)\s*:?\s*|\s*:\s*|\s+)(?<low>{NumberPattern})\s*(?:[~–—−-]|至|\bto\b|\band\b)\s*(?<high>{NumberPattern})\s*(?<unit>mmHg|BPM|%)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex MultiMeasurement = new(@"\b(?:(?:BP|HR|SpO2)\s*[:=]?\s*)?\d+(?:/\d+){0,2}(?:\s*(?:mmHg|BPM|%))?\s*(?:,|、|;|及|和|\band\b)\s*\d+(?:/\d+){0,2}", MatchOptions);
 
     public List<Measurement> Local { get; } = [];
@@ -46,9 +57,51 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
 
     // Read existing OCR table columns for manual evidence only. This creates no Observation.
     internal IReadOnlyList<ReviewOcrSourceDto> FindSupplyEvidence(string claim, IReadOnlyList<ReviewOcrSourceDto> cited)
+        => ReadSupplyEvidence(cited.Select(source => source.Page).ToHashSet(),
+            (item, size, manufacturer) => cited.Contains(size) && cited.Contains(manufacturer) &&
+                NormalizeSupply(claim) == NormalizeSupply($"{item.Text} {size.Text}, {manufacturer.Text}"))
+            is [var unique] ? unique : [];
+
+    internal IReadOnlyList<ReviewOcrSourceDto> FindReportOverviewEvidence(string claim)
+    {
+        var text = claim.Normalize(System.Text.NormalizationForm.FormKC).Trim().TrimEnd('.', '。');
+        var deviceList = Regex.Match(text,
+            @"^(?:(?:the report|the (?:supplies|equipment) (?:summary|table)) (?:documents|lists|records) |(?:documented|listed) (?:supplies|devices|equipment) include |(?:報告|器材表|耗材表)(?:記載|列出))(?<items>.+)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (deviceList.Success)
+        {
+            var rows = new List<ReviewOcrSourceDto>();
+            foreach (var entry in Regex.Split(deviceList.Groups["items"].Value, @"\s*(?:,|、|，|\band\b|及|與)\s*",
+                RegexOptions.IgnoreCase).Where(entry => entry.Length > 0))
+            {
+                var name = Regex.Replace(entry.Trim(), @"^(?:a|an|the)\s+", "", RegexOptions.IgnoreCase);
+                var matches = ReadSupplyEvidence(index.Blocks.Select(block => block.Page).ToHashSet(),
+                    (item, _, _) => string.Equals(item.Text.Trim(), name, StringComparison.OrdinalIgnoreCase) ||
+                        Regex.IsMatch(name, @"^[a-z]+s?$", RegexOptions.IgnoreCase) &&
+                        Regex.IsMatch(item.Text, $@"\b{Regex.Escape(name.TrimEnd('s', 'S'))}s?\b", RegexOptions.IgnoreCase));
+                if (matches.Count == 0) return [];
+                rows.AddRange(matches.SelectMany(row => row));
+            }
+            return rows.Distinct().ToArray();
+        }
+
+        // A report heading supports the examination type, without implying a completed intervention.
+        var heading = Regex.Replace(text, @"^(?:the report (?:describes|documents|records) (?:an? )?|本報告(?:記載|為))",
+            "", RegexOptions.IgnoreCase);
+        if (heading == text) return [];
+        var title = Regex.Replace(heading, @"\s+(?:examination|study|report)$|(?:檢查報告|報告)$",
+            "", RegexOptions.IgnoreCase);
+        return index.Blocks.Where(block => Regex.IsMatch(block.Text, @"(?:\breport|\bexamination|檢查報告)\s*$",
+                RegexOptions.IgnoreCase) && string.Equals(title, Regex.Replace(block.Text.Trim(),
+                @"\s+(?:examination|study|report)$|(?:檢查報告|報告)$", "", RegexOptions.IgnoreCase),
+                StringComparison.OrdinalIgnoreCase)).Take(2).ToArray() is [var single] ? [single] : [];
+    }
+
+    private List<ReviewOcrSourceDto[]> ReadSupplyEvidence(HashSet<int> pages,
+        Func<ReviewOcrSourceDto, ReviewOcrSourceDto, ReviewOcrSourceDto, bool> supports)
     {
         var matches = new List<ReviewOcrSourceDto[]>();
-        foreach (var page in index.Blocks.Where(block => cited.Any(source => source.Page == block.Page))
+        foreach (var page in index.Blocks.Where(block => pages.Contains(block.Page))
             .GroupBy(block => block.Page))
         {
             foreach (var title in page.Where(block => Label(block.Text) == "SUPPLIES SUMMARY"))
@@ -63,15 +116,13 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
                     var size = Cell(line, columns["SIZE"]);
                     var manufacturer = Cell(line, columns["MANUFACTURER"]);
                     var item = Cell(line, columns["ITEM NAME"]);
-                    if (size is null || manufacturer is null || item is null ||
-                        !cited.Contains(size) || !cited.Contains(manufacturer) ||
-                        NormalizeSupply(claim) != NormalizeSupply($"{item.Text} {size.Text}, {manufacturer.Text}")) continue;
+                    if (size is null || manufacturer is null || item is null || !supports(item, size, manufacturer)) continue;
                     matches.Add([title, columns["SIZE"].Header, columns["MANUFACTURER"].Header,
                         columns["ITEM NAME"].Header, time, size, manufacturer, item]);
                 }
             }
         }
-        return matches is [var unique] ? unique : [];
+        return matches;
     }
 
     private static string NormalizeSupply(string value) =>
@@ -118,6 +169,7 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
         foreach (var line in lines.Skip(firstReading))
         {
             if (Cell(line, columns["TIME"]) is not { } time || !Time.IsMatch(time.Text)) break;
+            measurementRows.Add((title, time));
             foreach (var (name, unit) in new[] { ("SpO2", "%"), ("HR", "BPM"), ("BP", "mmHg") })
             {
                 var column = columns[Label(name)];
@@ -126,6 +178,7 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
                 if (unitBlock is null || !SameUnit(unitBlock.Text, unit) || value is null ||
                     !(name == "BP" ? Number : Scalar).IsMatch(value.Text)) continue;
                 Local.Add(new(name, value.Text, CleanUnit(unitBlock.Text), value, [column.Header, unitBlock, time, value]));
+                pressureCells.Add(new(Label(name), title, column.Header, time, value, unitBlock));
             }
         }
     }
@@ -172,9 +225,23 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
             }
 
             var site = Cell(line, columns["SITE"]);
+            measurementRows.Add((title, time));
+            AddPressureCell("SYS", sys);
+            AddPressureCell("DIAS", dias);
+            AddPressureCell("HR", hr);
+            if (mean is not null && NumericCell(line, mean) is { } meanValue)
+                pressureCells.Add(new("MEAN", title, mean.Header, time, meanValue));
+
+            void AddPressureCell(string kind, ReviewOcrSourceDto? value)
+            {
+                if (value is not null)
+                    pressureCells.Add(new(kind, title, columns[kind].Header, time, value));
+            }
+
             if (site is null || sys is null || dias is null || hr is null) PressureRowsComplete = false;
             if (sys is null || dias is null || hr is null) continue;
-            PressureRows.Add(new(time, sys, dias, hr, site, mean is null ? null : NumericCell(line, mean), title));
+            PressureRows.Add(new(time, sys, dias, hr, site, mean is null ? null : NumericCell(line, mean),
+                title, columns["SYS"].Header, columns["DIAS"].Header));
         }
         if (PressureRows.Count == first) PressureRowsComplete = false;
     }
@@ -240,12 +307,113 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
     internal bool SupportsPressureRanges(string claim, IReadOnlyList<ReviewOcrSourceDto> comparison)
     {
         if (!HasCompletePressureEvidence(comparison)) return false;
+        return ReadPressureIntervals(claim) is { } intervals && intervals.All(interval =>
+        {
+            var values = PressureRows.Select(row => ReadNumber(interval.Kind switch
+            {
+                "SYS" => row.Sys.Text,
+                "DIAS" => row.Dias.Text,
+                _ => row.Hr.Text
+            }));
+            return values.Min() == interval.Low && values.Max() == interval.High;
+        });
+    }
+
+    internal IReadOnlyList<ReviewOcrSourceDto> FindManualPressureRangeEvidence(string claim,
+        IReadOnlyList<int> pages, IReadOnlyList<ReviewOcrSourceDto> cited, out bool fullyCited, out bool conflict)
+    {
+        fullyCited = false;
+        conflict = false;
         var normalized = claim.Normalize(System.Text.NormalizationForm.FormKC).Trim().TrimEnd('。', '.');
+        var intervals = normalized.Split([',', ';', '、', '\n']).Select(clause =>
+        {
+            var text = Regex.Replace(clause.Trim(), @"^the (?:pressure summary|measurement table) (?:shows|records|indicates)\s+",
+                "", RegexOptions.IgnoreCase);
+            var scoped = Regex.Replace(WholeTableScope.Replace(text, "", 1),
+                @"\s+across (?:all|different|multiple) (?:recorded |anatomical )?(?:sites|time points)$", "",
+                RegexOptions.IgnoreCase);
+            var match = ManualRange.Match(scoped);
+            return (Match: match, Kind: ManualRangeKind(match.Groups["name"].Value));
+        }).ToArray();
+        if (intervals.Any(interval => !interval.Match.Success)) return [];
+        var tables = pressureCells.GroupBy(cell => cell.Title).ToArray();
+        var referencedTables = tables.Where(table => cited.Contains(table.Key) ||
+            table.Any(cell => cited.Contains(cell.Header) || cited.Contains(cell.Value) || cited.Contains(cell.Time))).ToArray();
+        var candidates = referencedTables.Length == 0 ? tables : referencedTables;
+        var matchingPages = candidates.Where(table => pages.Contains(table.Key.Page) &&
+            intervals.All(interval => table.Any(cell => cell.Kind == interval.Kind))).Take(2).ToArray();
+        if (matchingPages is not [var table]) return [];
+        var evidence = new List<ReviewOcrSourceDto> { table.Key };
+        var times = measurementRows.Where(row => row.Table == table.Key).Select(row => row.Time).Distinct().ToArray();
+        var covered = true;
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (interval, kind) in intervals)
+        {
+            if (!seen.Add(kind)) return [];
+            var unit = kind switch { "HR" => "BPM", "SPO2" => "%", _ => "mmHg" };
+            if (!SameUnit(interval.Groups["unit"].Value, unit))
+            {
+                conflict = true;
+                return [];
+            }
+            var cells = table.Where(cell => cell.Kind == kind && (cell.Unit is not null
+                ? SameUnit(cell.Unit.Text, unit) : table.Key.Text.Trim().EndsWith("(mmHg)", StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (cells.Length == 0) return [];
+            var low = ReadComponents(interval.Groups["low"].Value);
+            var high = ReadComponents(interval.Groups["high"].Value);
+            var values = cells.Select(cell => ReadComponents(cell.Value.Text)).ToArray();
+            // Partial OCR can support a manual review only when both reported extrema are
+            // visible in the same column and none of its readable values contradicts them.
+            if (low.Length == 0 || low.Length != high.Length || values.Any(value => value.Length != low.Length)) return [];
+            conflict = Enumerable.Range(0, low.Length).Any(column =>
+                values.Min(value => value[column]) < low[column] || values.Max(value => value[column]) > high[column]);
+            var unreadRows = times.Length - cells.Select(cell => cell.Time).Distinct().Count();
+            var missingExtrema = (values.Any(value => value.SequenceEqual(low)) ? 0 : 1) +
+                (low.SequenceEqual(high) || values.Any(value => value.SequenceEqual(high)) ? 0 : 1);
+            // Only an unreadable cell in this same column can account for a missing endpoint.
+            // The row anchor is evidence of the gap, not of the value the reviewer confirmed.
+            if (unreadRows == 0 && missingExtrema > 0) conflict = true;
+            if (conflict || missingExtrema > unreadRows) return [];
+            evidence.AddRange(cells.SelectMany(cell => new[] { cell.Header, cell.Time, cell.Value }));
+            evidence.AddRange(cells.Select(cell => cell.Unit).OfType<ReviewOcrSourceDto>());
+            if (unreadRows > 0) evidence.AddRange(times);
+            covered &= unreadRows == 0 && cells.All(cell => cited.Contains(cell.Value));
+        }
+        fullyCited = covered;
+        return evidence.Distinct().ToArray();
+    }
+
+    private static string ManualRangeKind(string name) => Label(name) switch
+    {
+        "SYSTOLIC" or "SYSTOLIC PRESSURE" or "SYSTOLIC PRESSURES" or "SYSTOLIC BLOOD PRESSURE" or "SYSTOLIC BP" or "收縮壓" => "SYS",
+        "DIASTOLIC" or "DIASTOLIC PRESSURE" or "DIASTOLIC PRESSURES" or "DIASTOLIC BLOOD PRESSURE" or "DIASTOLIC BP" or "舒張壓" => "DIAS",
+        "MEAN ARTERIAL PRESSURE" or "MAP" or "平均動脈壓" or "平均壓" => "MEAN",
+        "心率" or "心跳" => "HR",
+        "血壓" => "BP",
+        "血氧" or "血氧飽和度" => "SPO2",
+        var label => label
+    };
+
+    private static decimal[] ReadComponents(string text)
+    {
+        var pieces = text.Split('/');
+        var numbers = new decimal[pieces.Length];
+        for (var i = 0; i < pieces.Length; i++)
+            if (!decimal.TryParse(pieces[i], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out numbers[i])) return [];
+        return numbers;
+    }
+
+    internal static bool IsTableTime(string text) => Time.IsMatch(text);
+
+    private static IReadOnlyList<PressureInterval>? ReadPressureIntervals(string claim)
+    {
+        var normalized = claim.Normalize(System.Text.NormalizationForm.FormKC).Trim().TrimEnd('。', '.');
+        var intervals = new List<PressureInterval>();
         foreach (var clause in normalized.Split([',', ';', '、', '\n']))
         {
-            var match = PressureRange.Match(clause.Trim());
-            if (!match.Success) return false;
+            var match = PressureRange.Match(WholeTableScope.Replace(clause.Trim(), "", 1));
+            if (!match.Success) return null;
             var column = Label(match.Groups["column"].Value);
             var kind = column switch
             {
@@ -255,19 +423,14 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
                 _ when column.StartsWith("SYSTOLIC", StringComparison.Ordinal) => "SYS",
                 _ => "DIAS"
             };
-            if (!seen.Add(kind) || !SameUnit(match.Groups["unit"].Value, kind == "HR" ? "BPM" : "mmHg"))
-                return false;
-            var values = PressureRows.Select(row => ReadNumber(kind switch
-            {
-                "SYS" => row.Sys.Text,
-                "DIAS" => row.Dias.Text,
-                _ => row.Hr.Text
-            }));
-            if (!decimal.TryParse(match.Groups["low"].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var low) ||
+            if (intervals.Any(interval => interval.Kind == kind) ||
+                !SameUnit(match.Groups["unit"].Value, kind == "HR" ? "BPM" : "mmHg") ||
+                !decimal.TryParse(match.Groups["low"].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var low) ||
                 !decimal.TryParse(match.Groups["high"].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var high) ||
-                values.Min() != low || values.Max() != high) return false;
+                low > high) return null;
+            intervals.Add(new(kind, low, high));
         }
-        return seen.Count > 0;
+        return intervals;
     }
 
     public Measurement? ReadCitedMeasurement(string item, string value, string unit, IReadOnlyList<ReviewOcrSourceDto> sources)
