@@ -6,10 +6,32 @@ namespace ImagingAI.Api.Services;
 internal static class ReviewerDecisionPolicy
 {
     internal sealed record Approval(List<ReviewObservationRowDto> Observations, List<ReviewImportantResultDto> Results,
-        IReadOnlyList<ReviewImportantResultDto> PressureSummaries);
+        IReadOnlyList<ReviewImportantResultDto> PressureSummaries)
+    {
+        internal IReadOnlyList<ReviewApprovalBlockDto> Warnings { get; init; } = [];
+        internal IReadOnlyList<ReviewOcrSourceDto> SummaryWarningSources { get; init; } = [];
+        internal IReadOnlyDictionary<string, IReadOnlyList<ReviewOcrSourceDto>> FindingWarningSources { get; init; } =
+            new Dictionary<string, IReadOnlyList<ReviewOcrSourceDto>>();
+    }
+
+    private static readonly Regex LungNodule = new(
+        @"^(?:(?<side>left|right) (?:lung|pulmonary) nodule|(?:pulmonary )?nodule in (?:the )?(?<side>left|right) lung)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex MeasurementGroupHeading = new(
+        @"^(?:vital signs|measurements|observations)(?: recorded)?(?: include[d]?)?(?:\s*:\s*|\s+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex MeasurementGroupSeparator = new(
+        @"\s*(?:,|;|、)\s*(?:and\s+)?|\s+and\s+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     public static string Summary(CaseReviewDetailDto detail) =>
         detail.RequiredFields.FirstOrDefault(field => field.Key == "case_summary")?.Value ?? "";
+
+    internal static bool HasAdoptedData(CaseReviewDetailDto detail) => Summary(detail).Split('\n').Any(line =>
+        line.Trim() is not ("" or ReviewerSummaryEvidence.SummaryLabel or ReviewerSummaryEvidence.ConclusionLabel)) ||
+        detail.Observations.Any(row => !row.Rejected) || detail.ImportantResults.Any(item => !item.Rejected);
+
+    internal static ReviewApprovalBlockDto EmptyApproval() => new("empty_approval", "尚無採用的檢查數值、重要結果或結論。");
 
     public static bool UsesWorkflow(CaseReviewDetailDto detail) => detail.AggregateSummaryPending ||
         detail.Observations.Count > 0 || detail.ImportantResults.Count > 0 ||
@@ -76,8 +98,8 @@ internal static class ReviewerDecisionPolicy
         if (submitted.ReviewedSummary != Summary(submitted))
             blocks.Add(new("summary_unconfirmed", "請明確核對摘要／結論，留空時也須確認。", "case_summary"));
         if (blocks.Count > 0) return blocks;
-        if (acceptedRows.Count == 0 && acceptedResults.Count == 0 && string.IsNullOrWhiteSpace(Summary(submitted)))
-            return [new("empty_approval", "尚無採用的檢查數值、重要結果或結論。")];
+        if (!HasAdoptedData(submitted))
+            return [EmptyApproval()];
         if (!current.ReviewDraftVerified || !DecisionsMatch(current, submitted))
             return [new("draft_version_mismatch", "請先儲存這次人工覆核草稿，再送出相同版本。")];
 
@@ -96,6 +118,16 @@ internal static class ReviewerDecisionPolicy
         var rejectedFindings = submitted.ImportantResults.Where(item => item.Rejected).ToArray();
         var pressureSummaries = new List<ReviewImportantResultDto>();
         var supportedFindings = new List<string>();
+        var warnings = new List<ReviewApprovalBlockDto>();
+        var findingWarningSources = new Dictionary<string, IReadOnlyList<ReviewOcrSourceDto>>(StringComparer.Ordinal);
+        var summaryWarningSources = new List<ReviewOcrSourceDto>();
+        var manualSources = new Dictionary<string, string>(StringComparer.Ordinal);
+        var verifiedBlocks = current.DevelopmentManualReview && current.SummaryEvidence?.Matches(current) == true
+            ? current.SummaryEvidence!.Blocks.ToLookup(block => (block.Page, block.BlockId)) : null;
+        var rejectedBlocks = rejectedFindings.SelectMany(item => current.OcrSources.GetValueOrDefault(item.Key)?.Blocks ?? [])
+            .Select(block => (block.Page, block.BlockId)).ToHashSet();
+        var rejectedClaims = rejectedFindings.SelectMany(item => new[] { item.Title, item.OriginalTitle }).OfType<string>()
+            .Select(ManualClaimKey).ToHashSet(StringComparer.Ordinal);
         foreach (var item in acceptedResults)
         {
             void Block(string code, string message) => blocks.Add(new(code, message, "importantResults", item.Key));
@@ -147,10 +179,46 @@ internal static class ReviewerDecisionPolicy
                     SharesValueBlock(current, item.Key, row.Key))) ||
                 rejectedFindings.Any(rejected => NormalizeClaim(rejected.Title) == NormalizeClaim(item.Title)))
                 Block("finding_rejected_claim", "重要結果與已選擇不採用的資料重疊，請核對採用來源。");
-            else if (!matchedLine && !matchedMeasurement)
-                Block("finding_claim_unverified", "重要結果的修正內容無法由引用原文或同一來源的採用數值驗證。");
-            else if (matchedLine || matchedMeasurement)
-                supportedFindings.Add(item.Title);
+            else
+            {
+                var claimKey = ManualClaimKey(item.Title);
+                var sources = verifiedBlocks is not null && SourceProblem(current, item.Key, item.SourcePage, item.SourceLineKey) is null
+                    ? current.OcrSources[item.Key].Blocks : [];
+                var eligibleSources = sources.Count > 0 && !rejectedClaims.Contains(claimKey) &&
+                    sources.All(block => !rejectedBlocks.Contains((block.Page, block.BlockId)) &&
+                        verifiedBlocks![(block.Page, block.BlockId)].Any(original => original == block));
+                var matchesReport = eligibleSources && ManualReportStatement(item.Title) is { } core &&
+                    MatchesCompleteCitedStatement(current, sources, verifiedBlocks!, core);
+                var measurementSources = eligibleSources && !matchesReport && !matchedLine && !matchedMeasurement && item.EvidenceReviewed
+                    ? MatchCitedMeasurementGroup(current, item.Title, sources, supportedMeasurements, verifiedBlocks!, rejectedBlocks) : [];
+                if (eligibleSources && item.EvidenceReviewed && !matchedLine && !matchedMeasurement &&
+                    !matchesReport && measurementSources.Count == 0 && current.PressureEvidence is { } projection)
+                {
+                    measurementSources = MatchPressurePair(projection, item.Title, sources);
+                    if (measurementSources.Count == 0) measurementSources = projection.FindSupplyEvidence(item.Title, sources);
+                    if (measurementSources.Any(block => rejectedBlocks.Contains((block.Page, block.BlockId)) ||
+                        !verifiedBlocks![(block.Page, block.BlockId)].Contains(block)))
+                        measurementSources = [];
+                }
+                var manuallyReviewed = !matchedLine && !matchedMeasurement && item.EvidenceReviewed &&
+                    (matchesReport || measurementSources.Count > 0);
+                if (manuallyReviewed)
+                {
+                    findingWarningSources[item.Key] = matchesReport ? sources : measurementSources;
+                    warnings.Add(new("finding_manual_review", "重要結果已由人工核對原文。整句未通過自動語意驗證。", "importantResults", item.Key));
+                }
+                else if (!matchedLine && !matchedMeasurement)
+                {
+                    Block("finding_claim_unverified", "重要結果的修正內容無法由引用原文或同一來源的採用數值驗證。" +
+                        (current.DevelopmentManualReview ? "請修正未受原文支持的內容並重新確認，或選擇不採用。" : ""));
+                    continue;
+                }
+                if (manuallyReviewed || eligibleSources && matchedLine &&
+                    MatchesCompleteCitedStatement(current, sources, verifiedBlocks!, ManualEvidenceKey(item.Title)))
+                    manualSources.TryAdd(claimKey, item.Key);
+                // Manually reviewed claims cannot be reused as automatically verified evidence.
+                if (!manuallyReviewed) supportedFindings.Add(item.Title);
+            }
         }
         if (blocks.Count > 0) return blocks;
 
@@ -159,16 +227,44 @@ internal static class ReviewerDecisionPolicy
             .Where(claim => !rejectedRows.Any(row => MatchesMeasurement(claim, row)) &&
                             !rejectedFindings.Any(rejected => NormalizeClaim(rejected.Title) == claim))
             .ToHashSet(StringComparer.Ordinal);
-        if (ReviewerSummaryEvidence.FindBlock(current, Summary(submitted), allowed,
+        blocks.AddRange(ReviewerSummaryEvidence.FindBlocks(current, Summary(submitted), allowed,
                 claim => supportedMeasurements.Any(row => MatchesMeasurement(NormalizeClaim(claim), row)),
                 claim => rejectedRows.Any(row => MatchesMeasurement(NormalizeClaim(claim), row) ||
                     row.OriginalValue is { } original && MatchesMeasurement(NormalizeClaim(claim), row with { Value = original })),
-                rejectedRows, rejectedFindings) is { } summaryBlock)
-            blocks.Add(summaryBlock);
+                rejectedRows, rejectedFindings, verifiedBlocks is null ? null : claim =>
+                {
+                    if (!manualSources.TryGetValue(ManualClaimKey(claim), out var key))
+                    {
+                        var groups = supportedMeasurements
+                            .Where(row => row.Key is not null && row.MeasurementKey is not null &&
+                                !rejectedRows.Any(rejected => MatchesMeasurement(MeasurementText(row), rejected)) &&
+                                !rejectedFindings.Any(rejected => MatchesMeasurement(NormalizeClaim(rejected.Title), row) ||
+                                    rejected.OriginalTitle is { } original && MatchesMeasurement(NormalizeClaim(original), row)) &&
+                                current.OcrSources.GetValueOrDefault(row.Key)?.Blocks.FirstOrDefault() is { } anchor &&
+                                verifiedBlocks[(anchor.Page, anchor.BlockId)].Any(original => original == anchor))
+                            .GroupBy(row => (row.SourcePage, row.SourceLineKey))
+                            .Select(group => MatchMeasurementGroup(claim, group))
+                            .Where(group => group.Count > 0).Take(2).ToArray();
+                        if (groups is not [var one]) return false;
+                        key = one[0].Key;
+                        summaryWarningSources.AddRange(one.Select(row => current.OcrSources[row.Key!].Blocks[0]));
+                    }
+                    warnings.Add(new("summary_manual_review", "摘要敘述已由人工核對原文。整句未通過自動語意驗證。", "case_summary", key));
+                    return true;
+                }, verifiedBlocks is null ? null : ManualClaimKey, sources =>
+                {
+                    summaryWarningSources.AddRange(sources);
+                    warnings.Add(new("summary_manual_review", "摘要敘述已由人工核對原文。整句未通過自動語意驗證。", "case_summary"));
+                }));
         if (!VerifiedText(submitted.Comment, allowed, supportedMeasurements))
             blocks.Add(new("comment_claim_unverified", "審核意見有無法對應已採用結果與來源的敘述，請逐項核對。", "comment"));
         if (blocks.Count == 0)
-            approval = new(acceptedRows, acceptedResults, pressureSummaries);
+            approval = new(acceptedRows, acceptedResults, pressureSummaries)
+            {
+                Warnings = warnings.Distinct().ToArray(),
+                FindingWarningSources = findingWarningSources,
+                SummaryWarningSources = summaryWarningSources.DistinctBy(source => (source.Page, source.BlockId)).ToArray()
+            };
         return blocks;
     }
 
@@ -230,10 +326,101 @@ internal static class ReviewerDecisionPolicy
         return problem;
     }
 
-    private static bool MatchesCitedLine(CaseReviewDetailDto detail, ReviewImportantResultDto result)
+    private static string? ManualReportStatement(string text)
+    {
+        // Strip only an attribution frame. Every clinical word, qualifier and number must
+        // still match the complete, cited OCR statement.
+        var normalized = NormalizeClaim(text);
+        foreach (var prefix in new[] { "The report documents ", "The report notes ", "報告記載：" })
+        {
+            var label = prefix.Normalize(System.Text.NormalizationForm.FormKC);
+            if (normalized.StartsWith(label, StringComparison.OrdinalIgnoreCase))
+                return ManualEvidenceKey(normalized[label.Length..]);
+        }
+        return LungNodule.IsMatch(normalized) ? ManualEvidenceKey(normalized) : null;
+    }
+
+    private static string ManualEvidenceKey(string text)
+    {
+        var normalized = NormalizeClaim(text);
+        var nodule = LungNodule.Match(normalized);
+        return nodule.Success ? $"lung-nodule:{nodule.Groups["side"].Value.ToLowerInvariant()}" : "literal:" + normalized;
+    }
+
+    private static string ManualClaimKey(string text) => ManualReportStatement(text) ?? ManualEvidenceKey(text);
+
+    private static bool MatchesCompleteCitedStatement(CaseReviewDetailDto current, IReadOnlyList<ReviewOcrSourceDto> cited,
+        ILookup<(int Page, string BlockId), ReviewOcrSourceDto> index, string claim)
+    {
+        var byLine = index.SelectMany(group => group).ToLookup(block => (block.Page, block.LineKey));
+        foreach (var group in cited.GroupBy(block => (block.Page, block.LineKey)))
+        {
+            var complete = byLine[group.Key].OrderBy(block => block.Bbox[0]).ToArray();
+            if (!complete.All(group.Contains)) continue;
+            var original = string.Join(' ', complete.Select(block => block.Text));
+            if (ManualEvidenceKey(original) == claim && current.Pages.Any(page => page.Number == group.Key.Page &&
+                page.Lines.Any(line => line.Key == group.Key.LineKey && !line.IsPlaceholder &&
+                    NormalizeClaim(line.Text) == NormalizeClaim(original)))) return true;
+        }
+        return false;
+    }
+
+    private static IReadOnlyList<ReviewOcrSourceDto> MatchCitedMeasurementGroup(CaseReviewDetailDto current, string text,
+        IReadOnlyList<ReviewOcrSourceDto> cited, IReadOnlyList<ReviewObservationRowDto> accepted,
+        ILookup<(int Page, string BlockId), ReviewOcrSourceDto> verified,
+        HashSet<(int Page, string BlockId)> rejected)
+    {
+        var source = cited[0];
+        if (cited.Any(block => block.Page != source.Page || block.LineKey != source.LineKey))
+            return [];
+        var rows = MatchMeasurementGroup(text, accepted.Where(row => row.Key is not null &&
+            row.MeasurementKey is not null && row.SourcePage == source.Page && row.SourceLineKey == source.LineKey &&
+            current.OcrSources.GetValueOrDefault(row.Key)?.Blocks.FirstOrDefault() is { } anchor &&
+            !rejected.Contains((anchor.Page, anchor.BlockId)) && verified[(anchor.Page, anchor.BlockId)].Contains(anchor)));
+        var anchors = rows.Select(row => current.OcrSources[row.Key!].Blocks[0]).Distinct().ToArray();
+        return anchors.Length == rows.Count && cited.All(anchors.Contains) ? anchors : [];
+    }
+
+    private static IReadOnlyList<ReviewOcrSourceDto> MatchPressurePair(ReviewerMeasurementProjection projection,
+        string text, IReadOnlyList<ReviewOcrSourceDto> cited)
+    {
+        // Use the existing verified row and measurement matcher. Do not infer a site, time or missing reading.
+        var matches = projection.PressureRows.Where(row => row.Site is not null &&
+            row.Title.Text.Trim().EndsWith("(mmHg)", StringComparison.OrdinalIgnoreCase) &&
+            cited.Contains(row.Sys) && cited.Contains(row.Dias) &&
+            cited.All(block => block == row.Sys || block == row.Dias || block == row.Site ||
+                block == row.Time || block == row.Title) &&
+            MatchesMeasurement(NormalizeClaim(text), new ReviewObservationRowDto
+            {
+                Item = $"{row.Site.Text} pressure", Value = $"{row.Sys.Text}/{row.Dias.Text}", Unit = "mmHg"
+            })).Take(2).ToArray();
+        return matches is [var match] ? [match.Title, match.Time, match.Site!, match.Sys, match.Dias] : [];
+    }
+
+    private static IReadOnlyList<ReviewObservationRowDto> MatchMeasurementGroup(string text,
+        IEnumerable<ReviewObservationRowDto> accepted)
+    {
+        var clinicalText = MeasurementGroupHeading.Replace(NormalizeClaim(text), "", 1);
+        var clauses = MeasurementGroupSeparator.Split(clinicalText);
+        if (clauses.Length < 2) return [];
+        var available = accepted.Where(row => row.OriginalValue is { } original &&
+            ReviewerMeasurementProjection.SameValue(original, row.Value)).ToArray();
+        var matched = new List<ReviewObservationRowDto>();
+        foreach (var part in clauses)
+        {
+            // Allow presentation words around complete item/value/unit tuples, never clinical qualifiers.
+            var clause = Regex.Replace(part.Trim(), @"^(?:a|an)\s+|\s+of(?=\s+\d)", "", RegexOptions.IgnoreCase);
+            var matching = available.Where(row => MatchesMeasurement(clause, row)).Take(2).ToArray();
+            if (matching is not [var row] || matched.Contains(row)) return [];
+            matched.Add(row);
+        }
+        return matched;
+    }
+
+    private static bool MatchesCitedLine(CaseReviewDetailDto detail, ReviewImportantResultDto result, string? claim = null)
     {
         var sources = detail.OcrSources.GetValueOrDefault(result.Key);
-        var title = NormalizeClaim(result.Title);
+        var title = NormalizeClaim(claim ?? result.Title);
         return detail.Pages.Any(page => page.Lines.Any(line => !line.IsPlaceholder && NormalizeClaim(line.Text) == title &&
             (sources is null ? page.Number == result.SourcePage && line.Key == result.SourceLineKey :
                 sources.Blocks.Any(block => block.Page == page.Number && block.LineKey == line.Key))));

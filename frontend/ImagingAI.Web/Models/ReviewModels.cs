@@ -170,6 +170,7 @@ public sealed class CaseReviewDetail
     public List<ObservationRow> Observations { get; init; } = [];
     public List<ReviewAiSuggestion> AiSuggestions { get; init; } = [];
     public Dictionary<string, ReviewOcrSources> OcrSources { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, ReviewOcrSources> ManualReviewFindingSources { get; init; } = new(StringComparer.Ordinal);
 
     public List<FhirCheck> FhirChecks { get; init; } = [];
 

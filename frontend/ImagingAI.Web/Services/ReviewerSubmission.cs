@@ -76,6 +76,11 @@ internal sealed class ReviewerSubmission
 
         var results = detail.ImportantResults.Where(item => !item.Rejected &&
             (item.MeasurementKey is null || !conflictKeys.Contains(item.MeasurementKey))).ToArray();
+        const string emptyApproval = "尚無採用的檢查數值、重要結果或結論。";
+        if (formal && !detail.ImportantResults.Any(item => !item.Rejected) &&
+            !detail.Observations.Any(row => !row.Rejected) &&
+            Summary(detail).Split('\n').All(line => line.Trim() is "" or "【GPT 摘要】" or "【原報告結論】"))
+            reasons.Add(emptyApproval);
         var missingEvidence = results.Count(item => NeedsEvidenceReview(item) && !item.EvidenceReviewed);
         if (missingEvidence > 0)
             reasons.Add($"有 {missingEvidence} 筆重要結果須核對原文後勾選確認。");
@@ -96,7 +101,8 @@ internal sealed class ReviewerSubmission
             !HasUnsavedChanges(detail))
         {
             if (detail.ApprovalBlocks.Count > 0)
-                reasons.AddRange(detail.ApprovalBlocks.Select(block => BlockMessage(detail, block)));
+                reasons.AddRange(detail.ApprovalBlocks.Select(block => BlockMessage(detail, block))
+                    .Where(reason => reason != emptyApproval || !reasons.Contains(emptyApproval)));
             else if (detail.DecisionApprovalBlock is { } approvalBlock)
                 reasons.AddRange(approvalBlock.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Where(reason => !reasons.Contains(reason)));

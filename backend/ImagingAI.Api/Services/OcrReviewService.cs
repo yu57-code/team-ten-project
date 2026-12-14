@@ -3,6 +3,7 @@ using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using ImagingAI.Api.Data;
 using ImagingAI.Api.Auth;
@@ -707,8 +708,14 @@ public sealed class OcrReviewService(
         };
         var ocrSources = new ReviewerOcrSourceIndex(publication.Version, publication.OcrAttemptId, payload.OcrSources);
         detail.SummaryEvidence = ocrSources;
-        var measurements = ProjectOcrMeasurements(detail, ocrSources);
-        if (aiCandidate is not null) ProjectAiCandidate(detail, aiCandidate.Candidate, ocrSources, measurements);
+        // The protected automatic candidate can only be created after verified synthetic consent.
+        detail.DevelopmentManualReview = DevelopmentManualReviewEnabled(environment, configuration, aiCandidate is not null);
+        var (filterNonMeasurements, omitAnthropometrics) =
+            CandidateFilters(aiCandidate?.PromptVersion, detail.ReportType, storedObservations.Count);
+        if (omitAnthropometrics) detail.Observations.RemoveAll(row => IsAnthropometric(row.Item));
+        var measurements = ProjectOcrMeasurements(detail, ocrSources, omitAnthropometrics);
+        if (aiCandidate is not null) ProjectAiCandidate(detail, aiCandidate.Candidate, ocrSources, measurements,
+            filterNonMeasurements, omitAnthropometrics);
         foreach (var item in detail.ImportantResults) item.OriginalTitle = item.Title;
         foreach (var row in detail.Observations) row.OriginalValue = row.Value;
         if (draftRecord is not null)
@@ -724,10 +731,20 @@ public sealed class OcrReviewService(
         }
         if (detail.ReviewDraftVerified && ReviewerDecisionPolicy.UsesWorkflow(detail))
         {
-            detail.ApprovalBlocks = ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _);
+            detail.ApprovalBlocks = EvaluateReviewerApproval(detail, detail, out var approval);
+            if (approval is not null)
+                foreach (var (key, sources) in approval.FindingWarningSources)
+                    detail.ManualReviewFindingSources.Add(key, SourceGroup(sources));
+            foreach (var warning in approval?.Warnings ?? [])
+                detail.AiSuggestions.Add(new("開發人工覆核警告", warning.Message,
+                    warning.RowKey is { } key && detail.OcrSources.TryGetValue(key, out var source) ? source.Pages :
+                    approval?.SummaryWarningSources.Select(block => block.Page).Distinct().Order().ToArray() ?? [],
+                    "僅供合成病例展示"));
             if (detail.ApprovalBlocks.Count > 0)
                 detail.DecisionApprovalBlock = string.Join('\n', detail.ApprovalBlocks.Select(block => block.Message));
         }
+        else if (!ReviewerDecisionPolicy.HasAdoptedData(detail))
+            detail.ApprovalBlocks = [ReviewerDecisionPolicy.EmptyApproval()];
         var latestPublication = await reviewService.ReadReviewerPublicationAsync(id, token);
         var latestFields = await reviewService.GetFieldsAsync(id, token);
         if (latestPublication is null || latestFields.Data is null ||
@@ -738,8 +755,30 @@ public sealed class OcrReviewService(
         return detail;
     }
 
+    internal static bool DevelopmentManualReviewEnabled(IWebHostEnvironment environment, IConfiguration configuration,
+        bool hasValidatedSyntheticCandidate) => environment.IsDevelopment() && hasValidatedSyntheticCandidate &&
+        configuration.GetValue("Review:EnableDevelopmentManualReview", false);
+
+    internal static (bool FilterNonMeasurements, bool OmitAnthropometrics) CandidateFilters(
+        string? promptVersion, string reportType, int storedObservationCount)
+    {
+        // Opt in only after confirming that a Prompt version uses these projection rules.
+        // Keep the row inventory for older and unrecognized versions stable.
+        var enabled = promptVersion is "synthetic-report-v4" or "synthetic-report-v5";
+        return (enabled, enabled && reportType == "心導管檢查報告" && storedObservationCount == 0);
+    }
+
+    private static bool IsAnthropometric(string item) =>
+        ReviewerMeasurementProjection.Label(item) is "HEIGHT" or "WEIGHT" or "BSA" or "身高" or "體重" or "體表面積";
+
+    private static bool IsNonMeasurementCandidate(string? item) => item is not null &&
+        ReviewerMeasurementProjection.Label(item) is "TIME" or "時間" or "DEVICE USAGE DETAILS" or "DEVICE SIZE" or
+            "SHEATH" or "SHEATH SIZE" or "GUIDEWIRE" or "GUIDEWIRE SIZE" or "CATHETER SIZE" or
+            "BALLOON SIZE" or "STENT SIZE" or "MANUFACTURER" or "廠商" or "器材尺寸";
+
     internal static void ProjectAiCandidate(CaseReviewDetailDto detail, AiReviewCandidate candidate,
-        ReviewerOcrSourceIndex? ocrSources = null, ReviewerMeasurementProjection? measurements = null)
+        ReviewerOcrSourceIndex? ocrSources = null, ReviewerMeasurementProjection? measurements = null,
+        bool filterNonMeasurements = false, bool omitAnthropometrics = false)
     {
         if (ocrSources is not null && !ocrSources.Matches(detail)) return;
 
@@ -797,7 +836,11 @@ public sealed class OcrReviewService(
 
         var knownPages = detail.Pages.Select(page => page.Number).ToHashSet();
         foreach (var (observation, index) in candidate.Observations.Take(128).Select((item, index) => (item, index)))
+        {
+            if (filterNonMeasurements && IsNonMeasurementCandidate(observation.Item) ||
+                omitAnthropometrics && observation.Item is { } item && IsAnthropometric(item)) continue;
             ProjectAiObservation(detail, observation, index, measurements, ocrSources, EvidencePages(observation.Evidence));
+        }
 
         foreach (var (finding, index) in candidate.ImportantResults.Take(128).Select((item, index) => (item, index)))
         {
@@ -848,7 +891,8 @@ public sealed class OcrReviewService(
             .Where(knownPages.Contains).Distinct().Order().ToArray();
     }
 
-    internal static ReviewerMeasurementProjection? ProjectOcrMeasurements(CaseReviewDetailDto detail, ReviewerOcrSourceIndex sources)
+    internal static ReviewerMeasurementProjection? ProjectOcrMeasurements(CaseReviewDetailDto detail, ReviewerOcrSourceIndex sources,
+        bool omitAnthropometrics = false)
     {
         if (!sources.Matches(detail)) return null;
         var projection = new ReviewerMeasurementProjection(sources);
@@ -858,6 +902,7 @@ public sealed class OcrReviewService(
 
         foreach (var measurement in projection.Local)
         {
+            if (omitAnthropometrics && IsAnthropometric(measurement.Item)) continue;
             var valueBlock = measurement.ValueBlock;
             var key = measurement.Key(detail.OcrAttemptId);
             var existing = detail.Observations.Select((row, index) => (row, index)).Where(entry =>
@@ -1240,10 +1285,15 @@ public sealed class OcrReviewService(
             if (!CanApplyReviewerEdits(current, submitted))
                 return ReviewerEditFailure(current, submitted);
             var usesDecisions = ReviewerDecisionPolicy.UsesWorkflow(current) || ReviewerDecisionPolicy.UsesWorkflow(submitted);
+            if (!usesDecisions && !ReviewerDecisionPolicy.HasAdoptedData(submitted))
+            {
+                var empty = ReviewerDecisionPolicy.EmptyApproval();
+                return new(false, empty.Message) { ApprovalBlocks = [empty] };
+            }
             ReviewerDecisionPolicy.Approval? approval = null;
             if (usesDecisions)
             {
-                var blocks = ReviewerDecisionPolicy.ApprovalBlocks(current, submitted, out approval);
+                var blocks = EvaluateReviewerApproval(current, submitted, out approval);
                 if (blocks.Count > 0)
                     return new(false, string.Join('\n', blocks.Select(block => block.Message))) { ApprovalBlocks = blocks };
             }
@@ -1265,6 +1315,8 @@ public sealed class OcrReviewService(
             if (BuildReviewerApprovalOutput(report, current, submitted, reviewedObservations, approval) is not { } output)
                 return new(false, "此病例含僅供來源核對的待確認資料，暫無法送出審核。");
             var (structured, localBundle) = output;
+            if (approval is { Warnings.Count: > 0 })
+                structured = AttachManualReview(structured, current, approval, reportId, actor.UserId, DateTimeOffset.UtcNow);
             var now = DateTime.Now;
             db.StructuredOutputs.Add(new StructuredOutput
             {
@@ -1286,8 +1338,52 @@ public sealed class OcrReviewService(
                 BeforeJson = before, AfterJson = structured, DataVersion = version
             });
             await db.SaveChangesAsync(token);
-            return new(true, "病例已完成覆核；FHIR JSON 已儲存於本機資料庫，未同步外部 FHIR Server。");
+            const string success = "病例已完成覆核；FHIR JSON 已儲存於本機資料庫，未同步外部 FHIR Server。";
+            return new(true, approval is { Warnings.Count: > 0 }
+                ? success + "\n" + string.Join('\n', approval.Warnings.Select(warning => warning.Message).Distinct())
+                : success);
         }, token);
+
+    internal static IReadOnlyList<ReviewApprovalBlockDto> EvaluateReviewerApproval(CaseReviewDetailDto current,
+        CaseReviewDetailDto submitted, out ReviewerDecisionPolicy.Approval? approval)
+    {
+        var blocks = ReviewerDecisionPolicy.ApprovalBlocks(current, submitted, out approval);
+        if (approval is not { Warnings.Count: > 0 } || ManualReviewItems(current, approval).All(item => item.Sources.Count > 0))
+            return blocks;
+        approval = null;
+        return [new("manual_review_source_missing", "人工覆核警告缺少可定位的原文。")];
+    }
+
+    internal static string AttachManualReview(string structured, CaseReviewDetailDto current,
+        ReviewerDecisionPolicy.Approval approval, long caseId, long actorId, DateTimeOffset reviewedAt)
+    {
+        var snapshot = JsonNode.Parse(structured)!.AsObject();
+        snapshot["manualReview"] = JsonSerializer.SerializeToNode(new
+        {
+            caseId, actorId, DraftVersion = current.Version, current.OcrAttemptId,
+            current.PublicationVersion, current.FieldSourceVersion, reviewedAt,
+            Items = ManualReviewItems(current, approval)
+        }, JsonOptions);
+        return snapshot.ToJsonString(JsonOptions);
+    }
+
+    internal sealed record ManualReviewSource(int Page, string BlockId, string LineKey, string Text);
+    internal sealed record ManualReviewItem(string Code, string Field, string Text, string Reason,
+        IReadOnlyList<ManualReviewSource> Sources);
+
+    internal static IReadOnlyList<ManualReviewItem> ManualReviewItems(CaseReviewDetailDto detail,
+        ReviewerDecisionPolicy.Approval approval) => approval.Warnings.Select(warning =>
+    {
+        var finding = approval.Results.FirstOrDefault(item => item.Key == warning.RowKey);
+        var isSummary = warning.FieldKey == "case_summary";
+        var blocks = warning.RowKey is { } key
+            ? approval.FindingWarningSources.GetValueOrDefault(key) ?? detail.OcrSources.GetValueOrDefault(key)?.Blocks ?? [] : [];
+        var sources = (isSummary ? blocks.Concat(approval.SummaryWarningSources) : blocks)
+            .DistinctBy(block => (block.Page, block.BlockId))
+            .Select(block => new ManualReviewSource(block.Page, block.BlockId, block.LineKey, block.Text)).ToArray();
+        return new ManualReviewItem(warning.Code, warning.FieldKey ?? "", isSummary
+            ? ReviewerDecisionPolicy.Summary(detail) : finding?.Title ?? "", warning.Message, sources);
+    }).ToArray();
 
     internal static string? ReviewerProjectionWriteBlock(CaseReviewDetailDto current, bool submitting)
     {
@@ -1313,7 +1409,7 @@ public sealed class OcrReviewService(
         if (approval is not null)
             sourceKeys.UnionWith(approval.PressureSummaries.Select(item => current.ImportantResults
                 .First(source => source.Key == item.Key).ComparisonSourceKey).OfType<string>());
-        var structured = JsonSerializer.Serialize(new
+        var snapshot = new
         {
             report.ReportId, report.StudyNumber, report.StudyDate, report.ReportType,
             report.PhysicianSpecialty, report.CaseSummary, report.Comment,
@@ -1321,7 +1417,16 @@ public sealed class OcrReviewService(
             Sources = current.OcrSources.Where(pair => sourceKeys.Contains(pair.Key))
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
             ReviewedSummary = approval is not null
-        }, JsonOptions);
+        };
+        var structured = JsonSerializer.Serialize(snapshot, JsonOptions);
+        if (approval is { Warnings.Count: > 0 })
+        {
+            var auditedSnapshot = JsonNode.Parse(structured)!.AsObject();
+            auditedSnapshot["manualReviewWarnings"] = JsonSerializer.SerializeToNode(approval.Warnings, JsonOptions);
+            if (approval.SummaryWarningSources.Count > 0)
+                auditedSnapshot["summaryWarningSources"] = JsonSerializer.SerializeToNode(approval.SummaryWarningSources, JsonOptions);
+            structured = auditedSnapshot.ToJsonString(JsonOptions);
+        }
         return (structured, BuildTwCoreFhirBundleJson(report, submitted, reviewed, approval?.PressureSummaries));
     }
 

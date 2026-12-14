@@ -32,19 +32,26 @@ internal static class ReviewerSummaryEvidence
             "LVEF ${value}%")
     ];
 
-    internal static ReviewApprovalBlockDto? FindBlock(CaseReviewDetailDto current, string text,
+    internal static IReadOnlyList<ReviewApprovalBlockDto> FindBlocks(CaseReviewDetailDto current, string text,
         IEnumerable<string> accepted, Func<string, bool> acceptedMeasurement, Func<string, bool> rejectedMeasurement,
-        IReadOnlyList<ReviewObservationRowDto> rejectedRows, IReadOnlyList<ReviewImportantResultDto> rejectedFindings)
+        IReadOnlyList<ReviewObservationRowDto> rejectedRows, IReadOnlyList<ReviewImportantResultDto> rejectedFindings,
+        Func<string, bool>? manuallySupported = null, Func<string, string>? manualKey = null,
+        Action<IReadOnlyList<ReviewOcrSourceDto>>? recordManualSource = null)
     {
         var evidence = ReadEvidence(current);
         var excludedLines = new HashSet<(int?, string?)>();
         var rejected = new HashSet<string>(StringComparer.Ordinal);
+        var rejectedManual = new HashSet<string>(StringComparer.Ordinal);
         foreach (var finding in rejectedFindings)
         {
             Exclude(finding.Key, finding.SourcePage, finding.SourceLineKey);
             foreach (var title in new[] { finding.Title, finding.OriginalTitle })
                 if (!string.IsNullOrWhiteSpace(title))
-                    foreach (var claim in Claims(title).Prepend(title)) rejected.Add(ClaimKey(claim));
+                    foreach (var claim in Claims(title).Prepend(title))
+                    {
+                        rejected.Add(ClaimKey(claim));
+                        if (manualKey is not null) rejectedManual.Add(manualKey(claim));
+                    }
         }
         foreach (var row in rejectedRows) Exclude(row.Key, row.SourcePage, row.SourceLineKey);
         foreach (var row in current.Observations.Where(row => row.OriginalValue is not null && row.OriginalValue != row.Value))
@@ -56,8 +63,14 @@ internal static class ReviewerSummaryEvidence
         var reportClaims = evidence.Where(source => !source.Conclusion && !Excluded(source))
             .Select(source => EquivalentKey(source.Text)).OfType<string>().Distinct(StringComparer.Ordinal)
             .ToLookup(MeasurementContext, StringComparer.Ordinal);
+        var explicitManualSources = manualKey is null ? [] : ReadEvidence(current, includeSplitClinicalLines: true)
+            .Where(source => !source.Conclusion && !Excluded(source)).ToArray();
+        var manualReport = manualKey is null ? null : explicitManualSources.ToLookup(source => manualKey(source.Text), StringComparer.Ordinal);
+        var manualQuantities = explicitManualSources.Select(source => EquivalentKey(source.Text)).OfType<string>()
+            .Distinct(StringComparer.Ordinal).ToLookup(MeasurementContext, StringComparer.Ordinal);
 
-        bool Rejected(string claim) => rejected.Contains(ClaimKey(claim)) || rejectedMeasurement(claim);
+        bool Rejected(string claim) => rejected.Contains(ClaimKey(claim)) || rejectedMeasurement(claim) ||
+            manualKey is not null && rejectedManual.Contains(manualKey(claim));
         bool ContainsRejected(string text) => Rejected(text) ||
             Claims(text).Any(claim => Rejected(claim) || JoinedClaims.Split(claim).Any(Rejected));
         bool Supported(string claim) => !ContainsRejected(claim) &&
@@ -90,28 +103,46 @@ internal static class ReviewerSummaryEvidence
             if (line.Length > 0) (inConclusion ? conclusion : summary).Add(line);
         }
 
-        foreach (var line in summary)
-        {
-            if (Supported(line)) continue;
-            foreach (var claim in Claims(line).DefaultIfEmpty(line))
-            {
-                if (Supported(claim)) continue;
-                var joined = JoinedClaims.Split(claim);
-                if (!ContainsRejected(claim) && joined.Length > 1 && joined.All(part => EquivalentKey(part) is not null && Supported(part)))
-                    continue;
-                return Block(claim, conclusion: false, ContainsRejected(claim) ? "與已選擇不採用的結果相符" :
-                    EquivalentKey(claim) is { } key && reportClaims.Contains(MeasurementContext(key))
-                        ? "原文有同項結果，但數值不符或有多個可能的讀值"
-                        : "缺少可定位且語意、數值和條件一致的來源");
-            }
-        }
-
+        var blocks = new List<ReviewApprovalBlockDto>();
+        if (ValidateSummary() is { } summaryBlock) blocks.Add(summaryBlock);
         var conclusionText = string.Join("\n", conclusion);
         if (inConclusion && (conclusion.Count == 0 || ContainsRejected(conclusionText) ||
             !evidence.Any(source => source.Conclusion && !Excluded(source) &&
                 Normalize(source.Text) == Normalize(conclusionText))))
-            return Block(conclusionText, conclusion: true, "無法對應有效的原報告結論或印象，或包含已不採用的結果");
-        return null;
+            blocks.Add(Block(conclusionText, conclusion: true, "無法對應有效的原報告結論或印象，或包含已不採用的結果"));
+        return blocks;
+
+        ReviewApprovalBlockDto? ValidateSummary()
+        {
+            foreach (var line in summary)
+            {
+                if (Supported(line)) continue;
+                foreach (var claim in Claims(line).DefaultIfEmpty(line))
+                {
+                    if (Supported(claim)) continue;
+                    var rejectedClaim = ContainsRejected(claim);
+                    if (!rejectedClaim)
+                    {
+                        var joined = JoinedClaims.Split(claim);
+                        if (joined.Length > 1 && joined.All(part => EquivalentKey(part) is not null && Supported(part))) continue;
+                        if (manuallySupported?.Invoke(claim) == true) continue;
+                        var sources = manualReport?[manualKey!(claim)].Take(2).ToArray();
+                        if (sources is [var source] &&
+                            (EquivalentKey(claim) is not { } typed ||
+                                manualQuantities[MeasurementContext(typed)].Take(2).SequenceEqual([typed])))
+                        {
+                            recordManualSource?.Invoke(source.Lines);
+                            continue;
+                        }
+                    }
+                    return Block(claim, conclusion: false, rejectedClaim ? "與已選擇不採用的結果相符" :
+                        EquivalentKey(claim) is { } key && reportClaims.Contains(MeasurementContext(key))
+                            ? "原文有同項結果，但數值不符或有多個可能的讀值"
+                            : "缺少可定位且語意、數值和條件一致的來源");
+                }
+            }
+            return null;
+        }
 
         bool Excluded(Source source) => source.Lines.Any(line => excludedLines.Contains((line.Page, line.LineKey)));
 
@@ -125,7 +156,7 @@ internal static class ReviewerSummaryEvidence
 
     private sealed record Source(string Text, bool Conclusion, ReviewOcrSourceDto[] Lines);
 
-    private static List<Source> ReadEvidence(CaseReviewDetailDto detail)
+    private static List<Source> ReadEvidence(CaseReviewDetailDto detail, bool includeSplitClinicalLines = false)
     {
         var result = new List<Source>();
         if (detail.SummaryEvidence is not { } index || !index.Matches(detail)) return result;
@@ -140,14 +171,23 @@ internal static class ReviewerSummaryEvidence
                 heading = null;
                 if (line.IsPlaceholder || line.Key is not { } key) continue;
                 var matches = blocks[(page.Number, key)].Take(2).ToArray();
-                // A complete block must match the displayed line. Never join neighboring table cells.
+                // The development path can reconstruct a whole explicitly labelled narrative row.
+                // It cannot infer a result from adjacent cells or a partial row.
+                if (includeSplitClinicalLines && matches.Length > 1)
+                {
+                    var row = blocks[(page.Number, key)].OrderBy(block => block.Bbox[0]).ToArray();
+                    var complete = string.Join(' ', row.Select(block => block.Text));
+                    if (row.All(ValidBox) && Normalize(complete) == Normalize(line.Text) &&
+                        ClinicalSection.Match(complete) is { Success: true } split &&
+                        SafeEvidenceText(split.Groups["text"].Value))
+                        result.Add(new(split.Groups["text"].Value, false, row));
+                    continue;
+                }
                 if (matches is not [var block] ||
-                    block.Bbox is not [>= 0, >= 0, _, _] || block.Bbox[2] <= block.Bbox[0] ||
-                    block.Bbox[3] <= block.Bbox[1] || block.Text.Trim() != line.Text.Trim()) continue;
+                    !ValidBox(block) || block.Text.Trim() != line.Text.Trim()) continue;
 
                 var text = block.Text.Trim();
-                if (text.Length == 0 || text.Length > 2000 || text.Contains("[ID]", StringComparison.Ordinal) ||
-                    text.Contains("[PERSON]", StringComparison.Ordinal)) continue;
+                if (!SafeEvidenceText(text)) continue;
                 if (ConclusionHeading.Match(text) is { Success: true } marker)
                 {
                     var content = marker.Groups["text"].Value;
@@ -167,6 +207,12 @@ internal static class ReviewerSummaryEvidence
         }
         return result;
     }
+
+    private static bool ValidBox(ReviewOcrSourceDto block) =>
+        block.Bbox is [>= 0, >= 0, _, _] && block.Bbox[2] > block.Bbox[0] && block.Bbox[3] > block.Bbox[1];
+
+    private static bool SafeEvidenceText(string text) => text.Length is > 0 and <= 2000 &&
+        !text.Contains("[ID]", StringComparison.Ordinal) && !text.Contains("[PERSON]", StringComparison.Ordinal);
 
     private static ReviewApprovalBlockDto Block(string claim, bool conclusion, string reason)
     {

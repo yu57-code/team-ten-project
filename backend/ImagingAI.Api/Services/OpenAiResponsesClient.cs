@@ -10,7 +10,7 @@ namespace ImagingAI.Api.Services;
 internal sealed class OpenAiResponsesClient
 {
     private const string Endpoint = "https://api.openai.com/v1/responses";
-    internal const string PromptVersion = "synthetic-report-v3";
+    internal const string PromptVersion = "synthetic-report-v5";
     internal const string SchemaVersion = "medical_report_v1";
     private const string Instructions = """
         General Instructions
@@ -53,6 +53,8 @@ internal sealed class OpenAiResponsesClient
         - Integrate relevant information across all supplied pages and report sections.
         - Describe the examination purpose, major findings, documented abnormalities, clinically relevant measurements, and documented procedural outcomes when available.
         - Prioritize the actual examination findings rather than patient demographics or administrative information.
+        - Exclude routine age, sex, height, weight, and device details unless essential to a documented major finding.
+        - Only summarize pages actually supplied. Page numbers or missing sections are not evidence of their contents.
         - Use existing Summary, Findings, Results, Impression, and Conclusion sections as evidence when available.
         - Generate an integrated summary from the available report evidence even when no explicit Summary section exists.
         - Include numerical values only when they represent primary examination findings, lesion severity, documented clinical scores, clinically relevant quantitative results, or abnormalities explicitly documented in the report.
@@ -62,6 +64,7 @@ internal sealed class OpenAiResponsesClient
         - Include relevant procedures or interventions when they contribute to understanding the examination results.
         - Avoid unnecessary equipment specifications, manufacturers, consumables, and routine measurements that do not contribute to the overall clinical summary.
         - Do not simply repeat or concatenate the contents of `key_findings` and `observations`.
+        - Do not enumerate routine measurements already recorded in observations.
         - Do not merely describe what information the report contains.
         - Preserve the original report's language and clinical meaning.
         - Do not infer missing findings, generate new diagnoses, classify results as normal or abnormal without explicit evidence, or provide medical advice.
@@ -72,9 +75,11 @@ internal sealed class OpenAiResponsesClient
         The conclusion field must:
 
         - Contain only the conclusion or impression explicitly documented in the original report.
+        - Use only an explicitly documented conclusion or impression visible in the supplied pages.
         - Preserve its original clinical meaning.
         - Return JSON null if no explicit conclusion or impression is documented.
         - Never generate an independent clinical conclusion.
+        - Never add a recommendation for further management or infer that a procedure was completed or successful.
 
         Keep summary and conclusion separate.
 
@@ -97,15 +102,27 @@ internal sealed class OpenAiResponsesClient
 
         Requirements:
 
-        - Each finding should represent a distinct and independently reviewable clinical statement.
+        - Describe exactly one independently reviewable clinical finding or measurement highlight per entry.
+          Never combine findings from different anatomical or vascular sites (such as RRA and AO), times, or measurement rows.
+        - Use a short, objective phrase, such as "RRA pressure: 159/69 mmHg" or "AO systolic pressure: 145 mmHg".
+          Aim for at most 20 English words per finding, or comparable brevity in other languages.
+          Retain necessary clinical qualifiers even when they require more words.
+        - Exclude patient demographics, including age and sex, and omit brands, consumables, and routine vital signs.
+        - Do not infer diagnoses, severity, or medical recommendations.
+          Use highest, lowest, peak, significant, abnormal, or similar terms only when explicitly documented or directly
+          supported by complete relevant measurements on the supplied pages. Do not infer clinical severity from a number alone.
+        - Return an empty array when there is no explicit important clinical finding in the supplied pages.
         - Preserve the original clinical meaning.
         - Avoid duplicate findings.
         - Do not output generic headings such as Vital Signs, Results, or Supplies Summary as findings.
         - Do not include empty fields or null placeholders as findings.
-        - Do not classify every finding as significant or abnormal without supporting evidence.
-        - Routine numerical measurements should primarily be extracted into `observations`.
+        - Do not duplicate the routine observation list. Include only findings of independent clinical interest.
         - Clinically important quantitative findings may appear in both `key_findings` and `observations` when they serve different clinical purposes.
+        - When the same measurement appears in `summary`, `key_findings`, or `observations`, its value, unit, site, and time must agree.
         - Each finding must include `source_refs` using the supplied evidence identifiers when available.
+          For OCR evidence, cite only blocks directly supporting that finding from the same row, starting with the exact value block
+          when present. Include a column name, site, time, or unit header only when necessary and unambiguously linked to that
+          same measurement. Never pair evidence across measurement rows or cite unrelated blocks.
 
         Observations
 
@@ -130,6 +147,8 @@ internal sealed class OpenAiResponsesClient
         Requirements:
 
         - Extract measurements from all relevant supplied pages and sections.
+        - Select measurements relevant to the actual examination. For routine cardiac catheterization reports, omit Height,
+          Weight, and BSA unless the report explicitly uses them as material clinical findings for the examination.
         - Each observation must represent an actual documented measurement.
         - Preserve the original value, unit, and measurement meaning.
         - Use strings for numerical values to remain compatible with the existing schema.
@@ -138,6 +157,7 @@ internal sealed class OpenAiResponsesClient
         - Do not output a measurement when the report contains only a label or unit without an actual value.
         - Do not output the literal string `"null"` as a measurement value.
         - Do not treat equipment dimensions, catheter sizes, guidewire specifications, balloon sizes, stent specifications, manufacturer names, or consumables as patient observations.
+        - Do not emit time as a standalone measurement. When needed, retain it only as context for the verified reading.
         - Preserve distinct measurements recorded at different times or anatomical sites.
         - Do not merge measurements solely because they have the same item name.
         - Avoid duplicate extraction of the same source measurement.

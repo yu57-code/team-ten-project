@@ -44,6 +44,40 @@ internal sealed class ReviewerMeasurementProjection(ReviewerOcrSourceIndex index
     public bool HasCardiacLayout { get; private set; }
     public bool PressureRowsComplete { get; private set; } = true;
 
+    // Read existing OCR table columns for manual evidence only. This creates no Observation.
+    internal IReadOnlyList<ReviewOcrSourceDto> FindSupplyEvidence(string claim, IReadOnlyList<ReviewOcrSourceDto> cited)
+    {
+        var matches = new List<ReviewOcrSourceDto[]>();
+        foreach (var page in index.Blocks.Where(block => cited.Any(source => source.Page == block.Page))
+            .GroupBy(block => block.Page))
+        {
+            foreach (var title in page.Where(block => Label(block.Text) == "SUPPLIES SUMMARY"))
+            {
+                var lines = TableLines(page.Where(block => CenterY(block) > CenterY(title)));
+                if (lines.Length == 0 || Columns(lines[0], "TIME", "SIZE", "MANUFACTURER", "ITEM NAME") is not { } columns)
+                    continue;
+                foreach (var line in lines.Skip(1))
+                {
+                    if (line.Blocks.Length == 1 && Label(line.Blocks[0].Text) == "(MODEL)") continue;
+                    if (Cell(line, columns["TIME"]) is not { } time || !Time.IsMatch(time.Text)) break;
+                    var size = Cell(line, columns["SIZE"]);
+                    var manufacturer = Cell(line, columns["MANUFACTURER"]);
+                    var item = Cell(line, columns["ITEM NAME"]);
+                    if (size is null || manufacturer is null || item is null ||
+                        !cited.Contains(size) || !cited.Contains(manufacturer) ||
+                        NormalizeSupply(claim) != NormalizeSupply($"{item.Text} {size.Text}, {manufacturer.Text}")) continue;
+                    matches.Add([title, columns["SIZE"].Header, columns["MANUFACTURER"].Header,
+                        columns["ITEM NAME"].Header, time, size, manufacturer, item]);
+                }
+            }
+        }
+        return matches is [var unique] ? unique : [];
+    }
+
+    private static string NormalizeSupply(string value) =>
+        Regex.Replace(value.Normalize(System.Text.NormalizationForm.FormKC).Trim().TrimEnd('.', '。'),
+            @"\s+", " ").ToUpperInvariant();
+
     public void ReadLocal()
     {
         foreach (var page in index.Blocks.GroupBy(block => block.Page).OrderBy(page => page.Key))

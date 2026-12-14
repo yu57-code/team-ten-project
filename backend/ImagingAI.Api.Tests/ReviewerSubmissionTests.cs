@@ -16,6 +16,20 @@ internal static class ReviewerSubmissionTests
 {
     internal static void Register(Action<string, Func<Task>> test)
     {
+        test("Reviewer submit ignores manual warning suggestions and blocks an empty approval", () =>
+        {
+            var fixture = new Fixture(alreadySaved: true);
+            fixture.Visible.AiSuggestions.Add(new("開發人工覆核警告", "已人工核對", [1], "合成病例"));
+            Check(fixture.Submission.GetBlockers(fixture.Visible, formal: true).Count == 0,
+                "a manual warning disabled the submit button");
+            fixture.Visible.ImportantResults.Clear();
+            fixture.Visible.Observations.Clear();
+            fixture.Visible.RequiredFields.Single(field => field.Key == "case_summary").Value = "【GPT 摘要】";
+            fixture.Visible.ReviewedSummary = "【GPT 摘要】";
+            Check(fixture.Submission.GetBlockers(fixture.Visible, formal: true)
+                .SequenceEqual(["尚無採用的檢查數值、重要結果或結論。"]), "empty formal approval was allowed");
+            return Task.CompletedTask;
+        });
         test("Reviewer Submit click saves, verifies and approves an unsaved draft", async () =>
         {
             var fixture = new Fixture();

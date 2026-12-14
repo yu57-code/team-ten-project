@@ -21,6 +21,15 @@ internal static class ReviewerDecisionTests
         test("Integrated non-cardiac summary verifies an OCR measurement without a projected Observation", IntegratedOtherSummary);
         test("Integrated summary blocks altered clinical meaning, rejected aliases and stale source evidence", IntegratedSummarySafety);
         test("Integrated summary reloads a versioned draft and rejects ambiguous raw measurements", IntegratedSummaryDraft);
+        test("Development manual review requires opt-in, Development and validated synthetic provenance", DevelopmentManualReviewGate);
+        test("Development manual review warns for cited report wording and audits only approved data", DevelopmentManualReview);
+        test("Development manual review recognizes a cited anatomical paraphrase without losing laterality", DevelopmentManualParaphrase);
+        test("Development manual review accepts same-row verified measurement groups despite unrelated rejection", DevelopmentMeasurementGroup);
+        test("Development integrated summary uses complete published OCR rows and validates conclusion independently", PublishedSummaryEvidence);
+        test("Single manual review submits the saved decisions and retains warning provenance", SingleManualReview);
+        test("Manual supply evidence uses one time row and its actual item, size and manufacturer", ManualSupplyEvidence);
+        test("V4 projection suppresses time and equipment and scopes anthropometrics to catheterization", V4CandidateFiltering);
+        test("V4 and V5 share candidate filters while older and unknown versions retain their projection", CandidateFilterCompatibility);
         if (args.Contains("--phase53bc-isolated", StringComparer.Ordinal))
             test("Isolated PostgreSQL reviewer draft, rollback, concurrent submit, and accepted-only FHIR", async () =>
             {
@@ -31,6 +40,341 @@ internal static class ReviewerDecisionTests
                     throw;
                 }
             });
+    }
+
+    private static Task ManualSupplyEvidence()
+    {
+        static ReviewOcrSourceDto Block(string id, int x, int y, string text) =>
+            new(1, id, [x, y, x + 20, y + 10], $"row-{y}") { Text = text };
+        var blocks = new[]
+        {
+            Block("title", 0, 0, "Supplies Summary"),
+            Block("time", 0, 20, "Time"), Block("size", 50, 20, "Size"),
+            Block("manufacturer", 100, 20, "Manufacturer"), Block("name", 150, 20, "Item Name"),
+            Block("t1", 0, 40, "18:00"), Block("s1", 50, 40, "6 Fr 16 cm"),
+            Block("m1", 100, 40, "Terumo"), Block("i1", 150, 40, "Sheath"),
+            Block("t2", 0, 60, "18:01"), Block("s2", 50, 60, "5 Fr"),
+            Block("m2", 100, 60, "Other"), Block("i2", 150, 60, "Guidewire")
+        };
+        var index = new ReviewerOcrSourceIndex("publication", Guid.NewGuid(),
+            blocks.ToDictionary(block => (block.Page, block.BlockId)));
+        var projection = new ReviewerMeasurementProjection(index);
+        Check(projection.FindSupplyEvidence("Sheath 6 Fr 16 cm, Terumo.", [blocks[6], blocks[7], blocks[10]])
+            .Any(block => block.BlockId == "i1"), "missing device source was not recovered");
+        Check(projection.FindSupplyEvidence("Sheath 6 Fr 16 cm, Other.", [blocks[6], blocks[11]]).Count == 0 &&
+            projection.FindSupplyEvidence("Guidewire 6 Fr 16 cm, Terumo.", [blocks[6], blocks[7]]).Count == 0,
+            "cross-row manufacturer or wrong item passed");
+        return Task.CompletedTask;
+    }
+
+    private static Task SingleManualReview()
+    {
+        var detail = SummaryFixture("胸部 X 光檢查報告", "The report notes Left lung nodule.", null, "Findings: Left lung nodule");
+        detail.DevelopmentManualReview = true;
+        var submitted = Copy(detail);
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, submitted, out var approved).Count == 0 &&
+            approved is { Warnings.Count: 1 }, "saved warning did not allow single-confirmation submission");
+        var snapshot = OcrReviewService.AttachManualReview("{}", detail, approved!, 42, 7, DateTimeOffset.UnixEpoch);
+        using var audit = JsonDocument.Parse(snapshot);
+        var review = audit.RootElement.GetProperty("manualReview");
+        Check(review.GetProperty("actorId").GetInt64() == 7 && review.GetProperty("draftVersion").GetInt32() == detail.Version &&
+            review.GetProperty("items")[0].GetProperty("sources")[0].GetProperty("text").GetString() == "Findings: Left lung nodule" &&
+            !audit.RootElement.TryGetProperty("manualSecondConfirmation", out _), "single-review audit lost provenance");
+        submitted.ReviewedSummary = null;
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, submitted, out _).Single().Code == "summary_unconfirmed",
+            "unconfirmed summary was accepted");
+        EditSummary(submitted, "Right lung nodule");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, submitted, out _).Single().Code == "draft_version_mismatch",
+            "an edit outside the saved draft was accepted");
+        EditSummary(detail, "Right lung nodule");
+        Check(OcrReviewService.EvaluateReviewerApproval(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "a known laterality error survived single review");
+        return Task.CompletedTask;
+    }
+
+    private static Task PublishedSummaryEvidence()
+    {
+        var detail = SummaryFixture("胸部 X 光檢查報告",
+            "Pulmonary nodule in the left lung. The report notes Apical pleural thickening.", null);
+        detail.Pages.Add(new(1, [new("Findings:  Left lung nodule", "a"), new("Results:  Apical pleural thickening", "b")]));
+        var blocks = new[]
+        {
+            new ReviewOcrSourceDto(1, "a1", [0, 0, 40, 9], "a") { Text = "Findings:" },
+            new ReviewOcrSourceDto(1, "a2", [45, 0, 100, 9], "a") { Text = "Left lung nodule" },
+            new ReviewOcrSourceDto(1, "b1", [0, 20, 40, 29], "b") { Text = "Results:" },
+            new ReviewOcrSourceDto(1, "b2", [45, 20, 140, 29], "b") { Text = "Apical pleural thickening" }
+        };
+        detail.SummaryEvidence = new(detail.PublicationVersion!, detail.OcrAttemptId,
+            blocks.ToDictionary(block => (block.Page, block.BlockId)));
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "strict mode accepted a development-only summary");
+        detail.DevelopmentManualReview = true;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approval).Count == 0 &&
+            approval is { Warnings.Count: 1, SummaryWarningSources.Count: 4, Results.Count: 0 },
+            "published split OCR rows did not independently support the summary");
+        var report = new ClinicalReport { ReportId = 42 };
+        OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approval);
+        Check(OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, [], approval) is { } output &&
+            output.Structured.Contains("summaryWarningSources") && output.Fhir.Contains("Apical pleural thickening") &&
+            !output.Fhir.Contains("summary_manual_review"), "summary warning provenance or local FHIR differs");
+        EditSummary(detail, "【GPT 摘要】Pulmonary nodule in the right lung.\n【原報告結論】Follow-up surgery is recommended.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Select(block => block.Code)
+            .SequenceEqual(["summary_claim_unverified", "conclusion_claim_unverified"]),
+            "unsupported summary hid an independent conclusion blocker");
+        detail.ImportantResults.Add(new() { Key = "rejected-nodule", Source = "synthetic",
+            Title = "Pulmonary nodule in the left lung", Rejected = true });
+        EditSummary(detail, "【GPT 摘要】Left lung nodule.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "manual OCR source reintroduced a rejected clinical alias");
+        return Task.CompletedTask;
+    }
+
+    private static Task DevelopmentMeasurementGroup()
+    {
+        var attempt = Guid.NewGuid();
+        var sp = new ReviewOcrSourceDto(1, "spo2", [20, 20, 40, 30], "same-row") { Text = "96" };
+        var hr = new ReviewOcrSourceDto(1, "hr", [50, 20, 70, 30], "same-row") { Text = "71" };
+        var unsupported = new ReviewOcrSourceDto(1, "sys", [20, 40, 40, 50], "pressure") { Text = "159" };
+        const string confirmed = "Vital signs recorded include a SpO2 of 96% and heart rate of 71 BPM.";
+        var finding = new ReviewImportantResultDto
+        {
+            Key = "vitals", Title = confirmed, ReviewedTitle = confirmed, Source = "synthetic",
+            ProjectionOnly = true, Confirmed = true, EvidenceReviewed = true, SourceLineKey = "same-row"
+        };
+        var detail = new CaseReviewDetailDto
+        {
+            CaseId = "42", MaskedMrn = "synthetic", OcrAttemptId = attempt, PublicationVersion = "publication",
+            DevelopmentManualReview = true, ReviewDraftVerified = true, ReviewedSummary = "",
+            RequiredFields = [new() { Key = "case_summary", Label = "摘要", Value = "" }],
+            Observations = [Observation("spo2", "SpO2", "96", "%"), Observation("hr", "HR", "71", "BPM")],
+            ImportantResults = [finding, new()
+            {
+                Key = "pressure", Title = "Significant pressure of 159/69 mmHg", Source = "synthetic",
+                ProjectionOnly = true, Rejected = true, SourceLineKey = "pressure"
+            }],
+            Pages = [new(1, [new("96  71", "same-row"), new("159", "pressure")])],
+            OcrSources = new() { ["spo2"] = new([1], [sp]), ["hr"] = new([1], [hr]),
+                ["vitals"] = new([1], [sp, hr]), ["pressure"] = new([1], [unsupported]) },
+            SummaryEvidence = new("publication", attempt, new Dictionary<(int, string), ReviewOcrSourceDto>
+                { [(1, sp.BlockId)] = sp, [(1, hr.BlockId)] = hr, [(1, unsupported.BlockId)] = unsupported })
+        };
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approval).Count == 0 &&
+            approval is { Warnings.Count: 1, Results.Count: 1, Observations.Count: 2 },
+            "independent rejected finding prevented approval of a same-row measurement group");
+        detail.OcrSources["vitals"] = new([1], [sp]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var expanded).Count == 0 && expanded is not null &&
+            OcrReviewService.ManualReviewItems(detail, expanded).Single().Sources.Select(source => source.BlockId)
+                .SequenceEqual(["spo2", "hr"]), "confirmation did not bind the independently approved same-row source");
+        detail.OcrSources["vitals"] = new([1], [sp, hr]);
+        var report = new ClinicalReport { ReportId = 42 };
+        Check(OcrReviewService.TryApplyApprovedObservations(report, detail.Observations, approval!, out var rows),
+            "approved observations failed staging");
+        OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approval);
+        Check(OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, rows, approval) is { } output &&
+            !output.Structured.Contains("Significant pressure") && !output.Fhir.Contains("Significant pressure"),
+            "rejected finding leaked into output");
+        EditSummary(detail, "SpO2 96% and HR 71 BPM.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var summarized).Count == 0 &&
+            summarized is { Warnings.Count: 2, SummaryWarningSources.Count: 2 },
+            "cited observations did not support an independently phrased measurement summary");
+        detail.ImportantResults.Add(new() { Key = "stable", Title = "Vital signs stable", Source = "synthetic",
+            Rejected = true, SourceLineKey = "same-row" });
+        detail.OcrSources["stable"] = new([1], [sp, hr]);
+        finding.Rejected = true;
+        finding.Confirmed = finding.EvidenceReviewed = false;
+        finding.ReviewedTitle = null;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out summarized).Count == 0 &&
+            summarized is { Results.Count: 0, Warnings.Count: 1 },
+            "rejecting a clinical interpretation invalidated independently approved readings");
+        detail.ImportantResults.RemoveAt(detail.ImportantResults.Count - 1);
+        detail.OcrSources.Remove("stable");
+        finding.Rejected = false;
+        finding.Confirmed = finding.EvidenceReviewed = true;
+        finding.ReviewedTitle = finding.Title;
+        EditSummary(detail, "SpO2 96% and HR 72 BPM.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "summary warning accepted an incorrect measurement");
+        EditSummary(detail, "");
+
+        foreach (var invalid in new[] { confirmed.Replace("71", "72"), confirmed.Replace("BPM", "mmHg"),
+            confirmed.Replace("include", "do not include"), "Stable vital signs with SpO2 96% and HR 71 BPM.",
+            "SpO2 96% at 18:04 and HR 71 BPM." })
+        {
+            finding.Title = finding.ReviewedTitle = invalid;
+            Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
+                "invalid qualifier, time, units or value escaped verification");
+        }
+        finding.Title = finding.ReviewedTitle = confirmed;
+        detail.Observations[1] = detail.Observations[1] with { SourceLineKey = "pressure" };
+        detail.OcrSources["hr"] = new([1], [hr, unsupported]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
+            "measurements from different rows were combined");
+        return Task.CompletedTask;
+
+        static ReviewObservationRowDto Observation(string key, string item, string value, string unit) =>
+            new() { Key = key, Item = item, Value = value, Unit = unit, SourcePage = 1, SourceLineKey = "same-row",
+                MeasurementKey = key, ProjectionOnly = true, OriginalValue = value, ReviewedValue = value, Confirmed = true };
+    }
+
+    private static Task DevelopmentManualReviewGate()
+    {
+        var environment = new TestEnvironment(Path.GetTempPath()) { EnvironmentName = "Development" };
+        var settings = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        Check(!OcrReviewService.DevelopmentManualReviewEnabled(environment, settings, true), "default enabled");
+        settings["Review:EnableDevelopmentManualReview"] = "true";
+        Check(OcrReviewService.DevelopmentManualReviewEnabled(environment, settings, true) &&
+            !OcrReviewService.DevelopmentManualReviewEnabled(environment, settings, false), "synthetic case gate");
+        environment.EnvironmentName = "Production";
+        Check(!OcrReviewService.DevelopmentManualReviewEnabled(environment, settings, true), "production flag enabled");
+        return Task.CompletedTask;
+    }
+
+    private static Task DevelopmentManualReview()
+    {
+        const string text = "Post-PCI at 18:06: residual LAD stenosis 10%";
+        var detail = SummaryFixture("心導管檢查報告", $"The report notes {text}.", null, text);
+        var finding = new ReviewImportantResultDto
+        {
+            Key = "finding", Title = $"The report documents {text}.", Source = "synthetic",
+            Confirmed = true, EvidenceReviewed = true, ProjectionOnly = true, SourceLineKey = "line-0"
+        };
+        finding.ReviewedTitle = finding.Title;
+        detail.ImportantResults.Add(finding);
+        var source = detail.SummaryEvidence!.Blocks.Single();
+        detail.OcrSources[finding.Key] = new([1], [source]);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
+            "strict finding verification changed");
+        detail.DevelopmentManualReview = true;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approval).Count == 0 && approval is not null &&
+            approval.Warnings.Select(w => w.Code).SequenceEqual(["finding_manual_review", "summary_manual_review"]),
+            "source-bound wording should require manual review with warnings");
+        var report = new ClinicalReport { ReportId = 42 };
+        OcrReviewService.ApplyEditsToEntities(report, detail, 7, true, detail, approval);
+        Check(OcrReviewService.BuildReviewerApprovalOutput(report, detail, detail, [], approval) is { } output &&
+            output.Structured.Contains("finding_manual_review") && output.Structured.Contains("summary_manual_review") &&
+            !output.Fhir.Contains("finding_manual_review"), "approval metadata leaked into FHIR or was not audited");
+
+        var original = finding.Title;
+        foreach (var invalid in new[] { text.Replace("18:06", "18:04"), text.Replace("LAD", "RCA"),
+                     text.Replace("10%", "12%"), text.Replace("10%", "10 mm"), text.Replace("residual", "no residual"),
+                     "Follow-up intervention is recommended" })
+        {
+            finding.Title = finding.ReviewedTitle = $"The report documents {invalid}.";
+            Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
+                "manual finding accepted an unsupported clinical change");
+        }
+        finding.Title = finding.ReviewedTitle = original;
+        detail.OcrSources.Remove(finding.Key);
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "source_missing",
+            "manual finding accepted missing source");
+        detail.OcrSources[finding.Key] = new([1], [source]);
+        finding.EvidenceReviewed = false;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_evidence_unconfirmed",
+            "manual finding accepted unchecked evidence");
+        finding.EvidenceReviewed = true;
+        EditSummary(detail, $"【GPT 摘要】The report notes {text}.\n【原報告結論】Further treatment is recommended.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "conclusion_claim_unverified",
+            "manual mode approved an unsupported conclusion");
+        EditSummary(detail, "【GPT 摘要】The report notes a new diagnosis of heart failure.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "manual mode approved an unsupported diagnosis");
+        return Task.CompletedTask;
+    }
+
+    private static Task V4CandidateFiltering()
+    {
+        var evidence = new AiCandidateEvidence([], []);
+        var candidate = new AiReviewCandidate(null, new(null, null),
+            [new("Height", "170", "cm", evidence), new("Time", "18:04", "", evidence),
+             new("Guidewire", "0.035", "cm", evidence), new("RRA Systolic Pressure", "159", "mmHg", evidence)],
+            [], true);
+        var cardiac = SummaryFixture("心導管檢查報告", "", null);
+        OcrReviewService.ProjectAiCandidate(cardiac, candidate, filterNonMeasurements: true, omitAnthropometrics: true);
+        Check(cardiac.Observations.Count == 0 && cardiac.AiSuggestions.Single().Text == "RRA Systolic Pressure 159 mmHg",
+            "candidate filtering promoted pressure or retained unrelated cardiac rows");
+        var other = SummaryFixture("心臟超音波報告", "", null);
+        OcrReviewService.ProjectAiCandidate(other, candidate, filterNonMeasurements: true);
+        Check(other.AiSuggestions.Any(s => s.Text == "Height 170 cm") && other.AiSuggestions.Count == 2,
+            "other report anthropometrics were filtered");
+        return Task.CompletedTask;
+    }
+
+    private static Task CandidateFilterCompatibility()
+    {
+        const string catheterization = "心導管檢查報告";
+        const string ultrasound = "心臟超音波報告";
+        var evidence = new AiCandidateEvidence([], []);
+        var candidate = new AiReviewCandidate(null, new(null, null),
+            [new("Height", "170", "cm", evidence), new("Weight", "72", "kg", evidence),
+             new("BSA", "1.85", "m²", evidence), new("Time", "18:04", "", evidence),
+             new("Guidewire", "0.035", "cm", evidence), new("RRA Systolic Pressure", "159", "mmHg", evidence)], [], true);
+
+        foreach (var version in new[] { "synthetic-report-v4", "synthetic-report-v5", OpenAiResponsesClient.PromptVersion }.Distinct())
+        {
+            Check(Project(version, catheterization, 0).SequenceEqual(["RRA Systolic Pressure 159 mmHg"]),
+                $"{version} did not filter catheterization candidates");
+            Check(Project(version, catheterization, 1).SequenceEqual(Project(version, ultrasound, 0)) &&
+                Project(version, ultrasound, 0).Length == 4,
+                $"{version} filtered anthropometrics outside the original scope");
+        }
+        foreach (var version in new[] { "synthetic-report-v2", "synthetic-report-v3", "synthetic-report-v999", "", null })
+            Check(Project(version, catheterization, 0).Length == 6, $"{version} unexpectedly enabled filtering");
+        Check(candidate.Observations.Count == 6, "projection altered the original candidate");
+
+        const string findingText = "SYNTAX score: 22";
+        var review = SummaryFixture(catheterization, "", null, findingText);
+        var sourceIndex = review.SummaryEvidence!;
+        var block = sourceIndex.Blocks.Single();
+        var v5Candidate = candidate with
+        {
+            ImportantResults = [new(findingText, new([new("T1", 1, block.BlockId, false)], []))]
+        };
+        var (filterV5, omitV5) = OcrReviewService.CandidateFilters("synthetic-report-v5", catheterization, 0);
+        OcrReviewService.ProjectAiCandidate(review, v5Candidate, sourceIndex, filterNonMeasurements: filterV5,
+            omitAnthropometrics: omitV5);
+        var finding = review.ImportantResults.Single();
+        finding.Confirmed = finding.EvidenceReviewed = true;
+        finding.ReviewedTitle = finding.Title;
+        Check(OcrReviewService.EvaluateReviewerApproval(review, review, out var approved).Count == 0 &&
+            approved?.Results.Single().Title == findingText, "V5 finding could not complete ordinary manual review");
+        var report = new ClinicalReport { ReportId = 42 };
+        OcrReviewService.ApplyEditsToEntities(report, review, 7, true, review, approved);
+        Check(OcrReviewService.BuildReviewerApprovalOutput(report, review, review, [], approved) is { } output &&
+            output.Structured.Contains(findingText, StringComparison.Ordinal) &&
+            output.Fhir.Contains("\"Bundle\"", StringComparison.Ordinal), "V5 review could not create local FHIR");
+        return Task.CompletedTask;
+
+        string[] Project(string? version, string reportType, int storedCount)
+        {
+            var detail = SummaryFixture(reportType, "", null);
+            var (filter, omit) = OcrReviewService.CandidateFilters(version, reportType, storedCount);
+            OcrReviewService.ProjectAiCandidate(detail, candidate, filterNonMeasurements: filter, omitAnthropometrics: omit);
+            return detail.AiSuggestions.Select(suggestion => suggestion.Text).ToArray();
+        }
+    }
+
+    private static Task DevelopmentManualParaphrase()
+    {
+        var detail = SummaryFixture("胸部 X 光檢查報告", "Nodule in the left lung.", null, "Left lung nodule");
+        var source = detail.SummaryEvidence!.Blocks.Single();
+        var finding = new ReviewImportantResultDto
+        {
+            Key = "nodule", Title = "Pulmonary nodule in the left lung", Source = "synthetic",
+            Confirmed = true, EvidenceReviewed = true, ProjectionOnly = true, SourceLineKey = source.LineKey,
+            ReviewedTitle = "Pulmonary nodule in the left lung"
+        };
+        detail.ImportantResults.Add(finding);
+        detail.OcrSources[finding.Key] = new([1], [source]);
+        detail.DevelopmentManualReview = true;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out var approval).Count == 0 &&
+            approval is { Warnings.Count: 2 }, "sourced anatomical paraphrase did not pass manual review");
+        EditSummary(detail, "Nodule in the right lung.");
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "summary_claim_unverified",
+            "opposite laterality passed manual review");
+        detail.DevelopmentManualReview = false;
+        Check(ReviewerDecisionPolicy.ApprovalBlocks(detail, detail, out _).Single().Code == "finding_claim_unverified",
+            "strict mode retained the manual allowance");
+        return Task.CompletedTask;
     }
 
     private const string CardiacSummary = "Coronary angiography identified 80% left anterior descending artery stenosis, and after PCI, residual LAD stenosis was 10%. SYNTAX score was 22.";

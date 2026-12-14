@@ -37,12 +37,12 @@ internal static class OpenAiResponsesTests
         test("OpenAI rejects malformed or schema-invalid output and accepts nulls", ValidateJson);
         test("OpenAI distinguishes timeout from caller cancellation", TimeoutAndCancellation);
         test("OpenAI retains candidates with missing, unknown or conflicting evidence", EvidenceIssues);
-        test("OpenAI V3 wire instructions cover extraction and preserve synthetic and schema constraints", PromptV3);
+        test("OpenAI V5 wire instructions cover atomic findings and preserve synthetic and schema constraints", PromptV5);
         test("OpenAI V3 mock maps a multi-page catheterization report with a source Summary", CatheterizationMock);
         test("OpenAI V3 mock maps a non-catheterization report without a source Summary or Conclusion", OtherReportMock);
     }
 
-    private static async Task PromptV3()
+    private static async Task PromptV5()
     {
         const string syntheticPrefix = "This is a confirmed synthetic and de-identified medical report for a development test.\n";
         foreach (var synthetic in new[] { false, true })
@@ -74,7 +74,19 @@ internal static class OpenAiResponsesTests
                     "Do not treat equipment dimensions",
                     "exact OCR evidence block containing the actual measured value",
                     "return an empty `source_refs` array",
-                    "Do not choose between conflicting sources"
+                    "Do not choose between conflicting sources",
+                    "Only summarize pages actually supplied",
+                    "Return an empty array when there is no explicit important clinical finding",
+                    "exactly one independently reviewable clinical finding or measurement highlight per entry",
+                    "different anatomical or vascular sites (such as RRA and AO), times, or measurement rows",
+                    "at most 20 English words per finding, or comparable brevity in other languages",
+                    "Retain necessary clinical qualifiers",
+                    "Do not infer diagnoses, severity, or medical recommendations",
+                    "Use highest, lowest, peak, significant, abnormal",
+                    "its value, unit, site, and time must agree",
+                    "Never pair evidence across measurement rows or cite unrelated blocks",
+                    "Do not emit time as a standalone measurement",
+                    "Never add a recommendation for further management"
                 })
                     Check(instructions.Contains(rule, StringComparison.Ordinal));
                 return Completed(EmptyReport);

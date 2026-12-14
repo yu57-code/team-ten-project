@@ -18,7 +18,8 @@ internal static class AutoAiFlowTests
         test("Automatic AI consent is protected and bound to owner, auth version, upload, mode and expiry", Consent);
         test("Automatic AI seals every published PNG and fails closed on replacement or missing files", Seal);
         test("Automatic AI saves once, reloads a candidate and rejects mismatched or tampered artifacts", Candidate);
-        test("Automatic AI reads protected V2 candidates after the V3 version switch", LegacyCandidate);
+        foreach (var version in new[] { "synthetic-report-v2", "synthetic-report-v3", "synthetic-report-v4" })
+            test($"Automatic AI reads protected {version} candidates after the V5 switch", () => LegacyCandidate(version));
         test("Automatic AI requests preserve text, image and combined wire content and model metadata", WireModes);
         test("Automatic AI fallback only handles an explicit image input error with consent", Fallback);
         test("Automatic AI candidate projection preserves local values and represents conflicts and unknown confidence", Projection);
@@ -81,7 +82,7 @@ internal static class AutoAiFlowTests
         Check(saves.Count(result => result) == 1);
         Check(await f.Store.ReadCandidateAsync(42, 7, publication, default) is
         {
-            PromptVersion: "synthetic-report-v3", SchemaVersion: "medical_report_v1",
+            PromptVersion: "synthetic-report-v5", SchemaVersion: "medical_report_v1",
             Candidate.CaseSummary.Summary: "summary"
         });
         await ExpectFailure(() => f.Store.ReadCandidateAsync(42, 99, publication, default));
@@ -90,16 +91,16 @@ internal static class AutoAiFlowTests
         await ExpectFailure(() => f.Store.ReadCandidateAsync(42, 7, publication, default));
     }
 
-    private static async Task LegacyCandidate()
+    private static async Task LegacyCandidate(string promptVersion)
     {
         await using var f = new Files();
         var publication = new ReviewService.ReviewerPublication(f.Directory, "publication", f.Attempt, [], null);
-        var report = new AiReportOutput { ReportType = null, Summary = "V2 summary", Conclusion = "V2 conclusion",
+        var report = new AiReportOutput { ReportType = null, Summary = "Legacy summary", Conclusion = "Legacy conclusion",
             Observations = [], KeyFindings = [], RequiresHumanReview = true };
         var legacy = new StoredAiCandidate(42, 7, f.Attempt, publication.Version, "text", "text",
-            "digest", "model", "synthetic-report-v2", "medical_report_v1",
+            "digest", "model", promptVersion, "medical_report_v1",
             DateTimeOffset.UnixEpoch, "VALIDATED", report,
-            new(null, new("V2 summary", "V2 conclusion"), [], [], true), null, null);
+            new(null, new("Legacy summary", "Legacy conclusion"), [], [], true), null, null);
         await f.Store.SaveCandidateAsync(legacy, f.Directory, default);
         await ExpectFailure(() => f.Store.SaveCandidateAsync(legacy with
         {
@@ -107,9 +108,9 @@ internal static class AutoAiFlowTests
         }, f.Directory, default));
         Check(await f.Store.ReadCandidateAsync(42, 7, publication, default) is
         {
-            PromptVersion: "synthetic-report-v2", SchemaVersion: "medical_report_v1",
-            Candidate.CaseSummary: { Summary: "V2 summary", Conclusion: "V2 conclusion" }
-        });
+            SchemaVersion: "medical_report_v1",
+            Candidate.CaseSummary: { Summary: "Legacy summary", Conclusion: "Legacy conclusion" }
+        } reloaded && reloaded.PromptVersion == promptVersion);
     }
 
     private static async Task WireModes()

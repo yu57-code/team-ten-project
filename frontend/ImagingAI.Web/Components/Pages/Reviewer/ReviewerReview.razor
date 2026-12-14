@@ -555,8 +555,8 @@ else
                 }
                 @if (_detail.Observations.Count > 0)
                 {
-                    <StatusBadge Tone="@(UnmappedCount > 0 ? BadgeTone.Warn : BadgeTone.Ok)"
-                                 Text="@(UnmappedCount > 0 ? $"{UnmappedCount} 項缺少標準編碼" : "檢查數值已對應編碼")" />
+                    <StatusBadge Tone="@(UnmappedCount > 0 || HasUnverifiedFormalUnits ? BadgeTone.Warn : BadgeTone.Ok)"
+                                 Text="@((UnmappedCount > 0 ? $"{UnmappedCount} 項缺少標準編碼" : "檢查項目已對應編碼") + (HasUnverifiedFormalUnits ? "，單位沿用原文（UCUM 未驗證）" : ""))" />
                 }
             </div>
         }
@@ -807,7 +807,9 @@ else
     private static bool HasObservationCode(ObservationRow row) =>
         row.CodeMapped && !string.IsNullOrWhiteSpace(row.TestCode);
 
-    private int UnmappedCount => _detail?.Observations.Count(row => !HasObservationCode(row)) ?? 0;
+    private int UnmappedCount => _detail?.Observations.Count(row => (!IsFormal || !row.Rejected) && !HasObservationCode(row)) ?? 0;
+    private bool HasUnverifiedFormalUnits => IsFormal && _detail?.Observations.Any(row =>
+        !row.Rejected && !string.IsNullOrWhiteSpace(row.Unit)) == true;
 
     private string SheetNote
     {
@@ -827,7 +829,8 @@ else
 
     private string FhirStatusText => "本機 FHIR 輸出・TW Core 驗證未確認";
 
-    private ObservationRow? FirstUnmapped => _detail?.Observations.FirstOrDefault(row => !HasObservationCode(row));
+    private ObservationRow? FirstUnmapped => _detail?.Observations.FirstOrDefault(row =>
+        (!IsFormal || !row.Rejected) && !HasObservationCode(row));
 
     private string GetDeidentifiedPageImageUrl()
     {
@@ -1038,7 +1041,8 @@ else
     private HashSet<string> HighlightedLineKeys()
     {
         if (_highlightKey is null || _highlightPage != _page) return [];
-        if (_detail!.OcrSources.TryGetValue(_highlightKey, out var sources))
+        if ((_detail!.ManualReviewFindingSources.GetValueOrDefault(_highlightKey) ??
+            _detail.OcrSources.GetValueOrDefault(_highlightKey)) is { } sources)
             return sources.Blocks.Where(block => block.Page == _page).Select(block => block.LineKey).ToHashSet(StringComparer.Ordinal);
 
         var lineKey = HighlightedResult?.SourceLineKey ?? HighlightedObservation?.SourceLineKey;
@@ -1049,7 +1053,7 @@ else
         AlternateSourcePages(item.Key, item.SourcePage);
 
     private IEnumerable<int> AlternateSourcePages(string key, int selectedPage) =>
-        _detail!.OcrSources.TryGetValue(key, out var sources)
+        (_detail!.ManualReviewFindingSources.GetValueOrDefault(key) ?? _detail.OcrSources.GetValueOrDefault(key)) is { } sources
             ? sources.Pages.Where(page => page != selectedPage)
             : [];
 
@@ -1407,6 +1411,7 @@ else
         {
             Snackbar.Add("覆核已送出，待覆核清單暫未更新。", Severity.Info);
         }
+
     }
 
     private void ShowSubmitSuccess(OperationResult result) =>
